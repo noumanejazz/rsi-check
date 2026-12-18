@@ -65,7 +65,7 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
 | `coin_overrides` | Off when `{}`. Gives specific coins different settings (see below) |
 | `alert_once_per_entry` | `false` (default): alert every check while RSI is in range. `true`: one alert when RSI enters, then quiet until it leaves and comes back |
 | `trend_interval` / `trend_ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
-| `daily_trend_alert` | `true`: one push per day listing only the coins in an uptrend |
+| `daily_trend_alert` | `true`: one push per day listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
 | `daily_trend_time` | 24-hour `"HH:MM"`, your Mac's local time. `"12:00"` = noon, `"00:00"` = midnight. If the Mac was asleep, it sends at the next check that day |
 | `use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 | `notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |

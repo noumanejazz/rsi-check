@@ -7,7 +7,7 @@ Guidance for Claude Code when working in this repository.
 A personal RSI alert tool for **Binance spot** crypto. Every few minutes it computes RSI for a list of
 coins and pushes ONE iPhone notification (via Bark) listing every coin whose RSI is inside the
 configured range. Each coin carries a trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
-Once a day it also pushes a list of coins in an uptrend.
+Once a day it also pushes a list of coins in an uptrend, each with its current RSI.
 
 The owner trades **spot only** on Binance and reads RSI on TradingView. Values must match
 TradingView's RSI and EMA exactly (same length, source = close, chart timeframe).
@@ -62,7 +62,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (34 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (36 tests, no network) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
@@ -80,7 +80,8 @@ Top to bottom:
 3. **Market data**: `parse_klines()` (drops the forming candle when `use_closed_candle`),
    `fetch_closes()` (endpoint fallback list per market, 1000 candles).
 4. **Indicators**: `wilder_rsi()`, `ema()`, `trend_from_closes()`, `get_trend()` (fetches the coin
-   on `trend_interval`; returns `None` on any failure so the RSI alert still goes out with ❔).
+   on `trend_interval`; returns `None` on any failure so the RSI alert still goes out with ❔),
+   `get_rsi()` (RSI on the coin's own interval/period, `None` on failure; used by the daily list).
 5. **Notify**: `Notifier.from_settings()` validates credentials per enabled channel;
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level: timeSensitive`),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
@@ -88,9 +89,11 @@ Top to bottom:
 6. **State**: `load_state()` (corrupt file is moved aside), `save_state()` (atomic `os.replace`).
    Keys starting with `__` are metadata (e.g. `__daily_trend__`) and survive pruning.
 7. **Messages**: `build_message()` groups coins by (market, interval, range, period), shows the shared
-   header once, lowest RSI first, blank line between coins. `build_trend_message()` for the daily list.
+   header once, lowest RSI first, blank line between coins. `build_trend_message()` for the daily list: one
+   `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last.
 8. **Run**: `run_check()` (per-coin failures are isolated; on failed notify, alerted coins are not
-   marked so the next run retries), `collect_uptrend()`, `daily_trend_due()`, `send_daily_trend()`,
+   marked so the next run retries), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
+   uptrend coin for the RSI, a failed RSI does not count as a failed coin), `daily_trend_due()`, `send_daily_trend()`,
    `main()`.
 
 Exit codes: `0` ok, `1` partial failure (some coin or notification failed), `2` config error.

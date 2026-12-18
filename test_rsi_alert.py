@@ -318,13 +318,21 @@ class MessageTests(unittest.TestCase):
 
     def test_trend_message(self):
         from datetime import datetime
-        t, b, _ = ra.build_trend_message(["BTCUSDT", "SOLUSDT"], 15, 1, datetime(2026, 12, 19, 12, 0))
-        self.assertIn("2 of 15", t)
-        self.assertIn("\U0001F4C8 SOLUSDT", b)
+        coins = [("BTCUSDT", 61.234), ("SOLUSDT", 48.5), ("ETHUSDT", None)]
+        t, b, short = ra.build_trend_message(coins, 15, 1, datetime(2026, 12, 19, 12, 0))
+        self.assertIn("3 of 15", t)
+        self.assertIn("\U0001F4C8 SOLUSDT   RSI 48.50", b)
+        self.assertIn("\U0001F4C8 BTCUSDT   RSI 61.23", b)
+        self.assertIn("\U0001F4C8 ETHUSDT   RSI n/a", b)
+        self.assertLess(b.index("SOLUSDT"), b.index("BTCUSDT"))  # lowest RSI first
+        self.assertLess(b.index("BTCUSDT"), b.index("ETHUSDT"))  # n/a last
+        self.assertTrue(all(len(line) <= 45 for line in b.splitlines()))  # fits a phone
+        self.assertEqual(short, "SOLUSDT 48.5, BTCUSDT 61.2, ETHUSDT n/a")
         self.assertIn("1 coin(s) could not be checked", b)
         self.assertIn("12:00 PM", b)
-        t, b, _ = ra.build_trend_message([], 15, 0)
+        t, b, short = ra.build_trend_message([], 15, 0)
         self.assertIn("No coins in uptrend", t)
+        self.assertEqual(short, "none")
 
 
 class TrendTests(unittest.TestCase):
@@ -385,8 +393,33 @@ class TrendTests(unittest.TestCase):
         self.assertTrue(ra.send_daily_trend(self.settings(), n, datetime(2026, 12, 19, 12, 0), fetch, NO_SLEEP))
         title, body = n.sent[0][0], n.sent[0][1]
         self.assertIn("1 of 2", title)
-        self.assertIn("BTCUSDT", body)
+        self.assertIn("BTCUSDT   RSI 100.00", body)  # steadily rising closes
         self.assertNotIn("ETHUSDT", body)
+
+    def test_daily_trend_rsi_uses_the_coins_own_interval_and_period(self):
+        seen = []
+
+        def fetch(w, _closed):
+            seen.append(w.interval)
+            return [float(i) for i in range(300)]
+        s = self.settings()
+        uptrend, checked, failed = ra.collect_uptrend(s, fetch, NO_SLEEP)
+        self.assertEqual((checked, failed), (2, 0))
+        self.assertEqual([sym for sym, _ in uptrend], ["BTCUSDT", "ETHUSDT"])
+        # per coin: trend call on trend_interval, then RSI call on the watch interval
+        self.assertEqual(seen, ["4h", s.watches[0].interval, "4h", s.watches[1].interval])
+
+    def test_daily_trend_rsi_failure_keeps_coin(self):
+        from datetime import datetime
+
+        def fetch(w, _closed):
+            if w.interval == "4h":
+                return [float(i) for i in range(300)]
+            raise ra.FetchError("rsi down")
+        n = FakeNotifier()
+        self.assertTrue(ra.send_daily_trend(self.settings(), n, datetime(2026, 12, 19, 12, 0), fetch, NO_SLEEP))
+        self.assertIn("BTCUSDT   RSI n/a", n.sent[0][1])
+        self.assertNotIn("could not be checked", n.sent[0][1])
 
     def test_send_daily_trend_failures(self):
         from datetime import datetime

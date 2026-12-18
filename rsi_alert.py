@@ -392,6 +392,18 @@ def get_trend(
         return None
 
 
+def get_rsi(
+    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+) -> Optional[float]:
+    """RSI on the coin's own interval/period (same value as in the alerts). None if it can't be
+    determined (logged, never fatal)."""
+    try:
+        return wilder_rsi(fetch(watch, settings.use_closed_candle), watch.period)
+    except (FetchError, ValueError) as exc:
+        log.warning("%s RSI unavailable: %s", watch.symbol, exc)
+        return None
+
+
 def evaluate(rsi: float, watch: Watch, was_inside: bool) -> Tuple[bool, bool]:
     """Returns (inside_now, should_alert). Alerts once on entry; re-arms after RSI leaves the range."""
     inside = watch.low <= rsi <= watch.high
@@ -679,19 +691,28 @@ def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[
     return title, body, short
 
 
-def build_trend_message(uptrend: Sequence[str], checked: int, failed: int,
+UptrendCoin = Tuple[str, Optional[float]]  # symbol, current RSI (None = could not be fetched)
+
+
+def _fmt_rsi(rsi: Optional[float], digits: int = 2) -> str:
+    return "n/a" if rsi is None else f"{rsi:.{digits}f}"
+
+
+def build_trend_message(uptrend: Sequence[UptrendCoin], checked: int, failed: int,
                         now: Optional[datetime] = None) -> Tuple[str, str, str]:
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    uptrend = sorted(uptrend, key=lambda c: (c[1] is None, c[1] or 0.0))  # lowest RSI first, n/a last
+    short = ", ".join(f"{sym} {_fmt_rsi(rsi, 1)}" for sym, rsi in uptrend) or "none"
     if uptrend:
         title = f"\U0001F4C8 Uptrend \u00B7 {len(uptrend)} of {checked} coins"
-        body = "\n".join(f"\U0001F4C8 {sym}" for sym in uptrend)
+        body = "\n".join(f"\U0001F4C8 {sym}   RSI {_fmt_rsi(rsi)}" for sym, rsi in uptrend)
     else:
         title = f"\U0001F4C9 No coins in uptrend ({checked} checked)"
         body = "All coins are below their trend line."
     if failed:
         body += f"\n\n\u2754 {failed} coin(s) could not be checked"
     body += f"\n\n\U0001F552 {stamp}"
-    return title, body, ", ".join(uptrend) or "none"
+    return title, body, short
 
 
 def run_check(
@@ -752,9 +773,11 @@ DAILY_TREND_KEY = "__daily_trend__"
 
 
 def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
-                    sleep: Callable[[float], None] = time.sleep) -> Tuple[List[str], int, int]:
-    """Returns (uptrend_symbols, checked_count, failed_count)."""
-    uptrend: List[str] = []
+                    sleep: Callable[[float], None] = time.sleep) -> Tuple[List[UptrendCoin], int, int]:
+    """Returns ([(symbol, rsi)] for coins in an uptrend, checked_count, failed_count).
+    rsi is the coin's own RSI (interval/period from its watch), None if that fetch failed;
+    an RSI failure does not count as a failed coin."""
+    uptrend: List[UptrendCoin] = []
     failed = 0
     symbols_seen = set()
     for i, watch in enumerate(settings.watches):
@@ -769,7 +792,8 @@ def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[floa
         if trend is None:
             failed += 1
         elif trend == UPTREND:
-            uptrend.append(watch.symbol)
+            sleep(REQUEST_GAP_S)  # second klines call for this coin
+            uptrend.append((watch.symbol, get_rsi(watch, settings, fetch)))
     return uptrend, len(symbols_seen), failed
 
 
@@ -871,7 +895,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if settings.daily_trend_enabled:
                 uptrend, checked, failed = collect_uptrend(settings)
                 log.info("daily trend preview (%02d:%02d): %d/%d uptrend: %s", *settings.daily_trend_time,
-                         len(uptrend), checked, ", ".join(uptrend) or "none")
+                         len(uptrend), checked, build_trend_message(uptrend, checked, failed)[2])
                 failures += failed
             return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
         notifier = Notifier.from_settings(settings, env)

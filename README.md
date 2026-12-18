@@ -65,8 +65,8 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
 | `coin_overrides` | Off when `{}`. Gives specific coins different settings (see below) |
 | `alert_once_per_entry` | `false` (default): alert every check while RSI is in range. `true`: one alert when RSI enters, then quiet until it leaves and comes back |
 | `trend_interval` / `trend_ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
-| `daily_trend_alert` | `true`: one push per day listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `daily_trend_time` | 24-hour `"HH:MM"`, your Mac's local time. `"12:00"` = noon, `"00:00"` = midnight. If the Mac was asleep, it sends at the next check that day |
+| `daily_trend_alert` | `true`: one push per day (Mac install only; on GitHub it is hourly, see the last section) listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
+| `daily_trend_time` | Mac install only. 24-hour `"HH:MM"`, your Mac's local time. `"12:00"` = noon, `"00:00"` = midnight. If the Mac was asleep, it sends at the next check that day |
 | `use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 | `notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 
@@ -111,7 +111,7 @@ If the Mac sleeps anyway, missed checks are skipped and one check runs on wake.
 | Change interval | `./install.sh 600` |
 | Stop | `./uninstall.sh` |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py` |
-| Send the daily uptrend list now | `python3 rsi_alert.py --trend-now` |
+| Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 
 ## Troubleshooting
 
@@ -129,8 +129,8 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 
 | Workflow | Schedule | Runs |
 |---|---|---|
-| `.github/workflows/rsi.yml` | every 5 min | `python3 rsi_alert.py --no-daily` |
-| `.github/workflows/daily-trend.yml` | 07:00 UTC = 12:00 PM PKT | `python3 rsi_alert.py --trend-now` |
+| `.github/workflows/rsi.yml` | every 5 min, at :02, :07, :12 ... :57 (UTC) | `python3 rsi_alert.py --no-daily` |
+| `.github/workflows/trend.yml` ("Hourly trend") | every hour at :03 (UTC) | `python3 rsi_alert.py --trend-now` |
 
 1. Create a **public** repo on GitHub (e.g. `rsi-alert`), with no README.
 2. Push this folder:
@@ -145,12 +145,14 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
    ```
 3. Repo → Settings → Secrets and variables → Actions → **New repository secret**:
    name `BARK_KEY`, value = your Bark URL or key.
-4. Repo → Actions → **RSI check** → Run workflow. Then **Daily trend** → Run workflow. Check your iPhone.
+4. Repo → Actions → **RSI check** → Run workflow. Then **Hourly trend** → Run workflow. Check your iPhone.
 5. Stop the Mac copy so you don't get double alerts: `./uninstall.sh`.
 
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
-- To move the daily alert: edit the cron hour in `daily-trend.yml` (UTC; PKT = UTC+5). `daily_trend_time` in config is ignored here.
+- To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5). `daily_trend_time` in config is ignored here, and so is the once-a-day limit (the list goes out every hour).
+- The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
+- The 🕒 time shown in each push is UTC when sent from GitHub.
 - GitHub can start scheduled runs 5-15 min late when busy.
 - GitHub pauses schedules after 60 days without a commit in a public repo (it emails you first). Re-enable in the Actions tab or push any commit.
 - `alert_once_per_entry: true` does not work here (each run starts fresh). Keep it `false`.

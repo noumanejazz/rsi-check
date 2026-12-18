@@ -1,9 +1,9 @@
-name: Daily trend
+name: Hourly trend
 
 on:
   schedule:
-    - cron: "0 7 * * *"     # 07:00 UTC = 12:00 PM Pakistan (PKT, UTC+5). Change the hour to move it.
-  workflow_dispatch:
+    - cron: "3 * * * *"     # every hour at :03 UTC (off the busy top of the hour)
+  workflow_dispatch:        # "Run workflow" button for manual tests
 
 permissions:
   contents: read

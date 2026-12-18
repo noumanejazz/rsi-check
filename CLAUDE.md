@@ -7,7 +7,8 @@ Guidance for Claude Code when working in this repository.
 A personal RSI alert tool for **Binance spot** crypto. Every few minutes it computes RSI for a list of
 coins and pushes ONE iPhone notification (via Bark) listing every coin whose RSI is inside the
 configured range. Each coin carries a trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
-Once a day it also pushes a list of coins in an uptrend, each with its current RSI.
+It also pushes a list of coins in an uptrend, each with its current RSI: hourly on GitHub Actions,
+once a day on the macOS launchd deployment.
 
 The owner trades **spot only** on Binance and reads RSI on TradingView. Values must match
 TradingView's RSI and EMA exactly (same length, source = close, chart timeframe).
@@ -33,22 +34,26 @@ standard-runner minutes; private repos burn the free quota).
 
 | Workflow | Cron (UTC) | Command |
 |---|---|---|
-| `.github/workflows/rsi.yml` | `*/5 * * * *` | `python3 rsi_alert.py --no-daily` |
-| `.github/workflows/daily-trend.yml` | `0 7 * * *` (12:00 PM PKT, UTC+5) | `python3 rsi_alert.py --trend-now` |
+| `.github/workflows/rsi.yml` | `2-59/5 * * * *` (every 5 min at :02, :07, ... :57) | `python3 rsi_alert.py --no-daily` |
+| `.github/workflows/trend.yml` ("Hourly trend") | `3 * * * *` (every hour at :03) | `python3 rsi_alert.py --trend-now` |
+
+Both crons avoid the busy top-of-hour minutes (:00, :05, ...), where GitHub delays or drops scheduled runs.
+Changing a cron line and pushing re-registers the schedule.
 
 Facts that shape the code:
 - GitHub runners are in the US. `api.binance.com` returns **HTTP 451** there, so when
   `GITHUB_ACTIONS=true` `fetch_closes()` tries the public mirror `data-api.binance.vision` first.
   Futures (`fapi.binance.com`) has no mirror and will not work on GitHub.
 - Runs start on a fresh machine: `state.json` is not persisted. Therefore
-  `alert_once_per_entry: true` does not work on GitHub, and the daily trend is a separate workflow
-  rather than the in-process `daily_trend_due()` logic.
+  `alert_once_per_entry: true` does not work on GitHub, and the hourly trend is a separate workflow
+  rather than the in-process `daily_trend_due()` logic (which is once per day and macOS-only).
+- The 🕒 time in each push comes from `datetime.now()`, which is UTC on a GitHub runner.
 - GitHub may start scheduled runs 5 to 15 minutes late. 5 minutes is the minimum cron interval.
 - Scheduled workflows pause after 60 days without a commit on a public repo.
 
 **Alternative: macOS launchd** via `install.sh` / `uninstall.sh` (label `com.chnoumanejaz.rsialert`).
-Here `state.json` persists and the daily trend is sent by `daily_trend_due()` using
-`daily_trend_time` in local time. Only one of the two deployments should be active at a time.
+Here `state.json` persists and the trend list is sent once a day by `daily_trend_due()` using
+`daily_trend_time` in local time (not hourly). Only one of the two deployments should be active at a time.
 
 ## Git / accounts
 

@@ -2,7 +2,7 @@ name: RSI check
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # every 5 min (UTC); GitHub may run it a few minutes late when busy
+    - cron: "2-59/5 * * * *"   # every 5 min at :02, :07, :12 ... (UTC); avoids the busy :00/:05 minutes
   workflow_dispatch:        # "Run workflow" button for manual tests
 
 permissions:

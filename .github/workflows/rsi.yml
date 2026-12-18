@@ -1,0 +1,25 @@
+name: RSI check
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # every 5 min (UTC); GitHub may run it a few minutes late when busy
+  workflow_dispatch:        # "Run workflow" button for manual tests
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rsi-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check RSI and notify
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: python3 rsi_alert.py --no-daily

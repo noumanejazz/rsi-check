@@ -1,0 +1,36 @@
+{
+  "market": "spot",
+  "interval": "1h",
+  "rsi_low": 20,
+  "rsi_high": 31,
+  "period": 18,
+
+  "coins": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "SUIUSDT",
+    "ADAUSDT",
+    "LINKUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "TRXUSDT",
+    "XLMUSDT",
+    "LTCUSDT",
+    "ENAUSDT",
+    "QNTUSDT",
+    "ARBUSDT",
+    "POLUSDT"
+  ],
+
+  "coin_overrides": {},
+
+  "trend_interval": "4h",
+  "trend_ema": 200,
+  "daily_trend_alert": true,
+  "daily_trend_time": "12:00",
+
+  "alert_once_per_entry": false,
+  "use_closed_candle": false,
+  "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
+}

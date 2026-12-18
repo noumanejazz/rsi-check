@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""Binance RSI range alerts.
+
+Runs ONE check per invocation; launchd schedules it (see install.sh).
+Standard library only, Python 3.9+.
+
+Usage:
+    python3 rsi_alert.py                 # normal check (used by launchd)
+    python3 rsi_alert.py --dry-run       # print RSI values, send nothing, save nothing
+    python3 rsi_alert.py --test-notify   # send a test notification
+    python3 rsi_alert.py --trend-now     # send the daily uptrend list right now (for testing)
+    python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the daily list separately)
+    python3 rsi_alert.py --new-ntfy-topic  # generate a private ntfy topic name
+    python3 rsi_alert.py --get-chat-id   # print Telegram chat ids that messaged your bot
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import logging
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+STATE_PATH = BASE_DIR / "state.json"
+ENV_PATH = BASE_DIR / ".env"
+LOG_PATH = BASE_DIR / "rsi_alert.log"
+
+KLINE_ENDPOINTS: Dict[str, Tuple[str, ...]] = {
+    "spot": (
+        "https://api.binance.com/api/v3/klines",
+        "https://data-api.binance.vision/api/v3/klines",  # public-data mirror, fallback
+    ),
+    "futures": ("https://fapi.binance.com/fapi/v1/klines",),  # USD-M perpetuals
+}
+VALID_INTERVALS = frozenset(
+    {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
+)
+KLINE_LIMIT = 1000  # enough history for Wilder smoothing to converge to TradingView's value
+HTTP_TIMEOUT_S = 15
+MAX_ATTEMPTS = 3
+MAX_BACKOFF_S = 30
+REQUEST_GAP_S = 0.25
+USER_AGENT = "rsi-alert/1.0"
+
+EXIT_OK = 0
+EXIT_PARTIAL_FAILURE = 1
+EXIT_CONFIG_ERROR = 2
+
+log = logging.getLogger("rsi_alert")
+
+
+class ConfigError(ValueError):
+    """Invalid config.json or .env."""
+
+
+class FetchError(RuntimeError):
+    """Network or API failure."""
+
+
+class NotifyError(RuntimeError):
+    """Notification could not be delivered."""
+
+
+# --------------------------------------------------------------------------- config
+
+
+@dataclass(frozen=True)
+class Watch:
+    symbol: str
+    market: str
+    interval: str
+    low: float
+    high: float
+    period: int = 14
+
+    @property
+    def key(self) -> str:
+        return f"{self.market}:{self.symbol}:{self.interval}:p{self.period}:{self.low:g}-{self.high:g}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.symbol} ({self.market} {self.interval})"
+
+
+@dataclass(frozen=True)
+class Settings:
+    watches: Tuple[Watch, ...]
+    use_closed_candle: bool
+    repeat_alerts: bool
+    notify_bark: bool
+    notify_ntfy: bool
+    notify_telegram: bool
+    notify_macos: bool
+    trend_interval: str = "4h"
+    trend_ema: int = 200
+    daily_trend_enabled: bool = False
+    daily_trend_time: Tuple[int, int] = (12, 0)
+
+
+def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
+    symbol = str(raw.get("symbol", "")).strip().upper()
+    if not symbol.isalnum():
+        raise ConfigError(f"{where}: symbol must look like BTCUSDT (got {raw.get('symbol')!r})")
+
+    market = str(raw.get("market", "spot")).strip().lower()
+    if market not in KLINE_ENDPOINTS:
+        raise ConfigError(f"{where}: market must be one of {sorted(KLINE_ENDPOINTS)} (got {market!r})")
+
+    interval = str(raw.get("interval", "")).strip()
+    if interval not in VALID_INTERVALS:
+        raise ConfigError(f"{where}: interval must be one of {sorted(VALID_INTERVALS)} (got {interval!r})")
+
+    try:
+        low = float(raw["rsi_low"])
+        high = float(raw["rsi_high"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError(f"{where}: needs numeric rsi_low and rsi_high") from exc
+    if not 0 <= low < high <= 100:
+        raise ConfigError(f"{where}: needs 0 <= rsi_low < rsi_high <= 100 (got {low:g}, {high:g})")
+
+    period = raw.get("period", 14)
+    if isinstance(period, bool) or not isinstance(period, int) or not 2 <= period <= 200:
+        raise ConfigError(f"{where}: period must be an integer 2..200 (got {period!r})")
+
+    return Watch(symbol=symbol, market=market, interval=interval, low=low, high=high, period=period)
+
+
+_DEFAULT_KEYS = ("market", "interval", "rsi_low", "rsi_high", "period")
+_OVERRIDE_KEYS = frozenset(_DEFAULT_KEYS)
+
+
+def _get_bool(data: Dict[str, Any], key: str, default: bool) -> bool:
+    """Strict: "false" as a string must not silently become True."""
+    value = data.get(key, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} must be true or false without quotes (got {value!r})")
+    return value
+
+
+_TIME_RE = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
+
+
+def _parse_time(value: Any, key: str) -> Tuple[int, int]:
+    match = _TIME_RE.fullmatch(str(value).strip())
+    if not match:
+        raise ConfigError(f'{key} must be 24-hour "HH:MM", e.g. "12:00" for noon (got {value!r})')
+    return int(match.group(1)), int(match.group(2))
+
+
+def _parse_overrides(raw: Any) -> Dict[str, Dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError('coin_overrides must be an object, e.g. {"ETHUSDT": {"rsi_high": 25}}')
+    overrides: Dict[str, Dict[str, Any]] = {}
+    for symbol, settings in raw.items():
+        if not isinstance(settings, dict):
+            raise ConfigError(f"coin_overrides.{symbol} must be an object")
+        unknown = set(settings) - _OVERRIDE_KEYS
+        if unknown:
+            raise ConfigError(f"coin_overrides.{symbol}: unknown setting(s) {sorted(unknown)}; "
+                              f"allowed: {sorted(_OVERRIDE_KEYS)}")
+        overrides[str(symbol).strip().upper()] = settings
+    return overrides
+
+
+def load_settings(path: Path = CONFIG_PATH) -> Settings:
+    """Top-level market/interval/rsi_low/rsi_high/period apply to every coin in `coins`.
+    `coin_overrides` changes any of those for specific coins."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ConfigError(f"{path.name} not found next to rsi_alert.py") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path.name} is not valid JSON: line {exc.lineno}, col {exc.colno}: {exc.msg}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path.name} must contain a JSON object")
+
+    defaults = {k: data[k] for k in _DEFAULT_KEYS if k in data}
+    overrides = _parse_overrides(data.get("coin_overrides"))
+
+    raw_coins = data.get("coins")
+    if not isinstance(raw_coins, list) or not raw_coins:
+        raise ConfigError('coins must be a non-empty list, e.g. ["BTCUSDT", "ETHUSDT"]')
+
+    watches: List[Watch] = []
+    seen_symbols = set()
+    for i, coin in enumerate(raw_coins):
+        if not isinstance(coin, str):
+            raise ConfigError(f'coins[{i}] must be a symbol string like "BTCUSDT" (got {coin!r})')
+        symbol = coin.strip().upper()
+        if symbol in seen_symbols:
+            log.warning("duplicate coin ignored: %s", symbol)
+            continue
+        seen_symbols.add(symbol)
+        merged = {**defaults, **overrides.get(symbol, {}), "symbol": symbol}
+        watches.append(_parse_watch(merged, f"coins[{i}] {symbol}"))
+
+    for symbol in sorted(set(overrides) - seen_symbols):
+        log.warning("coin_overrides.%s ignored: %s is not in coins", symbol, symbol)
+
+    notify = data.get("notify", {})
+    if not isinstance(notify, dict):
+        raise ConfigError("notify must be an object")
+
+    trend_interval = str(data.get("trend_interval", "4h")).strip()
+    if trend_interval not in VALID_INTERVALS:
+        raise ConfigError(f"trend_interval must be one of {sorted(VALID_INTERVALS)} (got {trend_interval!r})")
+    trend_ema = data.get("trend_ema", 200)
+    if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or not 2 <= trend_ema <= KLINE_LIMIT // 2:
+        raise ConfigError(f"trend_ema must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
+
+    return Settings(
+        watches=tuple(watches),
+        use_closed_candle=_get_bool(data, "use_closed_candle", False),
+        repeat_alerts=not _get_bool(data, "alert_once_per_entry", False),
+        notify_bark=_get_bool(notify, "bark", False),
+        notify_ntfy=_get_bool(notify, "ntfy", False),
+        notify_telegram=_get_bool(notify, "telegram", False),
+        notify_macos=_get_bool(notify, "macos", True),
+        trend_interval=trend_interval,
+        trend_ema=trend_ema,
+        daily_trend_enabled=_get_bool(data, "daily_trend_alert", False),
+        daily_trend_time=_parse_time(data.get("daily_trend_time", "12:00"), "daily_trend_time"),
+    )
+
+
+def load_env(path: Path = ENV_PATH) -> Dict[str, str]:
+    """Minimal KEY=VALUE parser. Real environment variables take precedence."""
+    values: Dict[str, str] = {}
+    if path.exists():
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                raise ConfigError(f"{path.name} line {lineno}: expected KEY=VALUE")
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    for key in ("BARK_KEY", "BARK_SERVER", "NTFY_SERVER", "NTFY_TOPIC", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        if os.environ.get(key):
+            values[key] = os.environ[key]
+    return values
+
+
+# --------------------------------------------------------------------------- http
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError) -> Optional[float]:
+    value = exc.headers.get("Retry-After") if exc.headers else None
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def http_request(req: urllib.request.Request, sleep: Callable[[float], None] = time.sleep) -> bytes:
+    """Retries on network errors, 429/418 and 5xx. Fails fast on other 4xx (bad symbol, 451, etc.)."""
+    last_error = "unknown error"
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        wait: float = 2 ** attempt
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read(300).decode("utf-8", "replace")
+            except Exception:  # body is diagnostic only
+                body = ""
+            if exc.code in (418, 429) or exc.code >= 500:
+                last_error = f"HTTP {exc.code} {body}".strip()
+                wait = _retry_after_seconds(exc) or wait
+            else:
+                raise FetchError(f"HTTP {exc.code} {body}".strip()) from None
+        except (OSError, http.client.HTTPException) as exc:  # URLError, timeouts, resets
+            last_error = f"{type(exc).__name__}: {exc}"
+        if attempt < MAX_ATTEMPTS:
+            sleep(min(wait, MAX_BACKOFF_S))
+    raise FetchError(f"gave up after {MAX_ATTEMPTS} attempts: {last_error}")
+
+
+# --------------------------------------------------------------------------- market data
+
+
+def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> List[float]:
+    try:
+        rows = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise FetchError(f"invalid JSON from Binance: {exc}") from None
+    if not isinstance(rows, list) or not rows:
+        raise FetchError(f"unexpected kline payload: {str(rows)[:200]}")
+    try:
+        closes = [float(r[4]) for r in rows]
+        last_close_time = int(rows[-1][6])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise FetchError(f"malformed kline row: {exc}") from None
+    if closed_only and last_close_time >= now_ms:
+        closes.pop()  # drop the still-forming candle
+    return closes
+
+
+def fetch_closes(watch: Watch, closed_only: bool) -> List[float]:
+    params = urllib.parse.urlencode({"symbol": watch.symbol, "interval": watch.interval, "limit": KLINE_LIMIT})
+    errors = []
+    endpoints = KLINE_ENDPOINTS[watch.market]
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        endpoints = endpoints[::-1]  # US runners get HTTP 451 from api.binance.com; use the mirror first
+    for base in endpoints:
+        req = urllib.request.Request(f"{base}?{params}", headers={"User-Agent": USER_AGENT})
+        try:
+            return parse_klines(http_request(req), closed_only, int(time.time() * 1000))
+        except FetchError as exc:
+            errors.append(f"{urllib.parse.urlparse(base).netloc}: {exc}")
+    raise FetchError("; ".join(errors))
+
+
+# --------------------------------------------------------------------------- indicator
+
+
+def wilder_rsi(closes: Sequence[float], period: int = 14) -> float:
+    """RSI with Wilder smoothing (RMA seeded by SMA), same as TradingView's ta.rsi."""
+    if period < 1:
+        raise ValueError("period must be >= 1")
+    if len(closes) < period + 1:
+        raise ValueError(f"need at least {period + 1} candles, got {len(closes)}")
+
+    gain_sum = loss_sum = 0.0
+    for i in range(1, period + 1):
+        change = closes[i] - closes[i - 1]
+        gain_sum += max(change, 0.0)
+        loss_sum += max(-change, 0.0)
+    avg_gain, avg_loss = gain_sum / period, loss_sum / period
+
+    for i in range(period + 1, len(closes)):
+        change = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(change, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-change, 0.0)) / period
+
+    if avg_loss == 0:
+        return 100.0
+    if avg_gain == 0:
+        return 0.0
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+
+def ema(closes: Sequence[float], length: int) -> float:
+    """EMA seeded with the SMA of the first `length` closes, like TradingView's ta.ema."""
+    if length < 1:
+        raise ValueError("length must be >= 1")
+    if len(closes) < length:
+        raise ValueError(f"need at least {length} candles for EMA {length}, got {len(closes)}")
+    alpha = 2.0 / (length + 1)
+    value = sum(closes[:length]) / length
+    for price in closes[length:]:
+        value = alpha * price + (1 - alpha) * value
+    return value
+
+
+UPTREND, DOWNTREND = "up", "down"
+
+
+def trend_from_closes(closes: Sequence[float], length: int) -> str:
+    return UPTREND if closes[-1] > ema(closes, length) else DOWNTREND
+
+
+def get_trend(
+    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+) -> Optional[str]:
+    """Price vs EMA on the trend timeframe. None if it can't be determined (logged, never fatal)."""
+    trend_watch = replace(watch, interval=settings.trend_interval)
+    try:
+        closes = fetch(trend_watch, settings.use_closed_candle)
+        return trend_from_closes(closes, settings.trend_ema)
+    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
+        log.warning("%s trend unavailable: %s", watch.symbol, exc)
+        return None
+
+
+def evaluate(rsi: float, watch: Watch, was_inside: bool) -> Tuple[bool, bool]:
+    """Returns (inside_now, should_alert). Alerts once on entry; re-arms after RSI leaves the range."""
+    inside = watch.low <= rsi <= watch.high
+    return inside, inside and not was_inside
+
+
+# --------------------------------------------------------------------------- notify
+
+
+TELEGRAM_MAX_CHARS = 4000  # API limit is 4096
+NTFY_MAX_BYTES = 3800  # ntfy turns bodies over 4096 bytes into attachments; our lines are ASCII
+DEFAULT_NTFY_SERVER = "https://ntfy.sh"
+NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+BARK_MAX_CHARS = 2500  # APNs payload limit is 4 KB including title and metadata
+DEFAULT_BARK_SERVER = "https://api.day.app"
+BARK_KEY_RE = re.compile(r"[A-Za-z0-9]{8,64}")
+
+
+def parse_bark_key(value: str, server: str) -> Tuple[str, str]:
+    """Accepts the bare key or the full URL the Bark app shows (https://api.day.app/KEY/...).
+    Returns (server, key)."""
+    value = value.strip()
+    if value.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlparse(value)
+        parts = [seg for seg in parsed.path.split("/") if seg]
+        if not parts:
+            raise ConfigError("BARK_KEY URL has no key in it")
+        server, value = f"{parsed.scheme}://{parsed.netloc}", parts[0]
+    if not BARK_KEY_RE.fullmatch(value):
+        raise ConfigError("BARK_KEY should be the letters/digits after https://api.day.app/ in the Bark app")
+    server = server.rstrip("/")
+    if not server.startswith("https://"):
+        raise ConfigError("Bark server must use https://")
+    return server, value
+
+
+def _chunk_lines(text: str, limit: int) -> List[str]:
+    chunks: List[str] = []
+    current = ""
+    for line in text.splitlines():
+        line = line[:limit]
+        if current and len(current) + 1 + len(line) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _redact(text: str, secret: Optional[str]) -> str:
+    return text.replace(secret, "***") if secret else text
+
+
+@dataclass(frozen=True)
+class Notifier:
+    telegram: bool
+    macos: bool
+    telegram_token: Optional[str] = None
+    telegram_chat_id: Optional[str] = None
+    ntfy: bool = False
+    ntfy_server: str = DEFAULT_NTFY_SERVER
+    ntfy_topic: Optional[str] = None
+    bark: bool = False
+    bark_server: str = DEFAULT_BARK_SERVER
+    bark_key: Optional[str] = None
+
+    @classmethod
+    def from_settings(cls, settings: Settings, env: Dict[str, str]) -> "Notifier":
+        if not (settings.notify_bark or settings.notify_ntfy or settings.notify_telegram or settings.notify_macos):
+            raise ConfigError("enable at least one of notify.bark / notify.ntfy / notify.telegram / notify.macos")
+
+        bark_server, bark_key = DEFAULT_BARK_SERVER, None
+        if settings.notify_bark:
+            raw_key = env.get("BARK_KEY")
+            if not raw_key:
+                raise ConfigError("Bark is enabled but BARK_KEY is missing in .env")
+            bark_server, bark_key = parse_bark_key(raw_key, env.get("BARK_SERVER") or DEFAULT_BARK_SERVER)
+
+        token = env.get("TELEGRAM_BOT_TOKEN") or None
+        chat_id = env.get("TELEGRAM_CHAT_ID") or None
+        if settings.notify_telegram and not (token and chat_id):
+            raise ConfigError("Telegram is enabled but TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are missing in .env")
+
+        topic = env.get("NTFY_TOPIC") or None
+        server = (env.get("NTFY_SERVER") or DEFAULT_NTFY_SERVER).rstrip("/")
+        if settings.notify_ntfy:
+            if not topic:
+                raise ConfigError("ntfy is enabled but NTFY_TOPIC is missing in .env "
+                                  "(run: python3 rsi_alert.py --new-ntfy-topic)")
+            if not NTFY_TOPIC_RE.fullmatch(topic):
+                raise ConfigError("NTFY_TOPIC may only contain letters, digits, - and _ (max 64 chars)")
+            if len(topic) < 16:
+                log.warning("NTFY_TOPIC is short; anyone who guesses it can read your alerts")
+            if not server.startswith("https://"):
+                raise ConfigError("NTFY_SERVER must start with https://")
+
+        return cls(telegram=settings.notify_telegram, macos=settings.notify_macos,
+                   telegram_token=token, telegram_chat_id=chat_id,
+                   ntfy=settings.notify_ntfy, ntfy_server=server, ntfy_topic=topic,
+                   bark=settings.notify_bark, bark_server=bark_server, bark_key=bark_key)
+
+    def send(self, title: str, text: str, short_text: Optional[str] = None) -> None:
+        """Succeeds if at least one channel delivers."""
+        delivered, errors = 0, []
+        if self.bark:
+            try:
+                for chunk in _chunk_lines(text, BARK_MAX_CHARS):
+                    self._send_bark(title, chunk)
+                delivered += 1
+            except NotifyError as exc:
+                errors.append(f"bark: {exc}")
+        if self.ntfy:
+            try:
+                for chunk in _chunk_lines(text, NTFY_MAX_BYTES):
+                    self._send_ntfy(title, chunk)
+                delivered += 1
+            except NotifyError as exc:
+                errors.append(f"ntfy: {exc}")
+        if self.telegram:
+            try:
+                for chunk in _chunk_lines(f"{title}\n{text}", TELEGRAM_MAX_CHARS):
+                    self._send_telegram(chunk)
+                delivered += 1
+            except NotifyError as exc:
+                errors.append(f"telegram: {exc}")
+        if self.macos:
+            try:
+                self._send_macos(title, (short_text or text)[:240])
+                delivered += 1
+            except NotifyError as exc:
+                errors.append(f"macos: {exc}")
+        if not delivered:
+            raise NotifyError("; ".join(errors))
+        for err in errors:
+            log.warning("partial notification failure: %s", err)
+
+    def _send_bark(self, title: str, text: str) -> None:
+        payload = {
+            "device_key": self.bark_key,
+            "title": title,
+            "body": text,
+            "group": "rsi-alert",
+            "level": "timeSensitive",  # shows through Focus modes if allowed in iOS settings
+        }
+        req = urllib.request.Request(
+            f"{self.bark_server}/push",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"User-Agent": USER_AGENT, "Content-Type": "application/json; charset=utf-8"},
+        )
+        try:
+            resp = json.loads(http_request(req))
+        except (FetchError, json.JSONDecodeError) as exc:
+            raise NotifyError(_redact(str(exc), self.bark_key)) from None
+        if not isinstance(resp, dict) or resp.get("code") != 200:
+            raise NotifyError(_redact(f"Bark rejected the push: {str(resp)[:200]}", self.bark_key))
+
+    def _send_ntfy(self, title: str, text: str) -> None:
+        req = urllib.request.Request(
+            f"{self.ntfy_server}/{self.ntfy_topic}",
+            data=text.encode("utf-8"),
+            method="POST",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Title": title.encode("ascii", "ignore").decode("ascii").strip(" \u00B7"),  # headers must be ASCII
+                "Priority": "high",
+                "Tags": "chart_with_downwards_trend",
+            },
+        )
+        try:
+            resp = json.loads(http_request(req))
+        except (FetchError, json.JSONDecodeError) as exc:
+            raise NotifyError(_redact(str(exc), self.ntfy_topic)) from None
+        if not isinstance(resp, dict) or "id" not in resp:
+            raise NotifyError(f"unexpected ntfy response: {str(resp)[:200]}")
+
+    def _send_telegram(self, text: str) -> None:
+        url = f"https://api.telegram.org/bot{self.telegram_token}/sendMessage"
+        body = urllib.parse.urlencode(
+            {"chat_id": self.telegram_chat_id, "text": text, "disable_web_page_preview": "true"}
+        ).encode()
+        req = urllib.request.Request(url, data=body, method="POST", headers={"User-Agent": USER_AGENT})
+        try:
+            resp = json.loads(http_request(req))
+        except (FetchError, json.JSONDecodeError) as exc:
+            raise NotifyError(_redact(str(exc), self.telegram_token)) from None
+        if not resp.get("ok"):
+            raise NotifyError(_redact(str(resp.get("description", resp)), self.telegram_token))
+
+    @staticmethod
+    def _send_macos(title: str, text: str) -> None:
+        if sys.platform != "darwin":
+            raise NotifyError("not running on macOS")
+        # Pass text as argv, never interpolate into AppleScript source.
+        cmd = [
+            "osascript",
+            "-e", "on run argv",
+            "-e", 'display notification (item 1 of argv) with title (item 2 of argv) sound name "Glass"',
+            "-e", "end run",
+            text, title,
+        ]
+        try:
+            subprocess.run(cmd, check=True, timeout=10, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NotifyError(str(exc)) from None
+
+
+# --------------------------------------------------------------------------- state
+
+
+def load_state(path: Path = STATE_PATH) -> Dict[str, Dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("state root is not an object")
+        return data
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        backup = path.with_suffix(".corrupt.json")
+        log.warning("state file unreadable (%s); moved to %s and starting fresh", exc, backup.name)
+        try:
+            path.replace(backup)
+        except OSError:
+            pass
+        return {}
+
+
+def save_state(state: Dict[str, Dict[str, Any]], path: Path = STATE_PATH) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)  # atomic on the same filesystem
+
+
+# --------------------------------------------------------------------------- run
+
+
+_USD_QUOTES = ("USDT", "USDC", "FDUSD", "TUSD", "BUSD")
+
+
+def _fmt_price(price: float, symbol: str = "") -> str:
+    """$ for USD-quoted pairs; 2 decimals for prices >= 1, up to 8 significant decimals below."""
+    text = f"{price:,.2f}" if price >= 1 else f"{price:,.8f}".rstrip("0").rstrip(".")
+    return f"${text}" if symbol.endswith(_USD_QUOTES) else text
+
+
+TREND_ICONS = {UPTREND: "\U0001F4C8", DOWNTREND: "\U0001F4C9", None: "\u2754"}  # chart up / down / ?
+
+
+def _group_header(w: Watch) -> str:
+    return (f"\U0001F4CA {w.market.capitalize()}  \u00B7  \u23F1 {w.interval}  \u00B7  "
+            f"\U0001F3AF RSI {w.low:g}-{w.high:g}")
+
+
+Hit = Tuple[Watch, float, float, Optional[str]]  # watch, rsi, price, trend
+
+
+def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text). One message for all coins in range,
+    grouped by settings so the shared market/interval/range is shown once."""
+    hits = sorted(hits, key=lambda h: h[1])  # lowest RSI first
+    count = len(hits)
+    title = f"\U0001F514 RSI Alert \u00B7 {count} coin{'s' if count != 1 else ''}"
+
+    groups: Dict[Tuple[str, str, float, float, int], List[Hit]] = {}
+    for hit in hits:
+        w = hit[0]
+        groups.setdefault((w.market, w.interval, w.low, w.high, w.period), []).append(hit)
+
+    blocks: List[str] = []
+    for group in groups.values():
+        lines = [_group_header(group[0][0]), ""]
+        for i, (w, rsi, price, trend) in enumerate(group):
+            if i:
+                lines.append("")  # blank line between coins
+            lines.append(f"{TREND_ICONS[trend]} {w.symbol}")
+            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+        blocks.append("\n".join(lines))
+
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    body = "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _ in hits)
+    return title, body, short
+
+
+def build_trend_message(uptrend: Sequence[str], checked: int, failed: int,
+                        now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    if uptrend:
+        title = f"\U0001F4C8 Uptrend \u00B7 {len(uptrend)} of {checked} coins"
+        body = "\n".join(f"\U0001F4C8 {sym}" for sym in uptrend)
+    else:
+        title = f"\U0001F4C9 No coins in uptrend ({checked} checked)"
+        body = "All coins are below their trend line."
+    if failed:
+        body += f"\n\n\u2754 {failed} coin(s) could not be checked"
+    body += f"\n\n\U0001F552 {stamp}"
+    return title, body, ", ".join(uptrend) or "none"
+
+
+def run_check(
+    settings: Settings,
+    notifier: Optional[Notifier],
+    state: Dict[str, Dict[str, Any]],
+    fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Tuple[Dict[str, Dict[str, Any]], int]:
+    """Checks every coin, then sends ONE notification listing all coins that should alert.
+    repeat_alerts=True: alert on every run while RSI is in range.
+    repeat_alerts=False: alert once when RSI enters the range.
+    Returns (new_state, failure_count). notifier=None means dry run."""
+    new_state: Dict[str, Dict[str, Any]] = {}
+    hits: List[Hit] = []
+    failures = 0
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    for i, watch in enumerate(settings.watches):
+        if i:
+            sleep(REQUEST_GAP_S)
+        prev = state.get(watch.key, {})
+        try:
+            closes = fetch(watch, settings.use_closed_candle)
+            rsi = wilder_rsi(closes, watch.period)
+        except (FetchError, ValueError) as exc:
+            log.error("%s: %s", watch.label, exc)
+            failures += 1
+            if prev:
+                new_state[watch.key] = prev  # keep last known state on transient failure
+            continue
+
+        inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
+        log.info("%-28s RSI(%d)=%6.2f  range %g-%g  %s", watch.label, watch.period, rsi,
+                 watch.low, watch.high, "INSIDE" if inside else "outside")
+        if inside if settings.repeat_alerts else entered:
+            trend = get_trend(watch, settings, fetch)  # only fetched for coins that will alert
+            hits.append((watch, rsi, closes[-1], trend))
+        new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
+
+    if hits and notifier is not None:
+        title, text, short = build_message(hits)
+        try:
+            notifier.send(title, text, short)
+            log.info("notified %d coin(s): %s", len(hits), short)
+        except NotifyError as exc:
+            log.error("notification failed, will retry next run: %s", exc)
+            failures += 1
+            for watch, _, _, _ in hits:  # not marked as alerted, so the next run tries again
+                new_state[watch.key]["inside"] = False
+    elif not hits:
+        log.info("no coins in range")
+
+    return new_state, failures
+
+
+DAILY_TREND_KEY = "__daily_trend__"
+
+
+def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+                    sleep: Callable[[float], None] = time.sleep) -> Tuple[List[str], int, int]:
+    """Returns (uptrend_symbols, checked_count, failed_count)."""
+    uptrend: List[str] = []
+    failed = 0
+    symbols_seen = set()
+    for i, watch in enumerate(settings.watches):
+        if watch.symbol in symbols_seen:
+            continue
+        symbols_seen.add(watch.symbol)
+        if i:
+            sleep(REQUEST_GAP_S)
+        trend = get_trend(watch, settings, fetch)
+        log.info("%-12s trend (%s EMA %d): %s", watch.symbol, settings.trend_interval, settings.trend_ema,
+                 {UPTREND: "UP", DOWNTREND: "down"}.get(trend, "unknown"))
+        if trend is None:
+            failed += 1
+        elif trend == UPTREND:
+            uptrend.append(watch.symbol)
+    return uptrend, len(symbols_seen), failed
+
+
+def daily_trend_due(settings: Settings, state: Dict[str, Any], now: datetime) -> bool:
+    """Due once per local day, at or after the configured time. Catches up if the Mac was asleep."""
+    if not settings.daily_trend_enabled:
+        return False
+    hour, minute = settings.daily_trend_time
+    if (now.hour, now.minute) < (hour, minute):
+        return False
+    return state.get(DAILY_TREND_KEY, {}).get("last_sent") != now.date().isoformat()
+
+
+def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
+                     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+                     sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Returns True if delivered."""
+    uptrend, checked, failed = collect_uptrend(settings, fetch, sleep)
+    if failed == checked:
+        log.error("daily trend: no coin could be checked; will retry next run")
+        return False
+    title, body, short = build_trend_message(uptrend, checked, failed, now)
+    try:
+        notifier.send(title, body, short)
+    except NotifyError as exc:
+        log.error("daily trend notification failed, will retry next run: %s", exc)
+        return False
+    log.info("daily trend sent: %s", short)
+    return True
+
+
+def print_chat_ids(token: str) -> None:
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getUpdates",
+                                 headers={"User-Agent": USER_AGENT})
+    try:
+        data = json.loads(http_request(req))
+    except (FetchError, json.JSONDecodeError) as exc:
+        raise NotifyError(_redact(str(exc), token)) from None
+    if not data.get("ok"):
+        raise NotifyError(_redact(str(data.get("description", data)), token))
+    chats: Dict[int, str] = {}
+    for update in data.get("result", []):
+        msg = update.get("message") or update.get("channel_post") or {}
+        chat = msg.get("chat") or {}
+        if "id" in chat:
+            chats[chat["id"]] = chat.get("username") or chat.get("title") or chat.get("first_name", "")
+    if not chats:
+        print("No messages found. Open your bot in Telegram, press Start or send it any message, then run again.")
+    for chat_id, name in chats.items():
+        print(f"TELEGRAM_CHAT_ID={chat_id}    ({name})")
+
+
+def setup_logging(to_file: bool) -> None:
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
+    log.setLevel(logging.INFO)
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    log.addHandler(console)
+    if to_file:
+        file_handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(fmt)
+        log.addHandler(file_handler)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Binance RSI range alerts")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--dry-run", action="store_true", help="print RSI values; send and save nothing")
+    group.add_argument("--test-notify", action="store_true", help="send a test notification")
+    group.add_argument("--trend-now", action="store_true", help="send the daily uptrend list now (test)")
+    parser.add_argument("--no-daily", action="store_true",
+                        help="skip the daily trend alert (when another scheduler sends it, e.g. GitHub Actions)")
+    group.add_argument("--new-ntfy-topic", action="store_true", help="print a new random private ntfy topic")
+    group.add_argument("--get-chat-id", action="store_true", help="list Telegram chat ids that messaged your bot")
+    args = parser.parse_args(argv)
+
+    if args.new_ntfy_topic:
+        print(f"NTFY_TOPIC=rsi-{secrets.token_hex(12)}")
+        return EXIT_OK
+
+    setup_logging(to_file=not (args.dry_run or args.get_chat_id))
+
+    try:
+        env = load_env()
+        if args.get_chat_id:
+            token = env.get("TELEGRAM_BOT_TOKEN")
+            if not token:
+                raise ConfigError("put TELEGRAM_BOT_TOKEN in .env first")
+            print_chat_ids(token)
+            return EXIT_OK
+
+        settings = load_settings()
+        if args.dry_run:
+            try:
+                Notifier.from_settings(settings, env)
+            except ConfigError as exc:
+                log.warning("notifications not ready (fine for a dry run): %s", exc)
+            _, failures = run_check(settings, None, load_state())
+            if settings.daily_trend_enabled:
+                uptrend, checked, failed = collect_uptrend(settings)
+                log.info("daily trend preview (%02d:%02d): %d/%d uptrend: %s", *settings.daily_trend_time,
+                         len(uptrend), checked, ", ".join(uptrend) or "none")
+                failures += failed
+            return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
+        notifier = Notifier.from_settings(settings, env)
+    except ConfigError as exc:
+        log.error("config error: %s", exc)
+        return EXIT_CONFIG_ERROR
+    except NotifyError as exc:
+        log.error("telegram error: %s", exc)
+        return EXIT_PARTIAL_FAILURE
+
+    if args.test_notify:
+        try:
+            notifier.send("RSI alert: test", "If you can read this, notifications work.")
+            log.info("test notification sent")
+            return EXIT_OK
+        except NotifyError as exc:
+            log.error("test notification failed: %s", exc)
+            return EXIT_PARTIAL_FAILURE
+
+    if args.trend_now:
+        return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
+
+    active_keys = {w.key for w in settings.watches}
+    state = load_state()
+    meta = {k: v for k, v in state.items() if k.startswith("__")}
+    state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
+    new_state, failures = run_check(settings, notifier, state)
+
+    now = datetime.now()
+    if not args.no_daily and daily_trend_due(settings, meta, now):
+        if send_daily_trend(settings, notifier, now):
+            meta[DAILY_TREND_KEY] = {"last_sent": now.date().isoformat()}
+        else:
+            failures += 1
+    new_state.update(meta)
+    try:
+        save_state(new_state)
+    except OSError as exc:
+        log.error("could not save state (duplicate alerts possible next run): %s", exc)
+        failures += 1
+    return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

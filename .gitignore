@@ -1,0 +1,10 @@
+# Secrets: never commit. The Bark key lives in GitHub Secrets instead.
+.env
+
+# Runtime files
+state.json
+state.*.json
+*.log
+*.log.*
+__pycache__/
+.DS_Store

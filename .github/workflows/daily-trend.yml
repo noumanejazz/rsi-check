@@ -1,0 +1,21 @@
+name: Daily trend
+
+on:
+  schedule:
+    - cron: "0 7 * * *"     # 07:00 UTC = 12:00 PM Pakistan (PKT, UTC+5). Change the hour to move it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Send uptrend list
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: python3 rsi_alert.py --trend-now

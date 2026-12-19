@@ -44,7 +44,11 @@
   "trend_interval": "4h",
   "trend_ema": 200,
   "daily_trend_alert": true,
-  "daily_trend_time": "12:00",
+  "daily_trend_times": ["00:00", "12:00"],
+
+  "level_alert": false,
+  "rsi_level": 30,
+  "rsi_level_tolerance": 0.5,
 
   "alert_once_per_entry": false,
   "use_closed_candle": false,

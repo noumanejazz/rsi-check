@@ -1,8 +1,9 @@
-name: Hourly trend
+name: Twice-daily trend
 
 on:
   schedule:
-    - cron: "3 * * * *"     # every hour at :03 UTC (off the busy top of the hour)
+    # 07:03 and 19:03 UTC = 12:03 and 00:03 Pakistan time (PKT = UTC+5). Off the busy top-of-hour minute.
+    - cron: "3 7,19 * * *"
   workflow_dispatch:        # "Run workflow" button for manual tests
 
 permissions:

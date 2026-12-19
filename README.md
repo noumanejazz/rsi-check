@@ -1,8 +1,16 @@
 # RSI Alert (Binance → iPhone push via Bark, runs on your Mac)
 
-Checks RSI for your list of Binance coins every 30 min. Every check where any coin is inside your
-RSI range, you get ONE phone notification listing all of them. It keeps alerting each check for as long
-as RSI stays in range. No paid services, no pip installs.
+Checks RSI for your list of Binance coins on an interval you choose when you install (`./install.sh 5s`,
+`2m`, `10m`, `1h`, up to `1d`; default 30 min). It sends up to three kinds of phone notification, each one
+combined message, never one per coin:
+
+1. **RSI range**: every check where any coin is inside your RSI range, one push listing all of them. It keeps
+   alerting each check for as long as RSI stays in range.
+2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 30)
+   **and** whose trend is up. Coins in a downtrend are skipped.
+3. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
+
+No paid services, no pip installs.
 
 ## 1. Put the folder somewhere launchd can read
 
@@ -47,7 +55,11 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
   "trend_interval": "4h",
   "trend_ema": 200,
   "daily_trend_alert": true,
-  "daily_trend_time": "12:00",
+  "daily_trend_times": ["00:00", "12:00"],
+
+  "level_alert": true,
+  "rsi_level": 30,
+  "rsi_level_tolerance": 0.5,
 
   "alert_once_per_entry": false,
   "use_closed_candle": false,
@@ -65,8 +77,11 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
 | `coin_overrides` | Off when `{}`. Gives specific coins different settings (see below) |
 | `alert_once_per_entry` | `false` (default): alert every check while RSI is in range. `true`: one alert when RSI enters, then quiet until it leaves and comes back |
 | `trend_interval` / `trend_ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
-| `daily_trend_alert` | `true`: one push per day (Mac install only; on GitHub it is hourly, see the last section) listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `daily_trend_time` | Mac install only. 24-hour `"HH:MM"`, your Mac's local time. `"12:00"` = noon, `"00:00"` = midnight. If the Mac was asleep, it sends at the next check that day |
+| `daily_trend_alert` | `true`: send the uptrend list at each time in `daily_trend_times` (twice a day by default), listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
+| `daily_trend_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
+| `level_alert` | `true`: turn on the RSI level push (default `false`) |
+| `rsi_level` | The RSI value to watch, 0-100, for example `30`. Uses each coin's own `interval` and `period` (1h today), so it is the same RSI as the range alert |
+| `rsi_level_tolerance` | How close counts as "at the value", default `0.5`. `30` with `0.5` means RSI from 29.5 to 30.5. The coin must also be in an uptrend (price above the `trend_ema` EMA on `trend_interval`); downtrend coins never alert |
 | `use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 | `notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 
@@ -88,10 +103,24 @@ The coin must also be in `coins`.
 
 ```bash
 python3 rsi_alert.py --dry-run      # compare these RSI numbers to TradingView
-./install.sh                        # every 30 min; or ./install.sh 900 for 15 min
+./install.sh                        # every 30 min (default)
+./install.sh 5m                     # or any interval: 5s  30s  2m  10m  1h  1d  (a bare number = seconds)
 ```
 
+The interval is a number plus `s`, `m`, `h` or `d`, from `1s` to `1d` (1 day is the maximum). At each run you
+get the RSI range push and, if `level_alert` is on, the RSI level push. The uptrend list goes out at the
+times in `daily_trend_times`.
+
 The installer runs a dry run and sends a test notification before scheduling.
+
+Good to know about the interval:
+- **The real gap is run time + interval.** One run takes about 20 s for 31 coins. launchd never overlaps runs and
+  waits the interval after a run ends, so `5s` is a new run about every 25 s.
+  (The installer also lowers launchd's own 10 s minimum when you pick under 10 s, otherwise `5s` would run every 10 s.)
+- **Short intervals mean many pushes** while a coin stays in range or at the level. Set
+  `"alert_once_per_entry": true` to be told once when it enters (this works on the Mac because `state.json` is kept).
+- **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
+  up to an hour late. Use `30m` or less to keep it on time.
 
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
 
@@ -108,7 +137,7 @@ If the Mac sleeps anyway, missed checks are skipped and one check runs on wake.
 |---|---|
 | See activity | `tail -f ~/rsi-alert/rsi_alert.log` |
 | Change coins or range | edit `config.json` (takes effect next run, no reinstall) |
-| Change interval | `./install.sh 600` |
+| Change interval | `./install.sh 10m` (reinstalls with the new interval) |
 | Stop | `./uninstall.sh` |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
@@ -130,7 +159,7 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 | Workflow | Schedule | Runs |
 |---|---|---|
 | `.github/workflows/rsi.yml` | every 5 min, at :02, :07, :12 ... :57 (UTC) | `python3 rsi_alert.py --no-daily` |
-| `.github/workflows/trend.yml` ("Hourly trend") | every hour at :03 (UTC) | `python3 rsi_alert.py --trend-now` |
+| `.github/workflows/trend.yml` ("Twice-daily trend") | 07:03 and 19:03 UTC = 12:03 and 00:03 Pakistan time | `python3 rsi_alert.py --trend-now` |
 
 1. Create a **public** repo on GitHub (e.g. `rsi-alert`), with no README.
 2. Push this folder:
@@ -145,12 +174,14 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
    ```
 3. Repo → Settings → Secrets and variables → Actions → **New repository secret**:
    name `BARK_KEY`, value = your Bark URL or key.
-4. Repo → Actions → **RSI check** → Run workflow. Then **Hourly trend** → Run workflow. Check your iPhone.
+4. Repo → Actions → **RSI check** → Run workflow. Then **Twice-daily trend** → Run workflow. Check your iPhone.
 5. Stop the Mac copy so you don't get double alerts: `./uninstall.sh`.
 
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
-- To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5). `daily_trend_time` in config is ignored here, and so is the once-a-day limit (the list goes out every hour).
+- To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5, so `3 7,19 * * *` is 12:03 and 00:03 PKT). `daily_trend_times` in config is ignored here: every run of that workflow sends the list.
+- The RSI level push runs inside the every-5-minutes RSI check, so it needs no extra workflow. Keep `alert_once_per_entry` `false` here.
+- `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.
 - GitHub can start scheduled runs 5-15 min late when busy.

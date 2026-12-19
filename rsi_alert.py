@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Binance RSI range alerts.
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only) and a twice-daily uptrend list.
 
-Runs ONE check per invocation; launchd schedules it (see install.sh).
+Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
 Standard library only, Python 3.9+.
 
 Usage:
     python3 rsi_alert.py                 # normal check (used by launchd)
     python3 rsi_alert.py --dry-run       # print RSI values, send nothing, save nothing
     python3 rsi_alert.py --test-notify   # send a test notification
-    python3 rsi_alert.py --trend-now     # send the daily uptrend list right now (for testing)
-    python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the daily list separately)
+    python3 rsi_alert.py --trend-now     # send the uptrend list right now (for testing)
+    python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the trend list separately)
     python3 rsi_alert.py --new-ntfy-topic  # generate a private ntfy topic name
     python3 rsi_alert.py --get-chat-id   # print Telegram chat ids that messaged your bot
 """
@@ -110,7 +110,10 @@ class Settings:
     trend_interval: str = "4h"
     trend_ema: int = 200
     daily_trend_enabled: bool = False
-    daily_trend_time: Tuple[int, int] = (12, 0)
+    daily_trend_times: Tuple[Tuple[int, int], ...] = ((0, 0), (12, 0))
+    level_enabled: bool = False
+    rsi_level: float = 30.0
+    rsi_level_tolerance: float = 0.5
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -161,6 +164,31 @@ def _parse_time(value: Any, key: str) -> Tuple[int, int]:
     if not match:
         raise ConfigError(f'{key} must be 24-hour "HH:MM", e.g. "12:00" for noon (got {value!r})')
     return int(match.group(1)), int(match.group(2))
+
+
+def _parse_times(data: Dict[str, Any]) -> Tuple[Tuple[int, int], ...]:
+    """`daily_trend_times` is a list of "HH:MM". The old single `daily_trend_time` is still accepted."""
+    if "daily_trend_times" in data:
+        raw = data["daily_trend_times"]
+        key = "daily_trend_times"
+        if not isinstance(raw, list) or not raw:
+            raise ConfigError('daily_trend_times must be a non-empty list, e.g. ["00:00", "12:00"]')
+    elif "daily_trend_time" in data:
+        raw, key = [data["daily_trend_time"]], "daily_trend_time"
+    else:
+        return ((0, 0), (12, 0))
+    return tuple(sorted({_parse_time(item, key) for item in raw}))
+
+
+def _get_number(data: Dict[str, Any], key: str, default: float, low: float, high: float,
+                low_inclusive: bool = True) -> float:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{key} must be a number (got {value!r})")
+    if not (low <= value if low_inclusive else low < value) or value > high:
+        bounds = f"{low:g} <= {key} <= {high:g}" if low_inclusive else f"{low:g} < {key} <= {high:g}"
+        raise ConfigError(f"{key} must satisfy {bounds} (got {value!r})")
+    return float(value)
 
 
 def _parse_overrides(raw: Any) -> Dict[str, Dict[str, Any]]:
@@ -237,7 +265,10 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         trend_interval=trend_interval,
         trend_ema=trend_ema,
         daily_trend_enabled=_get_bool(data, "daily_trend_alert", False),
-        daily_trend_time=_parse_time(data.get("daily_trend_time", "12:00"), "daily_trend_time"),
+        daily_trend_times=_parse_times(data),
+        level_enabled=_get_bool(data, "level_alert", False),
+        rsi_level=_get_number(data, "rsi_level", 30.0, 0, 100),
+        rsi_level_tolerance=_get_number(data, "rsi_level_tolerance", 0.5, 0, 10, low_inclusive=False),
     )
 
 
@@ -404,10 +435,25 @@ def get_rsi(
         return None
 
 
+def evaluate_band(rsi: float, low: float, high: float, was_inside: bool) -> Tuple[bool, bool]:
+    """Returns (inside_now, entered). `entered` is True only on the run where RSI moves into [low, high]."""
+    inside = low <= rsi <= high
+    return inside, inside and not was_inside
+
+
 def evaluate(rsi: float, watch: Watch, was_inside: bool) -> Tuple[bool, bool]:
     """Returns (inside_now, should_alert). Alerts once on entry; re-arms after RSI leaves the range."""
-    inside = watch.low <= rsi <= watch.high
-    return inside, inside and not was_inside
+    return evaluate_band(rsi, watch.low, watch.high, was_inside)
+
+
+def at_level(rsi: float, settings: Settings) -> bool:
+    """True when RSI is within rsi_level +/- rsi_level_tolerance (inclusive)."""
+    return abs(rsi - settings.rsi_level) <= settings.rsi_level_tolerance
+
+
+def level_state_key(watch: Watch, settings: Settings) -> str:
+    """State key for the level alert; changing the level or tolerance starts from a clean slate."""
+    return f"level:{watch.key}:{settings.rsi_level:g}+-{settings.rsi_level_tolerance:g}"
 
 
 # --------------------------------------------------------------------------- notify
@@ -691,6 +737,41 @@ def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[
     return title, body, short
 
 
+LevelHit = Tuple[Watch, float, float]  # watch, rsi, price (the trend is always up for a level hit)
+
+
+def build_level_message(hits: Sequence[LevelHit], settings: Settings,
+                        now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for coins sitting at the RSI level while in an uptrend."""
+    hits = sorted(hits, key=lambda h: h[1])  # lowest RSI first
+    count = len(hits)
+    level = f"{settings.rsi_level:g}"
+    title = f"\U0001F3AF RSI {level} · Uptrend · {count} coin{'s' if count != 1 else ''}"
+
+    groups: Dict[Tuple[str, str, int], List[LevelHit]] = {}
+    for hit in hits:
+        w = hit[0]
+        groups.setdefault((w.market, w.interval, w.period), []).append(hit)
+
+    blocks: List[str] = []
+    for group in groups.values():
+        w0 = group[0][0]
+        lines = [f"\U0001F4CA {w0.market.capitalize()}  ·  ⏱ {w0.interval}  ·  "
+                 f"\U0001F3AF RSI {level} ±{settings.rsi_level_tolerance:g}", ""]
+        for i, (w, rsi, price) in enumerate(group):
+            if i:
+                lines.append("")  # blank line between coins
+            lines.append(f"{TREND_ICONS[UPTREND]} {w.symbol}")
+            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+        blocks.append("\n".join(lines))
+
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    trend_line = f"{TREND_ICONS[UPTREND]} Uptrend · {settings.trend_interval} EMA {settings.trend_ema}"
+    body = trend_line + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _ in hits)
+    return title, body, short
+
+
 UptrendCoin = Tuple[str, Optional[float]]  # symbol, current RSI (None = could not be fetched)
 
 
@@ -722,19 +803,30 @@ def run_check(
     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Checks every coin, then sends ONE notification listing all coins that should alert.
-    repeat_alerts=True: alert on every run while RSI is in range.
-    repeat_alerts=False: alert once when RSI enters the range.
+    """Checks every coin, then sends up to TWO notifications (never one per coin):
+      1. the RSI range alert: every coin whose RSI is inside its range;
+      2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend.
+    repeat_alerts=True: alert on every run while the condition holds.
+    repeat_alerts=False: alert once when the condition becomes true.
     Returns (new_state, failure_count). notifier=None means dry run."""
     new_state: Dict[str, Dict[str, Any]] = {}
     hits: List[Hit] = []
+    level_hits: List[LevelHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
+
+    def trend_of(w: Watch) -> Optional[str]:
+        if (w.market, w.symbol) not in trends:
+            trends[(w.market, w.symbol)] = get_trend(w, settings, fetch)
+        return trends[(w.market, w.symbol)]
 
     for i, watch in enumerate(settings.watches):
         if i:
             sleep(REQUEST_GAP_S)
         prev = state.get(watch.key, {})
+        level_key = level_state_key(watch, settings)
+        level_prev = state.get(level_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -743,15 +835,33 @@ def run_check(
             failures += 1
             if prev:
                 new_state[watch.key] = prev  # keep last known state on transient failure
+            if level_prev:
+                new_state[level_key] = level_prev
             continue
 
         inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
         log.info("%-28s RSI(%d)=%6.2f  range %g-%g  %s", watch.label, watch.period, rsi,
                  watch.low, watch.high, "INSIDE" if inside else "outside")
         if inside if settings.repeat_alerts else entered:
-            trend = get_trend(watch, settings, fetch)  # only fetched for coins that will alert
+            trend = trend_of(watch)  # only fetched for coins that will alert
             hits.append((watch, rsi, closes[-1], trend))
         new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
+
+        if settings.level_enabled:
+            active = False  # at the level AND in an uptrend
+            if at_level(rsi, settings):
+                trend = trend_of(watch)
+                if trend is None:
+                    log.warning("%s at RSI level %g but trend unknown; level alert skipped",
+                                watch.symbol, settings.rsi_level)
+                active = trend == UPTREND
+                log.info("%-28s at RSI level %g: trend %s -> %s", watch.label, settings.rsi_level,
+                         {UPTREND: "up", DOWNTREND: "down"}.get(trend, "unknown"),
+                         "ALERT" if active else "skip")
+            was_active = bool(level_prev.get("inside", False))
+            if active if settings.repeat_alerts else active and not was_active:
+                level_hits.append((watch, rsi, closes[-1]))
+            new_state[level_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)
@@ -765,6 +875,19 @@ def run_check(
                 new_state[watch.key]["inside"] = False
     elif not hits:
         log.info("no coins in range")
+
+    if level_hits and notifier is not None:
+        title, text, short = build_level_message(level_hits, settings)
+        try:
+            notifier.send(title, text, short)
+            log.info("level alert sent for %d coin(s): %s", len(level_hits), short)
+        except NotifyError as exc:
+            log.error("level notification failed, will retry next run: %s", exc)
+            failures += 1
+            for watch, _, _ in level_hits:
+                new_state[level_state_key(watch, settings)]["inside"] = False
+    elif settings.level_enabled and not level_hits:
+        log.info("no coins at RSI level %g in an uptrend", settings.rsi_level)
 
     return new_state, failures
 
@@ -797,14 +920,19 @@ def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[floa
     return uptrend, len(symbols_seen), failed
 
 
-def daily_trend_due(settings: Settings, state: Dict[str, Any], now: datetime) -> bool:
-    """Due once per local day, at or after the configured time. Catches up if the Mac was asleep."""
+def due_trend_slot(settings: Settings, state: Dict[str, Any], now: datetime) -> Optional[str]:
+    """The trend list is sent once per configured local time (daily_trend_times, e.g. 00:00 and 12:00).
+    Returns the slot id ("YYYY-MM-DD HH:MM") that is due now, or None. Only the latest slot that has
+    already passed today counts, and it is due until it has been sent, so a Mac that was asleep at the
+    exact minute catches up on the next run (a missed 00:00 never turns into two pushes)."""
     if not settings.daily_trend_enabled:
-        return False
-    hour, minute = settings.daily_trend_time
-    if (now.hour, now.minute) < (hour, minute):
-        return False
-    return state.get(DAILY_TREND_KEY, {}).get("last_sent") != now.date().isoformat()
+        return None
+    passed = sorted(t for t in settings.daily_trend_times if t <= (now.hour, now.minute))
+    if not passed:
+        return None
+    hour, minute = passed[-1]
+    slot = f"{now.date().isoformat()} {hour:02d}:{minute:02d}"
+    return None if state.get(DAILY_TREND_KEY, {}).get("last_slot") == slot else slot
 
 
 def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
@@ -863,7 +991,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--dry-run", action="store_true", help="print RSI values; send and save nothing")
     group.add_argument("--test-notify", action="store_true", help="send a test notification")
-    group.add_argument("--trend-now", action="store_true", help="send the daily uptrend list now (test)")
+    group.add_argument("--trend-now", action="store_true", help="send the uptrend list now (test)")
     parser.add_argument("--no-daily", action="store_true",
                         help="skip the daily trend alert (when another scheduler sends it, e.g. GitHub Actions)")
     group.add_argument("--new-ntfy-topic", action="store_true", help="print a new random private ntfy topic")
@@ -894,7 +1022,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _, failures = run_check(settings, None, load_state())
             if settings.daily_trend_enabled:
                 uptrend, checked, failed = collect_uptrend(settings)
-                log.info("daily trend preview (%02d:%02d): %d/%d uptrend: %s", *settings.daily_trend_time,
+                times = ", ".join(f"{h:02d}:{m:02d}" for h, m in settings.daily_trend_times)
+                log.info("trend list preview (sent at %s): %d/%d uptrend: %s", times,
                          len(uptrend), checked, build_trend_message(uptrend, checked, failed)[2])
                 failures += failed
             return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
@@ -919,15 +1048,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
 
     active_keys = {w.key for w in settings.watches}
+    if settings.level_enabled:
+        active_keys |= {level_state_key(w, settings) for w in settings.watches}
     state = load_state()
     meta = {k: v for k, v in state.items() if k.startswith("__")}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     new_state, failures = run_check(settings, notifier, state)
 
     now = datetime.now()
-    if not args.no_daily and daily_trend_due(settings, meta, now):
+    slot = None if args.no_daily else due_trend_slot(settings, meta, now)
+    if slot:
         if send_daily_trend(settings, notifier, now):
-            meta[DAILY_TREND_KEY] = {"last_sent": now.date().isoformat()}
+            meta[DAILY_TREND_KEY] = {"last_slot": slot}
         else:
             failures += 1
     new_state.update(meta)

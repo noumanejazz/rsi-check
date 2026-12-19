@@ -86,13 +86,25 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(s.repeat_alerts)
 
     def test_trend_settings(self):
-        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "daily_trend_alert": True, "daily_trend_time": "9:05",
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "daily_trend_alert": True,
+                       "daily_trend_times": ["12:00", "0:00", "12:00"],  # unsorted + duplicate
                        "trend_interval": "1d", "trend_ema": 50})
-        self.assertEqual((s.daily_trend_enabled, s.daily_trend_time, s.trend_interval, s.trend_ema),
-                         (True, (9, 5), "1d", 50))
+        self.assertEqual((s.daily_trend_enabled, s.daily_trend_times, s.trend_interval, s.trend_ema),
+                         (True, ((0, 0), (12, 0)), "1d", 50))
         d = self.load({**self.BASE, "coins": ["BTCUSDT"]})
-        self.assertEqual((d.daily_trend_enabled, d.daily_trend_time, d.trend_interval, d.trend_ema),
-                         (False, (12, 0), "4h", 200))
+        self.assertEqual((d.daily_trend_enabled, d.daily_trend_times, d.trend_interval, d.trend_ema),
+                         (False, ((0, 0), (12, 0)), "4h", 200))
+
+    def test_legacy_single_trend_time_still_works(self):
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "daily_trend_time": "9:05"})
+        self.assertEqual(s.daily_trend_times, ((9, 5),))
+
+    def test_level_settings(self):
+        d = self.load({**self.BASE, "coins": ["BTCUSDT"]})
+        self.assertEqual((d.level_enabled, d.rsi_level, d.rsi_level_tolerance), (False, 30.0, 0.5))
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "level_alert": True, "rsi_level": 27.5,
+                       "rsi_level_tolerance": 1})
+        self.assertEqual((s.level_enabled, s.rsi_level, s.rsi_level_tolerance), (True, 27.5, 1.0))
 
     def test_coin_overrides(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT", "ethusdt"],
@@ -128,6 +140,17 @@ class ConfigTests(unittest.TestCase):
             {"interval": "1h", "coins": ["BTCUSDT"]},  # no range
             {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_time": "12pm"},
             {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_time": "24:00"},
+            {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_times": []},
+            {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_times": "12:00"},
+            {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_times": ["00:00", "12pm"]},
+            {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_times": [12]},
+            {**self.BASE, "coins": ["BTCUSDT"], "level_alert": "true"},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level": "30"},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level": True},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level": 101},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level": -1},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level_tolerance": 0},
+            {**self.BASE, "coins": ["BTCUSDT"], "rsi_level_tolerance": 11},
             {**self.BASE, "coins": ["BTCUSDT"], "trend_interval": "5h"},
             {**self.BASE, "coins": ["BTCUSDT"], "trend_ema": 600},
             {**self.BASE, "coins": ["BTCUSDT"], "daily_trend_alert": "true"},
@@ -368,21 +391,45 @@ class TrendTests(unittest.TestCase):
         self.assertEqual(seen, ["4h"])
         self.assertIsNone(ra.get_trend(watch(), s, lambda *_: [1.0] * 50))  # too few candles
 
-    def settings(self, enabled=True, at=(12, 0)):
+    def settings(self, enabled=True, at=((0, 0), (12, 0))):
         return ra.Settings(watches=(watch(symbol="BTCUSDT"), watch(symbol="ETHUSDT")), use_closed_candle=False,
                            repeat_alerts=True, notify_bark=True, notify_ntfy=False, notify_telegram=False,
-                           notify_macos=False, daily_trend_enabled=enabled, daily_trend_time=at)
+                           notify_macos=False, daily_trend_enabled=enabled, daily_trend_times=at)
 
-    def test_daily_due(self):
+    def test_trend_slots_twice_a_day(self):
         from datetime import datetime
         s = self.settings()
-        self.assertFalse(ra.daily_trend_due(s, {}, datetime(2026, 12, 19, 11, 59)))
-        self.assertTrue(ra.daily_trend_due(s, {}, datetime(2026, 12, 19, 12, 0)))
-        self.assertTrue(ra.daily_trend_due(s, {}, datetime(2026, 12, 19, 18, 30)))  # catch-up after sleep
-        sent = {ra.DAILY_TREND_KEY: {"last_sent": "2026-12-19"}}
-        self.assertFalse(ra.daily_trend_due(s, sent, datetime(2026, 12, 19, 18, 30)))
-        self.assertTrue(ra.daily_trend_due(s, sent, datetime(2026, 12, 20, 12, 5)))
-        self.assertFalse(ra.daily_trend_due(self.settings(enabled=False), {}, datetime(2026, 12, 19, 13, 0)))
+        slot = lambda state, *t: ra.due_trend_slot(s, state, datetime(2026, 12, *t))
+        mark = lambda slot_id: {ra.DAILY_TREND_KEY: {"last_slot": slot_id}}
+
+        self.assertEqual(slot({}, 19, 0, 0), "2026-12-19 00:00")          # midnight
+        self.assertEqual(slot({}, 19, 0, 7), "2026-12-19 00:00")          # a few minutes late
+        self.assertIsNone(slot(mark("2026-12-19 00:00"), 19, 0, 7))       # already sent
+        self.assertIsNone(slot(mark("2026-12-19 00:00"), 19, 11, 59))     # nothing due before noon
+        self.assertEqual(slot(mark("2026-12-19 00:00"), 19, 12, 0), "2026-12-19 12:00")
+        self.assertIsNone(slot(mark("2026-12-19 12:00"), 19, 12, 5))
+        self.assertIsNone(slot(mark("2026-12-19 12:00"), 19, 23, 59))
+        self.assertEqual(slot(mark("2026-12-19 12:00"), 20, 0, 3), "2026-12-20 00:00")  # next midnight
+
+    def test_trend_slot_catches_up_once_after_sleep(self):
+        from datetime import datetime
+        s = self.settings()
+        # Mac asleep through midnight and wakes at 09:00: the missed 00:00 slot goes out, once
+        self.assertEqual(ra.due_trend_slot(s, {}, datetime(2026, 12, 19, 9, 0)), "2026-12-19 00:00")
+        sent = {ra.DAILY_TREND_KEY: {"last_slot": "2026-12-19 00:00"}}
+        self.assertIsNone(ra.due_trend_slot(s, sent, datetime(2026, 12, 19, 9, 5)))
+        # asleep through both slots and wakes at 14:00: only the latest slot is sent (one push, not two)
+        self.assertEqual(ra.due_trend_slot(s, {}, datetime(2026, 12, 19, 14, 0)), "2026-12-19 12:00")
+
+    def test_trend_slot_disabled_and_single_time(self):
+        from datetime import datetime
+        self.assertIsNone(ra.due_trend_slot(self.settings(enabled=False), {}, datetime(2026, 12, 19, 13, 0)))
+        one = self.settings(at=((9, 5),))
+        self.assertIsNone(ra.due_trend_slot(one, {}, datetime(2026, 12, 19, 9, 4)))
+        self.assertEqual(ra.due_trend_slot(one, {}, datetime(2026, 12, 19, 9, 5)), "2026-12-19 09:05")
+        # unsorted times are handled
+        mixed = self.settings(at=((12, 0), (0, 0)))
+        self.assertEqual(ra.due_trend_slot(mixed, {}, datetime(2026, 12, 19, 12, 1)), "2026-12-19 12:00")
 
     def test_send_daily_trend_lists_only_uptrend(self):
         from datetime import datetime
@@ -454,6 +501,380 @@ class StateTests(unittest.TestCase):
 class RedactTests(unittest.TestCase):
     def test_token_redacted(self):
         self.assertEqual(ra._redact("bad bot123:abc url", "123:abc"), "bad bot*** url")
+
+
+def _walk(seed, n=300):
+    import random
+    rnd = random.Random(seed)
+    closes = [100.0]
+    for _ in range(n - 1):
+        closes.append(closes[-1] * (1 + rnd.gauss(0, 0.01)))
+    return closes
+
+
+WALK = _walk(3)                        # a 1h series whose RSI is somewhere in the middle
+WALK_RSI = ra.wilder_rsi(WALK, 14)
+UP_4H = [float(i) for i in range(300)]          # price above EMA 200 -> uptrend
+DOWN_4H = [float(300 - i) for i in range(300)]  # price below EMA 200 -> downtrend
+
+
+class LevelAlertTests(unittest.TestCase):
+    """RSI level alert: RSI within level +/- tolerance AND uptrend on trend_interval."""
+
+    def settings(self, *watches, repeat=True, level=None, tol=0.5, enabled=True):
+        return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=repeat, notify_bark=True,
+                           notify_ntfy=False, notify_telegram=False, notify_macos=False, level_enabled=enabled,
+                           rsi_level=WALK_RSI if level is None else level, rsi_level_tolerance=tol)
+
+    @staticmethod
+    def fetcher(trend=UP_4H, rsi_closes=WALK, trend_calls=None):
+        def fetch(w, _closed):
+            if w.interval == "4h":  # trend_interval
+                if trend_calls is not None:
+                    trend_calls.append(w.symbol)
+                if isinstance(trend, Exception):
+                    raise trend
+                return trend
+            return rsi_closes
+        return fetch
+
+    @staticmethod
+    def kinds(notifier):
+        return ["level" if t.startswith("\U0001F3AF") else "range" for t, _ in notifier.sent]
+
+    def test_uptrend_at_level_sends_a_second_separate_push(self):
+        w = watch(low=0, high=100)  # the range alert fires too
+        n = FakeNotifier()
+        state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(fails, 0)
+        self.assertEqual(self.kinds(n), ["range", "level"])
+        title, body = n.sent[1]
+        self.assertIn("Uptrend", title)
+        self.assertIn("1 coin", title)
+        self.assertIn("BTCUSDT", body)
+        self.assertTrue(state[ra.level_state_key(w, self.settings(w))]["inside"])
+
+    def test_downtrend_is_ignored(self):
+        w = watch(low=0, high=100)
+        n = FakeNotifier()
+        state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(trend=DOWN_4H), sleep=NO_SLEEP)
+        self.assertEqual((fails, self.kinds(n)), (0, ["range"]))
+        self.assertFalse(state[ra.level_state_key(w, self.settings(w))]["inside"])
+
+    def test_unknown_trend_is_skipped_without_counting_a_failure(self):
+        w = watch(low=0, high=100)
+        n = FakeNotifier()
+        _, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(trend=ra.FetchError("down")),
+                                sleep=NO_SLEEP)
+        self.assertEqual((fails, self.kinds(n)), (0, ["range"]))
+        self.assertIn("❔", n.sent[0][1])  # the range alert still goes out with the unknown-trend icon
+
+    def test_rsi_outside_the_band_sends_no_level_push(self):
+        w = watch(low=0, high=100)
+        n = FakeNotifier()
+        ra.run_check(self.settings(w, level=WALK_RSI + 5), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range"])
+
+    def test_band_edges_are_inclusive(self):
+        s = self.settings(level=30, tol=0.5)
+        self.assertTrue(ra.at_level(30.0, s))
+        self.assertTrue(ra.at_level(29.5, s))
+        self.assertTrue(ra.at_level(30.5, s))
+        self.assertFalse(ra.at_level(29.49, s))
+        self.assertFalse(ra.at_level(30.51, s))
+
+    def test_disabled_sends_nothing_extra_and_saves_no_level_state(self):
+        w = watch(low=0, high=100)
+        n = FakeNotifier()
+        state, _ = ra.run_check(self.settings(w, enabled=False), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range"])
+        self.assertEqual(list(state), [w.key])
+
+    def test_level_alert_alone_when_range_does_not_match(self):
+        w = watch(low=0, high=10)  # WALK is not this low
+        n = FakeNotifier()
+        ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["level"])
+
+    def test_repeats_every_run_in_repeat_mode(self):
+        w = watch(low=0, high=100)
+        n, state = FakeNotifier(), {}
+        for _ in range(3):
+            state, _ = ra.run_check(self.settings(w), n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range", "level"] * 3)
+
+    def test_once_mode_alerts_on_entry_and_rearms(self):
+        w = watch(low=0, high=90)
+        s = self.settings(w, repeat=False)
+        n, state = FakeNotifier(), {}
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range", "level"])  # second run is quiet
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(rsi_closes=RISING), sleep=NO_SLEEP)  # RSI 100
+        ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range", "level"] * 2)  # re-armed after leaving
+
+    def test_once_mode_alerts_when_trend_turns_up_while_at_level(self):
+        w = watch(low=0, high=10)  # range never matches, so only the level alert is in play
+        s = self.settings(w, repeat=False)
+        n, state = FakeNotifier(), {}
+        for _ in range(2):  # at the level but in a downtrend: nothing
+            state, _ = ra.run_check(s, n, state, fetch=self.fetcher(trend=DOWN_4H), sleep=NO_SLEEP)
+        self.assertEqual(n.sent, [])
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(trend=UP_4H), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["level"])
+        ra.run_check(s, n, state, fetch=self.fetcher(trend=UP_4H), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["level"])  # still quiet
+
+    def test_failed_level_notify_is_retried_next_run(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w, repeat=False)
+        state, fails = ra.run_check(s, FakeNotifier(fail=True), {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(fails, 1)
+        self.assertFalse(state[ra.level_state_key(w, s)]["inside"])
+        n = FakeNotifier()
+        ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["level"])
+
+    def test_trend_is_fetched_once_per_coin_even_when_both_alerts_hit(self):
+        w = watch(low=0, high=100)
+        calls = []
+        ra.run_check(self.settings(w), FakeNotifier(), {}, fetch=self.fetcher(trend_calls=calls), sleep=NO_SLEEP)
+        self.assertEqual(calls, ["BTCUSDT"])
+
+    def test_trend_is_only_fetched_for_coins_that_need_it(self):
+        far = watch(symbol="AAAUSDT", low=0, high=10)
+        calls = []
+        ra.run_check(self.settings(far, level=WALK_RSI + 20), FakeNotifier(), {},
+                     fetch=self.fetcher(trend_calls=calls), sleep=NO_SLEEP)
+        self.assertEqual(calls, [])
+
+    def test_dry_run_sends_nothing_and_does_not_crash(self):
+        w = watch(low=0, high=100)
+        state, fails = ra.run_check(self.settings(w), None, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(fails, 0)
+        self.assertIn(ra.level_state_key(w, self.settings(w)), state)
+
+    def test_fetch_failure_keeps_last_level_state(self):
+        w = watch(low=0, high=100)
+        s = self.settings(w)
+        key = ra.level_state_key(w, s)
+        prior = {key: {"inside": True}}
+
+        def broken(*_):
+            raise ra.FetchError("down")
+        state, fails = ra.run_check(s, FakeNotifier(), prior, fetch=broken, sleep=NO_SLEEP)
+        self.assertEqual((fails, state[key]), (1, {"inside": True}))
+
+    def test_changing_the_level_starts_from_a_clean_state(self):
+        w = watch()
+        self.assertNotEqual(ra.level_state_key(w, self.settings(level=30)), ra.level_state_key(w, self.settings(level=31)))
+        self.assertNotEqual(ra.level_state_key(w, self.settings(level=30, tol=0.5)),
+                            ra.level_state_key(w, self.settings(level=30, tol=1)))
+
+    def test_message_format(self):
+        from datetime import datetime
+        s = self.settings(level=30)
+        hits = [(watch(symbol="BTCUSDT"), 29.87, 45547.82),
+                (watch(symbol="POLUSDT"), 29.5, 0.05966),
+                (watch(symbol="ETHUSDT", interval="4h"), 30.4, 1495.88)]
+        title, body, short = ra.build_level_message(hits, s, now=datetime(2026, 12, 19, 14, 36))
+        self.assertIn("RSI 30", title)
+        self.assertIn("3 coins", title)
+        self.assertIn("Uptrend", title)
+        self.assertEqual(body.count("RSI 30 ±0.5"), 2)  # one header per (market, interval) group
+        self.assertIn("4h EMA 200", body)
+        self.assertIn("$45,547.82", body)
+        self.assertIn("$0.05966", body)
+        self.assertIn("2:36 PM", body)
+        self.assertLess(body.index("POLUSDT"), body.index("BTCUSDT"))  # lowest RSI first
+        self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
+        self.assertNotIn("\U0001F4C9", body)  # never a downtrend icon
+        self.assertEqual(short, "POLUSDT 29.5, BTCUSDT 29.9, ETHUSDT 30.4")
+        t, _, _ = ra.build_level_message(hits[:1], s)
+        self.assertIn("1 coin", t)
+        self.assertNotIn("1 coins", t)
+
+
+class MainFlowTests(unittest.TestCase):
+    """Whole main() as launchd runs it on the Mac: a real config.json and state.json in a temp dir, a fake
+    Binance and a fake Bark server behind http_request. Run after run, state persists on disk."""
+
+    def setUp(self):
+        import importlib.util
+        import logging
+        import os
+        import shutil
+        import sys
+        from unittest import mock
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        shutil.copy(Path(ra.__file__), self.tmp / "rsi_alert.py")
+        # default args bind module paths at import time, so import a copy that lives in the temp dir
+        spec = importlib.util.spec_from_file_location("rsi_alert_flow", self.tmp / "rsi_alert.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        sys.modules["rsi_alert_flow"] = self.mod
+        self.addCleanup(sys.modules.pop, "rsi_alert_flow", None)
+        spec.loader.exec_module(self.mod)
+        self.mod.REQUEST_GAP_S = 0
+
+        before = list(self.mod.log.handlers)
+
+        def drop_handlers():
+            for h in list(self.mod.log.handlers):
+                if h not in before:
+                    h.close()
+                    self.mod.log.removeHandler(h)
+        self.addCleanup(drop_handlers)
+
+        env = mock.patch.dict(os.environ, {"BARK_KEY": "abcdefgh12345678"})
+        env.start()
+        self.addCleanup(env.stop)
+
+        self.pushes = []
+        patcher = mock.patch.object(self.mod, "http_request", self.fake_http)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.config = {"market": "spot", "interval": "1h", "rsi_low": 0, "rsi_high": 100,
+                       "coins": ["BTCUSDT", "ETHUSDT"],
+                       "trend_interval": "4h", "trend_ema": 200,
+                       "daily_trend_alert": True, "daily_trend_times": ["00:00", "12:00"],
+                       "level_alert": True, "rsi_level": WALK_RSI, "rsi_level_tolerance": 0.5,
+                       "alert_once_per_entry": False, "use_closed_candle": False,
+                       "notify": {"bark": True, "ntfy": False, "telegram": False, "macos": False}}
+        self.logging = logging
+
+    def fake_http(self, req, sleep=None):
+        import urllib.parse
+        url = req.full_url
+        if "/klines" in url:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            symbol, interval = q["symbol"][0], q["interval"][0]
+            if interval == "4h":
+                closes = UP_4H if symbol == "BTCUSDT" else DOWN_4H  # ETH is in a downtrend
+            else:
+                closes = WALK
+            return json.dumps([[i, "0", "0", "0", str(c), "0", 1, 0, 0, 0, 0, 0]
+                               for i, c in enumerate(closes)]).encode()
+        if url.endswith("/push"):
+            self.pushes.append(json.loads(req.data))
+            return b'{"code": 200, "message": "success"}'
+        raise AssertionError(f"unexpected request: {url}")
+
+    def run_main(self, y, mo, d, h, mi, *args, config=None):
+        from datetime import datetime
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = datetime(y, mo, d, h, mi)
+                return value if tz is None else value.replace(tzinfo=tz)
+        import contextlib
+        import io
+        (self.tmp / "config.json").write_text(json.dumps(config or self.config))
+        self.mod.datetime = FixedDatetime
+        self.pushes.clear()
+        with contextlib.redirect_stdout(io.StringIO()):  # main() logs to stdout
+            code = self.mod.main(list(args))
+        return code, self.kinds()
+
+    def kinds(self):
+        out = []
+        for p in self.pushes:
+            t = p["title"]
+            if "RSI Alert" in t:
+                out.append("range")
+            elif t.startswith("\U0001F3AF"):
+                out.append("level")
+            else:
+                out.append("trend")
+        return out
+
+    def state(self):
+        return json.loads((self.tmp / "state.json").read_text())
+
+    def test_each_run_sends_range_and_level_and_trend_list_goes_out_twice_a_day(self):
+        # 00:03: first run of the day -> range + level + the 00:00 trend list
+        code, kinds = self.run_main(2026, 12, 19, 0, 3)
+        self.assertEqual((code, kinds), (0, ["range", "level", "trend"]))
+        self.assertEqual(self.state()["__daily_trend__"], {"last_slot": "2026-12-19 00:00"})
+        # the trend list lists BTC only (ETH is in a downtrend); the level push lists BTC only too
+        trend = [p for p in self.pushes if p["title"].startswith("\U0001F4C8")][0]
+        self.assertIn("BTCUSDT", trend["body"])
+        self.assertNotIn("ETHUSDT", trend["body"])
+        level = [p for p in self.pushes if p["title"].startswith("\U0001F3AF")][0]
+        self.assertIn("BTCUSDT", level["body"])
+        self.assertNotIn("ETHUSDT", level["body"])
+        rng = [p for p in self.pushes if "RSI Alert" in p["title"]][0]
+        self.assertIn("BTCUSDT", rng["body"])
+        self.assertIn("ETHUSDT", rng["body"])  # the range alert lists both coins, trend or not
+
+        # the rest of the morning: only range + level, every run
+        for h, mi in ((0, 8), (3, 30), (11, 55)):
+            self.assertEqual(self.run_main(2026, 12, 19, h, mi), (0, ["range", "level"]))
+        # noon: the second trend list
+        self.assertEqual(self.run_main(2026, 12, 19, 12, 3), (0, ["range", "level", "trend"]))
+        self.assertEqual(self.state()["__daily_trend__"], {"last_slot": "2026-12-19 12:00"})
+        for h, mi in ((12, 8), (18, 0), (23, 58)):
+            self.assertEqual(self.run_main(2026, 12, 19, h, mi), (0, ["range", "level"]))
+        # next midnight: back to the first slot
+        self.assertEqual(self.run_main(2026, 12, 20, 0, 2), (0, ["range", "level", "trend"]))
+
+    def test_no_daily_flag_never_sends_the_trend_list(self):
+        code, kinds = self.run_main(2026, 12, 19, 12, 3, "--no-daily")
+        self.assertEqual((code, kinds), (0, ["range", "level"]))
+        self.assertNotIn("__daily_trend__", self.state())
+
+    def test_failed_trend_push_is_retried_on_the_next_run(self):
+        from unittest import mock
+        real = self.fake_http
+
+        def flaky(req, sleep=None):
+            if req.full_url.endswith("/push") and b"Uptrend" in req.data and b"of 2 coins" in req.data:
+                raise self.mod.FetchError("bark down")
+            return real(req, sleep)
+        with mock.patch.object(self.mod, "http_request", flaky):
+            code, _ = self.run_main(2026, 12, 19, 12, 3)
+        self.assertEqual(code, 1)  # partial failure
+        self.assertNotIn("__daily_trend__", self.state())
+        self.assertEqual(self.run_main(2026, 12, 19, 12, 8), (0, ["range", "level", "trend"]))
+
+    def test_once_mode_state_persists_between_runs(self):
+        cfg = {**self.config, "alert_once_per_entry": True}
+        self.assertEqual(self.run_main(2026, 12, 19, 5, 0, config=cfg), (0, ["range", "level", "trend"]))
+        self.assertEqual(self.run_main(2026, 12, 19, 5, 1, config=cfg), (0, []))  # nothing new, nothing sent
+        self.assertEqual(self.run_main(2026, 12, 19, 5, 2, config=cfg), (0, []))
+
+    def test_changing_config_prunes_old_state_but_keeps_trend_marker(self):
+        self.run_main(2026, 12, 19, 5, 0)
+        self.assertTrue(any(k.startswith("level:") for k in self.state()))
+        self.run_main(2026, 12, 19, 5, 5, config={**self.config, "level_alert": False})
+        keys = list(self.state())
+        self.assertFalse(any(k.startswith("level:") for k in keys))
+        self.assertIn("__daily_trend__", keys)
+
+    def test_level_off_means_no_level_push(self):
+        code, kinds = self.run_main(2026, 12, 19, 5, 0, config={**self.config, "level_alert": False})
+        self.assertEqual((code, kinds), (0, ["range", "trend"]))
+
+    def test_dry_run_sends_and_saves_nothing(self):
+        code, kinds = self.run_main(2026, 12, 19, 5, 0, "--dry-run")
+        self.assertEqual((code, kinds), (0, []))
+        self.assertFalse((self.tmp / "state.json").exists())
+
+    def test_trend_now_sends_the_list(self):
+        code, kinds = self.run_main(2026, 12, 19, 5, 0, "--trend-now")
+        self.assertEqual((code, kinds), (0, ["trend"]))
+
+    def test_old_state_format_does_not_break_the_new_code(self):
+        # state.json written by the previous version: last_sent date, no level keys
+        (self.tmp / "state.json").write_text(json.dumps({"__daily_trend__": {"last_sent": "2026-12-19"}}))
+        code, kinds = self.run_main(2026, 12, 19, 13, 0)
+        self.assertEqual(code, 0)
+        self.assertEqual(kinds, ["range", "level", "trend"])  # one extra trend list at most, then new format
+        self.assertEqual(self.state()["__daily_trend__"], {"last_slot": "2026-12-19 12:00"})
 
 
 if __name__ == "__main__":

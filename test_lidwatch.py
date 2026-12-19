@@ -1,4 +1,4 @@
-"""Tests for lid-closed server mode: lidwatch.sh and server-mode.sh.
+"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh and uninstall.sh.
 
 The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep/visudo/install
 commands placed first on PATH, so nothing touches the real system, sudoers, launchd or the network.
@@ -19,6 +19,9 @@ from typing import Dict, List, Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIDWATCH = os.path.join(HERE, "lidwatch.sh")
 SERVER_MODE = os.path.join(HERE, "server-mode.sh")
+MENUBAR = os.path.join(HERE, "menubar.sh")
+UNINSTALL = os.path.join(HERE, "uninstall.sh")
+MENUBAR_SWIFT = os.path.join(HERE, "menubar", "RSIMenu.swift")
 
 PMSET_G = """\
 System-wide power settings:
@@ -109,6 +112,14 @@ STUBS = {
         src="${@:$#-1:1}"; dst="${@:$#:1}"
         cp "$src" "$dst"
     """),
+    # swiftc ... -o OUT SRC -> writes a fake binary to OUT.
+    "swiftc": textwrap.dedent("""\
+        out=""
+        while (( $# )); do [[ "$1" == -o ]] && { out="$2"; shift; }; shift; done
+        printf '#!/bin/bash\\n' > "$out"; chmod 755 "$out"
+    """),
+    "codesign": "",
+    "pkill": "exit 1",   # no process matched
     "launchctl": textwrap.dedent("""\
         case "$1" in
           print)     [[ -f "$STUB/loaded" ]] || exit 113; printf 'gui/501/x = {\\n\\tstate = running\\n\\tpid = 4242\\n}\\n' ;;
@@ -203,8 +214,8 @@ class ShellHarness(unittest.TestCase):
         return env
 
     def run_script(self, args: List[str], extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-        return subprocess.run(["/bin/bash"] + args, env=self.env(extra), stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, universal_newlines=True, timeout=30)
+        return subprocess.run(["/bin/bash"] + args, env=self.env(extra), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=30)
 
     def logtext(self) -> str:
         if not os.path.exists(self.log):
@@ -560,6 +571,139 @@ class ServerModeTests(ShellHarness):
 
     def test_usage_error(self):
         self.assertEqual(self.server("bogus").returncode, 2)
+
+    def test_sudo_uses_the_menu_bar_password_dialog_without_a_terminal(self):
+        result = self.run_script([SERVER_MODE, "on"], {"SUDO_ASKPASS": "/path/to/askpass"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("sudo -A pmset -a disablesleep 1", self.calls("sudo"))
+        self.assertTrue(all(c.startswith("sudo -A") for c in self.calls("sudo ")))
+        off = self.run_script([SERVER_MODE, "off"], {"SUDO_ASKPASS": "/path/to/askpass"})
+        self.assertEqual(off.returncode, 0, off.stdout)
+        self.assertIn("sudo -A rm -f " + self.sudoers, self.calls("sudo"))
+
+    def test_sudo_from_terminal_does_not_use_askpass(self):
+        self.assertEqual(self.server("on").returncode, 0)
+        self.assertIn("sudo pmset -a disablesleep 1", self.calls("sudo"))
+        self.assertFalse(any("-A" in c.split() for c in self.calls("sudo ")))
+
+
+class UninstallTests(ShellHarness):
+    def test_full_uninstall_also_turns_server_mode_off(self):
+        self.write("loaded", "")
+        result = self.run_script([UNINSTALL])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Uninstalled com.chnoumanejaz.rsialert", result.stdout)
+        self.assertIn("Lid-closed server mode", result.stdout)
+
+    def test_stop_from_the_menu_bar_turns_server_mode_off_with_the_password_dialog(self):
+        self.assertEqual(self.run_script([SERVER_MODE, "on"]).returncode, 0)
+        result = self.run_script([UNINSTALL], {"SUDO_ASKPASS": "/path/to/askpass"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Lid-closed server mode is OFF", result.stdout)
+        self.assertIn("sudo -A rm -f " + self.sudoers, self.calls("sudo"))
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertEqual(self.read("sd").strip(), "0")
+
+
+class MenuBarTests(ShellHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = os.path.join(self.home, "Applications", "RSI Alert.app")
+        self.mb_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.menubar.plist")
+
+    def menubar(self, *args: str) -> subprocess.CompletedProcess:
+        return self.run_script([MENUBAR] + list(args), {"MENUBAR_APP": self.app, "MENUBAR_PLIST": self.mb_plist})
+
+    def info(self) -> dict:
+        with open(os.path.join(self.app, "Contents", "Info.plist"), "rb") as f:
+            return plistlib.load(f)
+
+    def test_on_builds_the_app_and_starts_it_at_login(self):
+        result = self.menubar("on")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        exe = os.path.join(self.app, "Contents", "MacOS", "RSIMenu")
+        self.assertTrue(os.access(exe, os.X_OK))
+        self.assertTrue(any("-swift-version 5" in c and MENUBAR_SWIFT in c for c in self.calls("swiftc")))
+        info = self.info()
+        self.assertEqual(info["CFBundleIdentifier"], "com.chnoumanejaz.menubar")
+        self.assertEqual(info["CFBundleExecutable"], "RSIMenu")
+        self.assertTrue(info["LSUIElement"])
+        self.assertEqual(info["RSIAlertDir"], HERE)
+        python_dir = os.path.dirname(shutil.which("python3", path=self.env()["PATH"]) or "")
+        self.assertTrue(info["RSIAlertPath"].startswith(python_dir + ":"))
+        askpass = os.path.join(self.app, "Contents", "Resources", "askpass")
+        self.assertTrue(os.access(askpass, os.X_OK))
+        with open(askpass) as f:
+            self.assertIn("RSIMenu\" --askpass", f.read())
+        self.assertEqual(len(self.calls("codesign --force --sign -")), 1)
+        with open(self.mb_plist, "rb") as f:
+            job = plistlib.load(f)
+        self.assertEqual(job["Label"], "com.chnoumanejaz.menubar")
+        self.assertEqual(job["ProgramArguments"], [exe])
+        self.assertTrue(job["RunAtLoad"])
+        self.assertEqual(job["KeepAlive"], {"SuccessfulExit": False})   # Quit stays quit until next login
+        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertIn("Menu bar icon is ON", result.stdout)
+
+    def test_on_twice_rebuilds_in_place(self):
+        self.assertEqual(self.menubar("on").returncode, 0)
+        result = self.menubar("on")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self.calls("launchctl bootout")), 1)   # the old copy is stopped first
+        self.assertEqual(self.info()["CFBundleIdentifier"], "com.chnoumanejaz.menubar")
+
+    def test_on_never_replaces_someone_elses_app(self):
+        os.makedirs(os.path.join(self.app, "Contents"))
+        with open(os.path.join(self.app, "Contents", "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.example.other"}, f)
+        result = self.menubar("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not made by this script", result.stdout)
+        self.assertEqual(self.info()["CFBundleIdentifier"], "com.example.other")
+        self.assertEqual(self.calls("swiftc"), [])
+        off = self.menubar("off")
+        self.assertEqual(off.returncode, 0, off.stdout)
+        self.assertTrue(os.path.exists(self.app))
+
+    def test_failed_build_changes_nothing(self):
+        self.assertEqual(self.menubar("on").returncode, 0)
+        self.write("fail_swiftc", "")
+        result = self.menubar("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("swiftc failed", result.stdout)
+        self.assertTrue(os.path.exists(self.app))                       # the working copy is kept
+        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
+
+    def test_off_removes_app_and_agent_and_is_idempotent(self):
+        self.assertEqual(self.menubar("on").returncode, 0)
+        result = self.menubar("off")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(os.path.exists(self.app))
+        self.assertFalse(os.path.exists(self.mb_plist))
+        self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertIn("Menu bar icon is OFF", result.stdout)
+        again = self.menubar("off")
+        self.assertEqual(again.returncode, 0, again.stdout)
+        self.assertIn("already off", again.stdout)
+
+    def test_status(self):
+        self.assertIn("App:          not installed", self.menubar("status").stdout)
+        self.assertEqual(self.menubar("on").returncode, 0)
+        out = self.menubar("status").stdout
+        self.assertIn("App:          installed", out)
+        self.assertIn("Login agent:  loaded", out)
+
+    def test_usage_error(self):
+        self.assertEqual(self.menubar("bogus").returncode, 2)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs swiftc (Xcode Command Line Tools)")
+class MenuBarSwiftTests(unittest.TestCase):
+    def test_swift_source_typechecks(self):
+        result = subprocess.run(["swiftc", "-typecheck", "-swift-version", "5", MENUBAR_SWIFT],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                                timeout=600)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

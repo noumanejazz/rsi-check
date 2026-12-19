@@ -21,6 +21,12 @@ source "$DIR/lidwatch.sh" --functions-only   # BACKUP, backup_value, lid_state, 
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Run from the menu bar icon there is no terminal: the app sets SUDO_ASKPASS to its password dialog, and
+# sudo only uses that with -A. From Terminal, sudo asks in the terminal as usual.
+sudo() {
+  if [[ -n "${SUDO_ASKPASS:-}" && ! -t 0 ]]; then command sudo -A "$@"; else command sudo "$@"; fi
+}
+
 is_macos() { [[ "$(uname -s)" == "Darwin" ]]; }
 
 # A lid exists when the power-management root domain reports AppleClamshellState (MacBooks only).

@@ -69,6 +69,19 @@ launchd never overlaps runs and counts the interval from when the previous run e
 5 s interval starts every 17 s), so the real gap is about run time + interval. Only one of the two deployments
 should be active at a time.
 
+**Menu bar icon (macOS launchd deployment, opt-in).** `./menubar.sh on|off|status` builds `menubar/RSIMenu.swift`
+with `swiftc -O -swift-version 5` (Xcode CLT, no other deps) into `~/Applications/RSI Alert.app` (`LSUIElement`, ad-hoc
+signed; Info.plist keys `RSIAlertDir` = repo folder and `RSIAlertPath` = the `python3` dir found at build time plus the
+system dirs, used as `PATH` for the scripts) and loads the LaunchAgent `com.chnoumanejaz.menubar` (`RunAtLoad`,
+`KeepAlive {SuccessfulExit: false}` so Quit lasts until the next login, log `menubar.log`). It never replaces or deletes an
+app at that path whose bundle id is not `com.chnoumanejaz.menubar`. Right click (or Ctrl-click) runs `install.sh <seconds>` (stdin
+/dev/null, so the server mode question is skipped) or the full `uninstall.sh` (also server mode off, password dialog).
+Owner's choice: every start uses the menu's interval (UserDefaults `intervalSeconds`, 5m until chosen; the running plist
+never overwrites it; choosing one while running reinstalls). Left click opens the menu: status, interval, server mode on/off, logs, quit (owner's choice of buttons). State is
+read from `launchctl print` every 10 s, so Terminal changes show up. Server mode on/off and stop set `SUDO_ASKPASS` to the
+bundle's `Resources/askpass`, which runs `RSIMenu --askpass` (NSAlert with a secure field); `server-mode.sh` wraps
+`sudo` to add `-A` only when `SUDO_ASKPASS` is set and stdin is not a TTY. No TCC or Automation prompts are involved.
+
 **Lid-closed server mode (MacBook only, opt-in, macOS launchd deployment only).** `install.sh` offers it (default No)
 only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
 - `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
@@ -115,11 +128,12 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
 | `test_rsi_alert.py` | unittest suite (70 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (36 tests; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
 | `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
+| `menubar.sh` / `menubar/RSIMenu.swift` | Menu bar icon `on\|off\|status`: builds the Swift app, LaunchAgent at login |
 | `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset, Low Power Mode sudoers rule, lid watcher agent) |
 | `lidwatch.sh` | Lid watcher loop run by `com.chnoumanejaz.lidwatch` |
 | `README.md` | User-facing setup guide |
@@ -186,6 +200,7 @@ bands 20 / 30 / 70. Read `config.json` for the current values rather than assumi
 ```bash
 python3 -m unittest -v test_rsi_alert.py test_lidwatch.py   # run before every commit
 ./server-mode.sh status                    # lid-closed server mode state (read-only)
+./menubar.sh status                        # menu bar icon state (read-only)
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now

@@ -122,6 +122,27 @@ Good to know about the interval:
 - **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
   up to an hour late. Use `30m` or less to keep it on time.
 
+### Menu bar icon (optional): start and stop with a click
+
+```bash
+./menubar.sh on       # once: builds "RSI Alert.app" into ~/Applications and starts it at every login
+```
+
+It needs `swiftc` from the Xcode Command Line Tools (`xcode-select --install`). Nothing else is installed.
+
+- **Left click** shows the status and has: Start/Stop, **Interval** (1 min to 1 h; remembered and used for every
+  start; picking one while running restarts with it), **Turn Server Mode On/Off** (MacBooks only), the logs and Quit.
+- **Right click** (or Control-click) starts the alerts (runs `./install.sh` with the chosen interval, **5 min** until you
+  pick one, so you get the dry run and the test push) or stops everything (`./uninstall.sh`: the alerts **and**
+  server mode). While a script runs the icon is an hourglass.
+- Icon: dimmed chart = stopped, chart = running, chart in a circle = running with server mode on.
+- Server mode needs your Mac password, also when a right click stops it: a password dialog appears (sudo's
+  `SUDO_ASKPASS`; it is never stored).
+- If a start fails (bad config, no network), an alert shows the last lines of the output.
+- The icon follows what launchd really runs, so `./install.sh` / `./uninstall.sh` from Terminal also show up.
+- Quit hides it until the next login. `./menubar.sh off` removes it for good (the alerts keep their state),
+  `./menubar.sh status` shows it. Log: `menubar.log`. After moving the repo folder, run `./menubar.sh on` again.
+
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
 
 - Keep it on the charger with the lid open (or closed only with an external display attached).
@@ -189,6 +210,7 @@ Good to know:
 | Change interval | `./install.sh 10m` (reinstalls with the new interval) |
 | Stop | `./uninstall.sh` (also turns off lid-closed server mode) |
 | Lid-closed server mode | `./server-mode.sh on\|off\|status` |
+| Menu bar icon | `./menubar.sh on\|off\|status` (then click instead of typing) |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 

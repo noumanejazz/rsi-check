@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
+# Removes the RSI launchd job and turns off lid-closed server mode (also what the menu bar icon's stop runs).
 set -euo pipefail
 LABEL="com.chnoumanejaz.rsialert"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$PLIST"
 echo "Uninstalled $LABEL"

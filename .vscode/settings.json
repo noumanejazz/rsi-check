@@ -1,0 +1,4 @@
+{
+  // config.json has // comments, which rsi_alert.py strips before parsing.
+  "files.associations": { "config.json": "jsonc" }
+}

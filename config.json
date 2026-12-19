@@ -1,59 +1,73 @@
 {
-  "market": "spot",
-  "interval": "1h",
-  "rsi_low": 22,
-  "rsi_high": 31,
-  "period": 18,
+  // RSI alert settings.
+  // true / false and numbers go without quotes. Full reference: README.md, section 3.
 
+  // ─── Coins ──────────────────────────────────────────────────────────────
+  // Binance spot pairs to watch. Any case, duplicates are ignored.
   "coins": [
-    "BTCUSDT",
-    "ETHUSDT",
-    "SOLUSDT",
-    "SUIUSDT",
-    "ADAUSDT",
-    "LINKUSDT",
-    "BNBUSDT",
-    "XRPUSDT",
-    "TRXUSDT",
-    "HYPEUSDT",
-    "XLMUSDT",
-    "LTCUSDT",
-    "AVAXUSDT",
-    "HBARUSDT",
-    "TAOUSDT",
-    "ENAUSDT",
-    "ONDOUSDT",
-    "ICPUSDT",
-    "WLDUSDT",
-    "ARBUSDT",
-    "POLUSDT",
-    "RENDERUSDT",
-    "INJUSDT",
-    "VETUSDT",
-    "SKYUSDT",
-    "JSTUSDT",
-    "DEXEUSDT",
-    "DOTUSDT",
-    "NEARUSDT",
-    "ZECUSDT",
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "SUIUSDT", "ADAUSDT", "LINKUSDT",
+    "BNBUSDT", "XRPUSDT", "TRXUSDT", "HYPEUSDT", "XLMUSDT", "LTCUSDT",
+    "AVAXUSDT", "HBARUSDT", "TAOUSDT", "ENAUSDT", "ONDOUSDT", "ICPUSDT",
+    "WLDUSDT", "ARBUSDT", "POLUSDT", "RENDERUSDT", "INJUSDT", "VETUSDT",
+    "SKYUSDT", "JSTUSDT", "DEXEUSDT", "DOTUSDT", "NEARUSDT", "ZECUSDT",
     "QNTUSDT"
   ],
 
+  // ─── Alerts: what gets sent, and where ─────────────────────────────────
+  "alerts": {
+    "range": true,             // RSI range push (settings in rsi_range)
+    "level": true,             // RSI level push, uptrend coins only (settings in rsi_level)
+    "divergence": true,        // bullish divergence push (settings in divergence)
+    "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
+    // Channels. Bark is the only one that works reliably in Pakistan.
+    "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
+  },
+
+  // ─── RSI: shared by every alert, keep it the same as TradingView ────────
+  "rsi": {
+    "market": "spot",          // spot (futures is not used)
+    "interval": "1h",          // chart timeframe
+    "period": 18               // RSI length
+  },
+
+  // ─── RSI range ──────────────────────────────────────────────────────────
+  // Push while RSI is between rsi_low and rsi_high (both included).
+  "rsi_range": {
+    "rsi_low": 22,
+    "rsi_high": 31
+  },
+
+  // Different interval / period / rsi_low / rsi_high / market for specific coins,
+  // e.g. { "ETHUSDT": { "rsi_high": 25 } }. The coin must also be in coins.
   "coin_overrides": {},
 
-  "trend_interval": "4h",
-  "trend_ema": 200,
-  "daily_trend_alert": true,
-  "daily_trend_times": ["00:00", "12:00"],
+  // ─── RSI level ──────────────────────────────────────────────────────────
+  // Push when RSI is at level ± tolerance AND the coin is in an uptrend.
+  "rsi_level": {
+    "level": 55,
+    "tolerance": 0.8           // 55 ± 0.8 = RSI 54.2 to 55.8
+  },
 
-  "level_alert": true,
-  "rsi_level": 55,
-  "rsi_level_tolerance": 0.8,
+  // ─── Bullish divergence ─────────────────────────────────────────────────
+  // Price makes a lower low while RSI makes a higher low (TradingView's
+  // "RSI Divergence Indicator" rules). Arrives 5 candles after the low.
+  "divergence": {
+    "max_age": 5               // candles it keeps alerting after it is confirmed
+  },
 
-  "divergence_alert": true,
-  "divergence_max_age": 5,
+  // ─── Trend ──────────────────────────────────────────────────────────────
+  // 📈 / 📉 = price above / below this EMA on this timeframe. Also gives the
+  // "4h" RSI and EMA distance shown in every push.
+  "trend": {
+    "interval": "4h",
+    "ema": 200,
+    // Mac only (local time). GitHub sends the list on the cron in trend.yml.
+    "daily_list_times": ["00:00", "12:00", "17:00", "21:20"]
+  },
 
-  "alert_once_per_entry": false,
-  "use_closed_candle": false,
-  "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
+  // ─── Other ──────────────────────────────────────────────────────────────
+  "other": {
+    "alert_once_per_entry": false,  // false = push every run while it holds (keep false on GitHub)
+    "use_closed_candle": false      // false = live candle, same as TradingView shows right now
+  }
 }

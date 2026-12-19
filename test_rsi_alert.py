@@ -1,6 +1,7 @@
 """Run: python3 -m unittest -v test_rsi_alert.py"""
 
 import contextlib
+import dataclasses
 import io
 import json
 import tempfile
@@ -105,6 +106,81 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([w.symbol for w in s.watches], ["BTCUSDT", "ETHUSDT", "LTCUSDT"])
         self.assertTrue(all(w.market == "spot" and w.high == 30 for w in s.watches))
         self.assertTrue(s.repeat_alerts)
+
+    def load_text(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config.json"
+            p.write_text(text)
+            return ra.load_settings(p)
+
+    def test_comments_are_stripped_but_not_inside_strings(self):
+        text = ('{ // header comment\n'
+                '  "interval": "1h", "rsi_low": 0, "rsi_high": 30,  // trailing comment\n'
+                '  // "rsi_high": 99,\n'
+                '  "coins": ["BTCUSDT"],\n'
+                '  "trend_interval": "4h" // a "quoted" word in a comment\n'
+                '}')
+        s = self.load_text(text)
+        self.assertEqual((s.watches[0].high, s.trend_interval), (30, "4h"))
+        self.assertEqual(ra.strip_json_comments('{"url": "https://x.y/a//b", "q": "say \\"//\\" ok"} // c'),
+                         '{"url": "https://x.y/a//b", "q": "say \\"//\\" ok"} ')
+        with self.assertRaises(ra.ConfigError) as ctx:  # error line numbers still match the file
+            self.load_text('{\n  // fine\n  "coins": [,]\n}')
+        self.assertIn("line 3", str(ctx.exception))
+
+    SECTIONED = {
+        "coins": ["btcusdt", "ETHUSDT"],
+        "alerts": {"range": False, "level": True, "divergence": True, "daily_trend_list": True,
+                   "notify": {"bark": True, "macos": False}},
+        "rsi": {"market": "spot", "interval": "1h", "period": 18},
+        "rsi_range": {"rsi_low": 22, "rsi_high": 31},
+        "coin_overrides": {"ETHUSDT": {"rsi_high": 25}},
+        "rsi_level": {"level": 55, "tolerance": 0.8},
+        "divergence": {"max_age": 7},
+        "trend": {"interval": "1d", "ema": 50, "daily_list_times": ["17:00", "21:20"]},
+        "other": {"alert_once_per_entry": True, "use_closed_candle": True},
+    }
+
+    def test_sectioned_layout(self):
+        s = self.load(self.SECTIONED)
+        btc, eth = s.watches
+        self.assertEqual((btc.symbol, btc.interval, btc.period, btc.low, btc.high), ("BTCUSDT", "1h", 18, 22, 31))
+        self.assertEqual(eth.high, 25)
+        self.assertEqual((s.range_enabled, s.level_enabled, s.divergence_enabled, s.daily_trend_enabled),
+                         (False, True, True, True))
+        self.assertEqual((s.rsi_level, s.rsi_level_tolerance, s.divergence_max_age), (55, 0.8, 7))
+        self.assertEqual((s.trend_interval, s.trend_ema, s.daily_trend_times), ("1d", 50, ((17, 0), (21, 20))))
+        self.assertEqual((s.repeat_alerts, s.use_closed_candle, s.notify_bark), (False, True, True))
+
+    def test_sectioned_and_flat_layouts_give_the_same_settings(self):
+        flat = {"coins": ["btcusdt", "ETHUSDT"], "range_alert": False, "level_alert": True,
+                "divergence_alert": True, "daily_trend_alert": True, "notify": {"bark": True, "macos": False},
+                "market": "spot", "interval": "1h", "period": 18, "rsi_low": 22, "rsi_high": 31,
+                "coin_overrides": {"ETHUSDT": {"rsi_high": 25}}, "rsi_level": 55, "rsi_level_tolerance": 0.8,
+                "divergence_max_age": 7, "trend_interval": "1d", "trend_ema": 50,
+                "daily_trend_times": ["17:00", "21:20"], "alert_once_per_entry": True, "use_closed_candle": True}
+        self.assertEqual(self.load(flat), self.load(self.SECTIONED))
+
+    def test_section_errors_name_the_section(self):
+        cases = [
+            ({"trend": {"emma": 200}}, "trend.emma: unknown setting"),
+            ({"trend": {"ema": 200}, "trend_ema": 100}, "trend.ema is set twice"),
+            ({"trend": "4h"}, "trend must be an object"),
+            ({"trend": {"ema": 1}}, "trend.ema must be an integer"),
+            ({"other": {"use_closed_candle": "false"}}, "other.use_closed_candle must be true or false"),
+            ({"rsi_level": {"level": 150}}, "rsi_level.level must satisfy"),
+            ({"divergence": {"max_age": 0}}, "divergence.max_age must be"),
+            ({"trend": {"daily_list_times": []}}, "trend.daily_list_times must be a non-empty list"),
+        ]
+        for extra, message in cases:
+            with self.assertRaises(ra.ConfigError, msg=extra) as ctx:
+                self.load({**self.BASE, "coins": ["BTCUSDT"], **extra})
+            self.assertIn(message, str(ctx.exception))
+
+    def test_repo_config_file_loads(self):
+        s = ra.load_settings(ra.CONFIG_PATH)
+        self.assertTrue(s.watches)
+        self.assertTrue(s.notify_bark)
 
     def test_divergence_settings(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_alert": True, "divergence_max_age": 8})
@@ -1159,6 +1235,19 @@ class DivergenceRunTests(unittest.TestCase):
                                 sleep=NO_SLEEP)
         self.assertEqual((n.sent, calls), ([], []))  # and no trend fetch
         self.assertFalse(state[ra.divergence_state_key(w)]["inside"])
+
+    def test_range_switch_off_silences_only_the_range_push(self):
+        w = watch(low=0, high=100)  # in range
+        n = FakeNotifier()
+        s = ra.Settings(watches=(w,), use_closed_candle=False, repeat_alerts=True, notify_bark=True,
+                        notify_ntfy=False, notify_telegram=False, notify_macos=False,
+                        divergence_enabled=True, range_enabled=False)
+        state, fails = ra.run_check(s, n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual((fails, self.kinds(n)), (0, ["divergence"]))
+        self.assertFalse(state[w.key]["inside"])  # turning it back on alerts at once, even in once mode
+        state, _ = ra.run_check(dataclasses.replace(s, repeat_alerts=False, range_enabled=True), n, state,
+                                fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["divergence", "range"])  # divergence already sent once
 
     def test_disabled_sends_nothing_and_saves_no_state(self):
         w = watch(low=0, high=10)

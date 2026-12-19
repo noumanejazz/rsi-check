@@ -100,10 +100,10 @@ echo "Installed. Runs every $(describe_interval "$INTERVAL_SECONDS"). Log: $DIR/
 if (( INTERVAL_SECONDS < 60 )); then
   echo "Note: one run takes about 20 s for 31 coins, and launchd never overlaps runs; it waits the interval"
   echo "      after a run ends, so the real gap is about run time + interval. While a coin stays in range you get a"
-  echo "      push every run; set \"alert_once_per_entry\": true in config.json to be told only on entry."
+  echo "      push every run; set other.alert_once_per_entry to true in config.json to be told only on entry."
 fi
 if (( INTERVAL_SECONDS > 1800 )); then
-  echo "Note: the trend list (daily_trend_times) goes out on the first run after each listed time, so with"
+  echo "Note: the trend list (trend.daily_list_times) goes out on the first run after each listed time, so with"
   echo "      this interval it can arrive up to $(describe_interval "$INTERVAL_SECONDS") late. Use 30m or less to keep it on time."
 fi
 

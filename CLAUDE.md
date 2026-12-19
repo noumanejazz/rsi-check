@@ -9,14 +9,14 @@ interval of 1s to 1 day chosen at install time on macOS) it computes RSI for a l
 up to three iPhone notifications (via Bark):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
-2. **RSI level** (optional, `level_alert`): one push listing every coin whose RSI is within
+2. **RSI level** (optional, `alerts.level`): one push listing every coin whose RSI is within
    `rsi_level ± rsi_level_tolerance` AND whose trend is up. Downtrend or unknown-trend coins are skipped.
-3. **Bullish divergence** (optional, `divergence_alert`): one push listing every coin whose newest RSI swing
+3. **Bullish divergence** (optional, `alerts.divergence`): one push listing every coin whose newest RSI swing
    low is higher than the previous one while the candle low is lower, like TradingView's built-in
    "RSI Divergence Indicator" with default settings. Any trend (icon shown).
 
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
-Pakistan time): by cron on GitHub Actions, by `daily_trend_times` on the macOS launchd deployment.
+Pakistan time): by cron on GitHub Actions, by `trend.daily_list_times` on the macOS launchd deployment.
 
 On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
 when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
@@ -65,7 +65,7 @@ Facts that shape the code:
 
 **Alternative: macOS launchd** via `install.sh` / `uninstall.sh` (label `com.chnoumanejaz.rsialert`).
 Here `state.json` persists and the trend list is sent by `due_trend_slot()` at each time in
-`daily_trend_times` (local time). `./install.sh [interval]` takes `5s`, `2m`, `10m`, `1h`, `1d` etc. (1s to 1d,
+`trend.daily_list_times` (local time). `./install.sh [interval]` takes `5s`, `2m`, `10m`, `1h`, `1d` etc. (1s to 1d,
 a bare number is seconds, default 30m). For intervals under 10 s it also sets the plist `ThrottleInterval`,
 because launchd's default 10 s throttle would otherwise stretch `5s` to 10 s (verified on macOS).
 launchd never overlaps runs and counts the interval from when the previous run ends (measured: a 12 s job on a
@@ -130,9 +130,10 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (88 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (94 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
-| `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
+| `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
+| `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
 | `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
@@ -145,7 +146,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 
 Top to bottom:
 1. **Config**: `Watch` (one coin's settings, `key` used for state), `Settings`, `load_settings()`
-   (top-level defaults + `coin_overrides`, strict validation, `_get_bool` rejects `"false"` strings),
+   (`strip_json_comments()`, `flatten_config()` for the sections, then top-level defaults + `coin_overrides`,
+   strict validation with `section.key` names in errors, `_get_bool` rejects `"false"` strings),
    `load_env()` (`.env` then real env vars win).
 2. **HTTP**: `http_request()` retries network errors, 418/429 (honours `Retry-After`) and 5xx with
    backoff; fails fast on other 4xx (400 bad symbol, 451 restricted).
@@ -181,7 +183,8 @@ Top to bottom:
    "Swing low N candles ago". `build_trend_message()` for the trend list: one
    `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_battery_message()` for the
    Mac battery alert (`🪫 Mac battery N%`).
-8. **Run**: `run_check()` sends the range push, then the level push, then the divergence push
+8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
+   `inside: false`), then the level push, then the divergence push
    (state key `div:<watch.key>`; per-coin failures are isolated; on a
    failed notify, alerted coins are not marked so the next run retries; trend info is fetched at most once per
    coin per run and only for coins that need it (an alerted coin, or one at the level), and that one 4h
@@ -197,21 +200,27 @@ A red GitHub Actions run means exit code 1 or 2.
 
 ## Config reference (`config.json`)
 
-Top-level defaults apply to every coin: `market` (`spot`), `interval`, `rsi_low`, `rsi_high`
-(inclusive range), `period` (RSI length). `coins` is a list of symbol strings (case-insensitive,
-duplicates ignored). `coin_overrides` maps a symbol to any of
-`market/interval/rsi_low/rsi_high/period`; unknown keys are an error.
+JSON with `//` comments (`strip_json_comments()` removes them outside strings, keeping newlines so error line
+numbers match; `.vscode/settings.json` maps the file to `jsonc`). Grouped into sections that
+`flatten_config()` maps back to flat internal keys (`CONFIG_SECTIONS`); an unknown key in a section, or the
+same setting both in a section and flat, is a `ConfigError` naming `section.key`. The old flat layout still
+loads (`rsi_level` is a section when it is an object, the old flat number otherwise). Keep every setting
+commented in `config.json`.
 
-Trend: `trend_interval`, `trend_ema` (price above EMA = uptrend). Trend list: `daily_trend_alert`,
-`daily_trend_times` (list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only;
-the old single `daily_trend_time` string is still accepted). Level alert: `level_alert` (default false),
-`rsi_level` (0..100), `rsi_level_tolerance` (>0, <=10, default 0.5); inclusive band, uses each coin's own
-interval/period. Divergence alert: `divergence_alert` (default false), `divergence_max_age` (whole candles
-1..60, default 5).
-
-Behaviour: `alert_once_per_entry` (false = alert every run while in range), `use_closed_candle`
-(false = live candle, matches what TradingView shows now). `notify` has `bark`, `ntfy`, `telegram`,
-`macos` booleans; at least one must be true.
+| Section.key | Flat key | Notes |
+|---|---|---|
+| `coins` | `coins` | symbol strings, case-insensitive, duplicates ignored |
+| `alerts.range` / `.level` / `.divergence` / `.daily_trend_list` | `range_alert` (default true) / `level_alert` / `divergence_alert` / `daily_trend_alert` (default false) | on/off per push |
+| `alerts.notify` | `notify` | `bark`, `ntfy`, `telegram`, `macos` booleans; at least one true |
+| `rsi.market` / `.interval` / `.period` | `market` / `interval` / `period` | defaults for every coin (`spot`, RSI length) |
+| `rsi_range.rsi_low` / `.rsi_high` | `rsi_low` / `rsi_high` | inclusive range |
+| `coin_overrides` | `coin_overrides` | symbol -> any of `market/interval/rsi_low/rsi_high/period`; unknown keys are an error |
+| `rsi_level.level` / `.tolerance` | `rsi_level` (0..100) / `rsi_level_tolerance` (>0, <=10, default 0.5) | inclusive band, coin's own interval/period, uptrend only |
+| `divergence.max_age` | `divergence_max_age` | whole candles 1..60, default 5 |
+| `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; also the push's 4h RSI and EMA distance |
+| `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
+| `other.alert_once_per_entry` | `alert_once_per_entry` | false = alert every run while the condition holds |
+| `other.use_closed_candle` | `use_closed_candle` | false = live candle, matches what TradingView shows now |
 
 Owner's TradingView RSI setup for reference: RSI length 18, source close, chart timeframe 1h,
 bands 20 / 30 / 70. Read `config.json` for the current values rather than assuming.

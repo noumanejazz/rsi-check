@@ -51,8 +51,8 @@ Each kind of push has its own Bark group, so iOS stacks them separately and Bark
      EMA200 4h +3.2%   24h -5.1%
 ```
 
-- `RSI 24.10`: RSI on the coin's own `interval` (1h). `│ 4h 38.20`: the same RSI length on `trend_interval`.
-- `EMA200 4h +3.2%`: price distance from the `trend_ema` EMA on `trend_interval`. This is what sets 📈 / 📉:
+- `RSI 24.10`: RSI on the coin's own `interval` (1h). `│ 4h 38.20`: the same RSI length on `trend.interval`.
+- `EMA200 4h +3.2%`: price distance from the `trend.ema` EMA on `trend.interval`. This is what sets 📈 / 📉:
   `+0.4%` means the uptrend is close to breaking, `+8%` means it is solid.
 - `24h -5.1%`: price change over the last 24 hours.
 - All of it comes from candles the check already downloads (the 4h ones are the trend check's), so it costs
@@ -61,57 +61,59 @@ Each kind of push has its own Bark group, so iOS stacks them separately and Bark
 
 ## 3. Set your coins and range in `config.json`
 
-```json
-{
-  "market": "spot",
-  "interval": "1h",
-  "rsi_low": 0,
-  "rsi_high": 30,
-  "period": 14,
+`config.json` is grouped into sections, and lines starting with `//` are comments (VS Code shows it as
+"JSON with Comments" through `.vscode/settings.json`). The file in the repo has a comment on every setting.
+Short version:
 
+```jsonc
+{
   "coins": ["BTCUSDT", "ETHUSDT", "LTCUSDT"],
 
+  "alerts": {
+    "range": true, "level": true, "divergence": true, "daily_trend_list": true,
+    "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
+  },
+  "rsi":        { "market": "spot", "interval": "1h", "period": 14 },
+  "rsi_range":  { "rsi_low": 0, "rsi_high": 30 },
   "coin_overrides": {},
-
-  "trend_interval": "4h",
-  "trend_ema": 200,
-  "daily_trend_alert": true,
-  "daily_trend_times": ["00:00", "12:00"],
-
-  "level_alert": true,
-  "rsi_level": 30,
-  "rsi_level_tolerance": 0.5,
-
-  "divergence_alert": true,
-  "divergence_max_age": 5,
-
-  "alert_once_per_entry": false,
-  "use_closed_candle": false,
-  "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": true }
+  "rsi_level":  { "level": 30, "tolerance": 0.5 },
+  "divergence": { "max_age": 5 },
+  "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
+  "other":      { "alert_once_per_entry": false, "use_closed_candle": false }
 }
 ```
 
 | Setting | Meaning |
 |---|---|
-| `market` | `spot` (Binance spot) |
-| `interval` | `1m 3m 5m 15m 30m 1h 2h 4h 6h 8h 12h 1d 3d 1w 1M` |
-| `rsi_low` / `rsi_high` | RSI range, inclusive. `0`-`30` = "30 or below". Overbought: `70`-`100` |
-| `period` | RSI length, default 14 |
 | `coins` | Any number of symbols, any case |
+| **alerts** | |
+| `alerts.range` | `true` (default): the RSI range push |
+| `alerts.level` | `true`: the RSI level push (default `false`) |
+| `alerts.divergence` | `true`: the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
+| `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
+| `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
+| **rsi** (shared by every alert) | |
+| `rsi.market` | `spot` (Binance spot) |
+| `rsi.interval` | `1m 3m 5m 15m 30m 1h 2h 4h 6h 8h 12h 1d 3d 1w 1M` |
+| `rsi.period` | RSI length, default 14 |
+| **rsi_range** | |
+| `rsi_range.rsi_low` / `rsi_high` | RSI range, inclusive. `0`-`30` = "30 or below". Overbought: `70`-`100` |
 | `coin_overrides` | Off when `{}`. Gives specific coins different settings (see below) |
-| `alert_once_per_entry` | `false` (default): alert every check while RSI is in range. `true`: one alert when RSI enters, then quiet until it leaves and comes back |
-| `trend_interval` / `trend_ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
-| `daily_trend_alert` | `true`: send the uptrend list at each time in `daily_trend_times` (twice a day by default), listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `daily_trend_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
-| `level_alert` | `true`: turn on the RSI level push (default `false`) |
-| `rsi_level` | The RSI value to watch, 0-100, for example `30`. Uses each coin's own `interval` and `period` (1h today), so it is the same RSI as the range alert |
-| `rsi_level_tolerance` | How close counts as "at the value", default `0.5`. `30` with `0.5` means RSI from 29.5 to 30.5. The coin must also be in an uptrend (price above the `trend_ema` EMA on `trend_interval`); downtrend coins never alert |
-| `divergence_alert` | `true`: turn on the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
-| `divergence_max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
-| `use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
-| `notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
+| **rsi_level** | |
+| `rsi_level.level` | The RSI value to watch, 0-100, for example `30`. Uses each coin's own `interval` and `period` (1h today), so it is the same RSI as the range alert |
+| `rsi_level.tolerance` | How close counts as "at the value", default `0.5`. `30` with `0.5` means RSI from 29.5 to 30.5. The coin must also be in an uptrend (price above the `trend.ema` EMA on `trend.interval`); downtrend coins never alert |
+| **divergence** | |
+| `divergence.max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
+| **trend** | |
+| `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
+| `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
+| **other** | |
+| `other.alert_once_per_entry` | `false` (default): alert every check while the condition holds. `true`: one alert when it starts, then quiet until it ends and comes back |
+| `other.use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 
-Booleans are `true` / `false` without quotes.
+Booleans are `true` / `false` without quotes. A misspelled setting inside a section is reported as an error
+naming it (for example `trend.emma: unknown setting`). The old flat layout (`"interval": "1h"`,
+`"trend_ema": 200`, `"level_alert": true` ... at the top level) still loads.
 
 ### Bullish divergence
 
@@ -131,9 +133,9 @@ Booleans are `true` / `false` without quotes.
   The newest swing low is compared with the one before it: price lower, RSI higher = bullish divergence.
 - Because 5 candles must close after the low, **the push comes 5 candles after the bottom** (5 hours on 1h).
   That is the same delay as TradingView's indicator.
-- It repeats every check for `divergence_max_age` candles, then stops. It stops sooner if any later candle
+- It repeats every check for `divergence.max_age` candles, then stops. It stops sooner if any later candle
   (the live one too) trades below the divergence low, because then that low was not the bottom.
-- Only closed candles form swing lows, whatever `use_closed_candle` says. The `RSI`, 💵, EMA and 24h values are the current ones.
+- Only closed candles form swing lows, whatever `other.use_closed_candle` says. The `RSI`, 💵, EMA and 24h values are the current ones.
 - It uses the candles the range check already downloads, so it costs no extra Binance calls.
 
 ### coin_overrides
@@ -158,7 +160,7 @@ python3 rsi_alert.py --dry-run      # compare these RSI numbers to TradingView
 
 The interval is a number plus `s`, `m`, `h` or `d`, from `1s` to `1d` (1 day is the maximum). At each run you
 get the RSI range push and, if turned on, the RSI level push and the divergence push. The uptrend list goes out at the
-times in `daily_trend_times`.
+times in `trend.daily_list_times`.
 
 The installer runs a dry run and sends a test notification before scheduling.
 
@@ -167,7 +169,7 @@ Good to know about the interval:
   waits the interval after a run ends, so `5s` is a new run about every 25 s.
   (The installer also lowers launchd's own 10 s minimum when you pick under 10 s, otherwise `5s` would run every 10 s.)
 - **Short intervals mean many pushes** while a coin stays in range, at the level or in a divergence. Set
-  `"alert_once_per_entry": true` to be told once when it enters (this works on the Mac because `state.json` is kept).
+  `other.alert_once_per_entry` to `true` to be told once when it enters (this works on the Mac because `state.json` is kept).
 - **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
   up to an hour late. Use `30m` or less to keep it on time.
 
@@ -300,11 +302,11 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
-- To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5, so `3 7,19 * * *` is 12:03 and 00:03 PKT). `daily_trend_times` in config is ignored here: every run of that workflow sends the list.
-- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Keep `alert_once_per_entry` `false` here.
+- To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5, so `3 7,19 * * *` is 12:03 and 00:03 PKT). `trend.daily_list_times` in config is ignored here: every run of that workflow sends the list.
+- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Keep `other.alert_once_per_entry` `false` here.
 - `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.
 - GitHub can start scheduled runs 5-15 min late when busy.
 - GitHub pauses schedules after 60 days without a commit in a public repo (it emails you first). Re-enable in the Actions tab or push any commit.
-- `alert_once_per_entry: true` does not work here (each run starts fresh). Keep it `false`.
+- `other.alert_once_per_entry: true` does not work here (each run starts fresh). Keep it `false`.

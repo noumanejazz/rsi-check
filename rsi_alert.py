@@ -123,6 +123,7 @@ class Settings:
     rsi_level_tolerance: float = 0.5
     divergence_enabled: bool = False
     divergence_max_age: int = 5  # candles a confirmed divergence keeps alerting
+    range_enabled: bool = True
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -157,11 +158,11 @@ _DEFAULT_KEYS = ("market", "interval", "rsi_low", "rsi_high", "period")
 _OVERRIDE_KEYS = frozenset(_DEFAULT_KEYS)
 
 
-def _get_bool(data: Dict[str, Any], key: str, default: bool) -> bool:
-    """Strict: "false" as a string must not silently become True."""
+def _get_bool(data: Dict[str, Any], key: str, default: bool, label: Optional[str] = None) -> bool:
+    """Strict: "false" as a string must not silently become True. `label` is the name shown in errors."""
     value = data.get(key, default)
     if not isinstance(value, bool):
-        raise ConfigError(f"{key} must be true or false without quotes (got {value!r})")
+        raise ConfigError(f"{label or key} must be true or false without quotes (got {value!r})")
     return value
 
 
@@ -175,13 +176,13 @@ def _parse_time(value: Any, key: str) -> Tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def _parse_times(data: Dict[str, Any]) -> Tuple[Tuple[int, int], ...]:
+def _parse_times(data: Dict[str, Any], label: str = "daily_trend_times") -> Tuple[Tuple[int, int], ...]:
     """`daily_trend_times` is a list of "HH:MM". The old single `daily_trend_time` is still accepted."""
     if "daily_trend_times" in data:
         raw = data["daily_trend_times"]
-        key = "daily_trend_times"
+        key = label
         if not isinstance(raw, list) or not raw:
-            raise ConfigError('daily_trend_times must be a non-empty list, e.g. ["00:00", "12:00"]')
+            raise ConfigError(f'{label} must be a non-empty list, e.g. ["00:00", "12:00"]')
     elif "daily_trend_time" in data:
         raw, key = [data["daily_trend_time"]], "daily_trend_time"
     else:
@@ -190,14 +191,84 @@ def _parse_times(data: Dict[str, Any]) -> Tuple[Tuple[int, int], ...]:
 
 
 def _get_number(data: Dict[str, Any], key: str, default: float, low: float, high: float,
-                low_inclusive: bool = True) -> float:
+                low_inclusive: bool = True, label: Optional[str] = None) -> float:
+    name = label or key
     value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigError(f"{key} must be a number (got {value!r})")
+        raise ConfigError(f"{name} must be a number (got {value!r})")
     if not (low <= value if low_inclusive else low < value) or value > high:
-        bounds = f"{low:g} <= {key} <= {high:g}" if low_inclusive else f"{low:g} < {key} <= {high:g}"
-        raise ConfigError(f"{key} must satisfy {bounds} (got {value!r})")
+        bounds = f"{low:g} <= {name} <= {high:g}" if low_inclusive else f"{low:g} < {name} <= {high:g}"
+        raise ConfigError(f"{name} must satisfy {bounds} (got {value!r})")
     return float(value)
+
+
+def strip_json_comments(text: str) -> str:
+    """Removes // comments (to the end of the line) outside strings, so config.json can be commented
+    (VS Code calls this "JSON with Comments"). Newlines are kept, so JSON error line numbers still match."""
+    out: List[str] = []
+    i, n, in_string = 0, len(text), False
+    while i < n:
+        char = text[i]
+        if in_string:
+            out.append(char)
+            if char == "\\" and i + 1 < n:  # keep the escaped character, e.g. \"
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+            out.append(char)
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        else:
+            out.append(char)
+        i += 1
+    return "".join(out)
+
+
+# config.json sections -> the flat keys the rest of the code reads. A flat key at the top level (the old
+# layout) still works; setting the same thing in both places is an error.
+CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
+    "alerts": {"range": "range_alert", "level": "level_alert", "divergence": "divergence_alert",
+               "daily_trend_list": "daily_trend_alert", "notify": "notify"},
+    "rsi": {"market": "market", "interval": "interval", "period": "period"},
+    "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
+    "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance"},
+    "divergence": {"max_age": "divergence_max_age"},
+    "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
+    "other": {"alert_once_per_entry": "alert_once_per_entry", "use_closed_candle": "use_closed_candle"},
+}
+
+
+def flatten_config(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Returns (flat settings, {flat key: name to show in errors, e.g. "trend.ema"}).
+    "rsi_level" is a section when it is an object and the old flat number otherwise."""
+    flat: Dict[str, Any] = {}
+    labels: Dict[str, str] = {}
+    sections: Dict[str, Dict[str, Any]] = {}
+    for key, value in data.items():
+        if key in CONFIG_SECTIONS and (isinstance(value, dict) or key != "rsi_level"):
+            if not isinstance(value, dict):
+                raise ConfigError(f'{key} must be an object, e.g. "{key}": {{ ... }}')
+            sections[key] = value
+        else:
+            flat[key] = value
+    for section, values in sections.items():
+        mapping = CONFIG_SECTIONS[section]
+        for key, value in values.items():
+            if key not in mapping:
+                raise ConfigError(f"{section}.{key}: unknown setting; allowed in {section}: {sorted(mapping)}")
+            target = mapping[key]
+            if target in flat:
+                raise ConfigError(f"{section}.{key} is set twice (also as {labels.get(target, target)}); "
+                                  "keep one")
+            flat[target] = value
+            labels[target] = f"{section}.{key}"
+    return flat, labels
 
 
 def _parse_overrides(raw: Any) -> Dict[str, Dict[str, Any]]:
@@ -221,13 +292,17 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
     """Top-level market/interval/rsi_low/rsi_high/period apply to every coin in `coins`.
     `coin_overrides` changes any of those for specific coins."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(strip_json_comments(path.read_text(encoding="utf-8")))
     except FileNotFoundError as exc:
         raise ConfigError(f"{path.name} not found next to rsi_alert.py") from exc
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{path.name} is not valid JSON: line {exc.lineno}, col {exc.colno}: {exc.msg}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{path.name} must contain a JSON object")
+    data, labels = flatten_config(data)
+
+    def name(key: str) -> str:
+        return labels.get(key, key)
 
     defaults = {k: data[k] for k in _DEFAULT_KEYS if k in data}
     overrides = _parse_overrides(data.get("coin_overrides"))
@@ -254,36 +329,39 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
 
     notify = data.get("notify", {})
     if not isinstance(notify, dict):
-        raise ConfigError("notify must be an object")
+        raise ConfigError(f"{name('notify')} must be an object")
 
     trend_interval = str(data.get("trend_interval", "4h")).strip()
     if trend_interval not in VALID_INTERVALS:
-        raise ConfigError(f"trend_interval must be one of {sorted(VALID_INTERVALS)} (got {trend_interval!r})")
+        raise ConfigError(f"{name('trend_interval')} must be one of {sorted(VALID_INTERVALS)} "
+                          f"(got {trend_interval!r})")
     trend_ema = data.get("trend_ema", 200)
     if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or not 2 <= trend_ema <= KLINE_LIMIT // 2:
-        raise ConfigError(f"trend_ema must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
+        raise ConfigError(f"{name('trend_ema')} must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
     max_age = data.get("divergence_max_age", 5)
     if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= DIV_RANGE_MAX:
-        raise ConfigError(f"divergence_max_age must be a whole number of candles 1..{DIV_RANGE_MAX} "
+        raise ConfigError(f"{name('divergence_max_age')} must be a whole number of candles 1..{DIV_RANGE_MAX} "
                           f"(got {max_age!r})")
 
     return Settings(
         watches=tuple(watches),
-        use_closed_candle=_get_bool(data, "use_closed_candle", False),
-        repeat_alerts=not _get_bool(data, "alert_once_per_entry", False),
+        use_closed_candle=_get_bool(data, "use_closed_candle", False, name("use_closed_candle")),
+        repeat_alerts=not _get_bool(data, "alert_once_per_entry", False, name("alert_once_per_entry")),
         notify_bark=_get_bool(notify, "bark", False),
         notify_ntfy=_get_bool(notify, "ntfy", False),
         notify_telegram=_get_bool(notify, "telegram", False),
         notify_macos=_get_bool(notify, "macos", True),
         trend_interval=trend_interval,
         trend_ema=trend_ema,
-        daily_trend_enabled=_get_bool(data, "daily_trend_alert", False),
-        daily_trend_times=_parse_times(data),
-        level_enabled=_get_bool(data, "level_alert", False),
-        rsi_level=_get_number(data, "rsi_level", 30.0, 0, 100),
-        rsi_level_tolerance=_get_number(data, "rsi_level_tolerance", 0.5, 0, 10, low_inclusive=False),
-        divergence_enabled=_get_bool(data, "divergence_alert", False),
+        daily_trend_enabled=_get_bool(data, "daily_trend_alert", False, name("daily_trend_alert")),
+        daily_trend_times=_parse_times(data, name("daily_trend_times")),
+        level_enabled=_get_bool(data, "level_alert", False, name("level_alert")),
+        rsi_level=_get_number(data, "rsi_level", 30.0, 0, 100, label=name("rsi_level")),
+        rsi_level_tolerance=_get_number(data, "rsi_level_tolerance", 0.5, 0, 10, low_inclusive=False,
+                                        label=name("rsi_level_tolerance")),
+        divergence_enabled=_get_bool(data, "divergence_alert", False, name("divergence_alert")),
         divergence_max_age=max_age,
+        range_enabled=_get_bool(data, "range_alert", True, name("range_alert")),
     )
 
 
@@ -1139,7 +1217,8 @@ def run_check(
         inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
         log.info("%-28s RSI(%d)=%6.2f  range %g-%g  %s", watch.label, watch.period, rsi,
                  watch.low, watch.high, "INSIDE" if inside else "outside")
-        if inside if settings.repeat_alerts else entered:
+        inside = inside and settings.range_enabled  # range push off: never "inside", so it never alerts
+        if inside if settings.repeat_alerts else inside and entered:
             hits.append((watch, rsi, closes[-1], context_of(watch, closes)))  # trend fetched only now
         new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
 
@@ -1181,7 +1260,7 @@ def run_check(
             failures += 1
             for watch, _, _, _ in hits:  # not marked as alerted, so the next run tries again
                 new_state[watch.key]["inside"] = False
-    elif not hits:
+    elif settings.range_enabled and not hits:
         log.info("no coins in range")
 
     if level_hits and notifier is not None:

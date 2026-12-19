@@ -8,6 +8,8 @@
 #                   Never unlocks.
 # Low Power Mode needs root: server-mode.sh installs a sudoers rule that allows exactly
 # `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else.
+# Battery: about once a minute, while on battery power, sends one critical Bark push when the battery drops to
+# 20 % and one at 10 % (via `rsi_alert.py --battery-alert`). Plugging in the charger re-arms both.
 # Every failure is logged to a size-capped log and the loop keeps going.
 set -euo pipefail
 
@@ -23,6 +25,9 @@ BRIGHTNESS_TRIES=3
 OPEN_VOLUME=20
 SHORTCUT_DARK="RSI Brightness 0"
 SHORTCUT_BRIGHT="RSI Brightness 100"
+BATTERY_LEVELS="20 10"                                   # alert thresholds in %, highest first
+BATTERY_CHECK_EVERY="${LIDWATCH_BATTERY_EVERY:-20}"      # polls between checks (20 x 3 s = 1 min)
+PYTHON="${LIDWATCH_PYTHON:-python3}"                     # server-mode.sh passes install's python3 path
 
 rotate_log() {
   local size
@@ -85,6 +90,59 @@ set_low_power() {
   run_step "low power mode AC=$1" sudo -n /usr/bin/pmset -c lowpowermode "$1" || status=1
   run_step "low power mode battery=$2" sudo -n /usr/bin/pmset -b lowpowermode "$2" || status=1
   return "$status"
+}
+
+# parse_battery < `pmset -g batt` output -> "battery|ac PERCENT H:MM|-". Returns 1 when no percentage is found.
+#   Now drawing from 'Battery Power'
+#    -InternalBattery-0 (id=23527523)	79%; discharging; 2:56 remaining present: true
+parse_battery() {
+  awk '
+    /Now drawing from/ { src = ($0 ~ /Battery Power/) ? "battery" : "ac" }
+    match($0, /[0-9]+%/) && pct == "" { pct = substr($0, RSTART, RLENGTH - 1)
+      if (match($0, /[0-9]+:[0-9][0-9] remaining/)) left = substr($0, RSTART, RLENGTH - 10) }
+    END {
+      if (pct == "" || src == "") exit 1
+      if (left == "" || left == "0:00") left = "-"
+      print src, pct, left
+    }'
+}
+
+battery_status() { local out; out="$(pmset -g batt 2>/dev/null)" || return 1; printf '%s\n' "$out" | parse_battery; }
+
+# Thresholds already alerted on since the charger was last connected (e.g. " 20 10"). Kept in memory only.
+BATTERY_SENT=""
+BATTERY_UNREADABLE=0
+
+# check_battery: on battery power, send the alert for the lowest threshold reached, once. On the charger, re-arm.
+check_battery() {
+  local out src pct left level target=""
+  if ! out="$(battery_status)"; then
+    if (( ! BATTERY_UNREADABLE )); then log "could not read the battery ('pmset -g batt')"; BATTERY_UNREADABLE=1; fi
+    return 0
+  fi
+  BATTERY_UNREADABLE=0
+  read -r src pct left <<<"$out"
+  if [[ "$src" != battery ]]; then
+    if [[ -n "$BATTERY_SENT" ]]; then log "charger connected ($pct%): battery alerts re-armed"; BATTERY_SENT=""; fi
+    return 0
+  fi
+  for level in $BATTERY_LEVELS; do
+    if (( pct <= level )); then target=$level; fi
+  done
+  [[ -n "$target" ]] || return 0
+  [[ " $BATTERY_SENT " == *" $target "* ]] && return 0
+  if [[ "$left" == "-" ]]; then
+    run_step "battery alert $target%" "$PYTHON" "$DIR/rsi_alert.py" --battery-alert "$target" --battery-now "$pct" \
+      || return 0   # not marked as sent: retried on the next check
+  else
+    run_step "battery alert $target%" "$PYTHON" "$DIR/rsi_alert.py" --battery-alert "$target" --battery-now "$pct" \
+      --battery-left "$left" || return 0
+  fi
+  for level in $BATTERY_LEVELS; do   # a lower alert covers the higher ones (e.g. starting at 8 %)
+    if (( level >= target )); then BATTERY_SENT="$BATTERY_SENT $level"; fi
+  done
+  log "battery $pct% on battery power: sent the critical $target% alert"
+  return 0
 }
 
 lock_delay_immediate() {
@@ -150,6 +208,7 @@ main() {
       log "could not read lid state; keeping last known state '${last:-unknown}'"
       unreadable=1
     fi
+    if (( polls % BATTERY_CHECK_EVERY == 0 )); then check_battery; fi
     polls=$((polls + 1))
     if (( MAX_POLLS > 0 && polls >= MAX_POLLS )); then break; fi
     sleep "$POLL_SECONDS" || true

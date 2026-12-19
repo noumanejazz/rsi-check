@@ -1,9 +1,12 @@
 """Run: python3 -m unittest -v test_rsi_alert.py"""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import rsi_alert as ra
 
@@ -217,6 +220,14 @@ class BarkTests(unittest.TestCase):
         self.assertEqual(req.full_url, "https://api.day.app/push")
         self.assertEqual((body["device_key"], body["title"], body["body"]),
                          (self.KEY, "RSI alert: 1 coin in range", "BTCUSDT RSI 25"))
+        self.assertEqual(body["level"], "timeSensitive")  # RSI pushes are unchanged
+        self.assertNotIn("volume", body)
+
+    def test_critical_level_for_the_battery_alert(self):
+        n = ra.Notifier(telegram=False, macos=False, bark=True, bark_key=self.KEY)
+        n.send("\U0001FAAB Mac battery 10%", "MacBook at 9%", level=ra.BARK_LEVEL_CRITICAL)
+        body = json.loads(self.calls[0].data)
+        self.assertEqual((body["level"], body["volume"]), ("critical", 5))
 
     def test_rejected_push_raises_without_leaking_key(self):
         ra.http_request = lambda req, sleep=None: (
@@ -875,6 +886,40 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(kinds, ["range", "level", "trend"])  # one extra trend list at most, then new format
         self.assertEqual(self.state()["__daily_trend__"], {"last_slot": "2026-12-19 12:00"})
+
+    def test_battery_alert_sends_one_critical_push_and_no_rsi_pushes(self):
+        code, _ = self.run_main(2026, 12, 19, 22, 5, "--battery-alert", "10", "--battery-now", "9",
+                                "--battery-left", "0:41")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.pushes), 1)
+        push = self.pushes[0]
+        self.assertEqual((push["title"], push["level"], push["volume"]), ("\U0001FAAB Mac battery 10%", "critical", 5))
+        self.assertEqual(push["body"], "MacBook at 9%, on battery.\nAbout 0:41 left.\nPlug in the charger."
+                                       "\n\n\U0001F552 10:05 PM")
+        self.assertFalse((self.tmp / "state.json").exists())  # no RSI run, no state written
+
+    def test_battery_alert_failure_and_bad_arguments(self):
+        def failing_bark(req, sleep=None):
+            raise self.mod.FetchError("network down")
+        with mock.patch.object(self.mod, "http_request", failing_bark):
+            code, _ = self.run_main(2026, 12, 19, 22, 5, "--battery-alert", "20")
+        self.assertEqual(code, 1)
+        for bad in (["--battery-alert", "0"], ["--battery-alert", "x"], ["--battery-now", "9"],
+                    ["--battery-alert", "10", "--battery-left", "41m"]):
+            with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(io.StringIO()):
+                self.run_main(2026, 12, 19, 22, 5, *bad)
+            self.assertEqual(ctx.exception.code, 2, bad)
+
+
+class BatteryMessageTests(unittest.TestCase):
+    def test_message(self):
+        from datetime import datetime
+        title, body = ra.build_battery_message(20, 18, None, datetime(2026, 12, 19, 9, 7))
+        self.assertEqual(title, "\U0001FAAB Mac battery 20%")
+        self.assertEqual(body, "MacBook at 18%, on battery.\nPlug in the charger.\n\n\U0001F552 9:07 AM")
+        _, body = ra.build_battery_message(10, None, "12:59")
+        self.assertIn("MacBook at 10%", body)  # unknown current % falls back to the threshold
+        self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ up to two iPhone notifications (via Bark):
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
 Pakistan time): by cron on GitHub Actions, by `daily_trend_times` on the macOS launchd deployment.
 
+On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
+when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
+
 The owner trades **spot only** on Binance and reads RSI on TradingView. Values must match
 TradingView's RSI and EMA exactly (same length, source = close, chart timeframe).
 
@@ -85,6 +88,13 @@ only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `ser
   `lowpower_*` (0 when missing or not 0/1, because the sudo rule only allows 0 and 1), wait 1 s, run `RSI Brightness 100`
   (3 tries), then volume 20 unmuted. It never unlocks. Every failure is logged
   to `lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
+- Battery alert: every `BATTERY_CHECK_EVERY` polls (20, so about 1 min) `check_battery` parses `pmset -g batt`. On
+  battery power it sends the lowest threshold reached in `BATTERY_LEVELS` ("20 10") once, via
+  `$LIDWATCH_PYTHON rsi_alert.py --battery-alert T --battery-now P [--battery-left H:MM]`. `LIDWATCH_PYTHON` is set in
+  the plist to install's `python3`. A lower alert marks the higher ones as sent, so starting at 8 % sends only 10 %.
+  The charger (any non-battery source) re-arms both. A failed send is not marked, so it retries on the next check. The
+  "sent" memory lives in the process, so a watcher restart below a threshold can repeat that alert once.
+  Thresholds are constants in `lidwatch.sh`, not config keys.
 - Owner's choices: Low Power Mode **only while the lid is closed**, on charger and battery, through the narrow sudoers
   rule (not a root LaunchDaemon running a user-writable script). Brightness through the **Shortcuts app** (not the private DisplayServices API, not key codes, not
   Homebrew). Lock through `pmset displaysleepnow` with the immediate password delay (not the private
@@ -102,8 +112,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (66 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (28 tests; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_rsi_alert.py` | unittest suite (70 tests, no network) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (35 tests; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
@@ -126,7 +136,8 @@ Top to bottom:
    on `trend_interval`; returns `None` on any failure so the RSI alert still goes out with ❔),
    `get_rsi()` (RSI on the coin's own interval/period, `None` on failure; used by the daily list).
 5. **Notify**: `Notifier.from_settings()` validates credentials per enabled channel;
-   `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level: timeSensitive`),
+   `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
+   `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`.
 6. **State**: `load_state()` (corrupt file is moved aside), `save_state()` (atomic `os.replace`).
@@ -134,7 +145,8 @@ Top to bottom:
 7. **Messages**: `build_message()` groups coins by (market, interval, range, period), shows the shared
    header once, lowest RSI first, blank line between coins. `build_level_message()` is the same shape for
    the level alert (all coins are 📈). `build_trend_message()` for the trend list: one
-   `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last.
+   `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_battery_message()` for the
+   Mac battery alert (`🪫 Mac battery N%`).
 8. **Run**: `run_check()` sends the range push, then the level push (per-coin failures are isolated; on a
    failed notify, alerted coins are not marked so the next run retries; trend is fetched at most once per
    coin per run and only for coins that need it; the level RSI is the range alert's RSI, so no extra klines
@@ -175,6 +187,7 @@ python3 -m unittest -v test_rsi_alert.py test_lidwatch.py   # run before every c
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now
+python3 rsi_alert.py --battery-alert 10    # one critical Mac battery push (optional --battery-now N --battery-left H:MM)
 python3 rsi_alert.py --no-daily            # normal run without the daily list (used by GitHub)
 ```
 

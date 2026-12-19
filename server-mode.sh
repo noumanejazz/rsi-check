@@ -128,9 +128,9 @@ install_watcher() {
   [[ -n "$python" ]] || die "python3 not found (needed to write the plist). Run ./server-mode.sh off to undo."
   [[ -f "$DIR/lidwatch.sh" ]] || die "lidwatch.sh missing from $DIR"
   mkdir -p "$(dirname "$LW_PLIST")" || die "could not create $(dirname "$LW_PLIST")"
-  "$python" - "$LW_PLIST" "$LW_LABEL" "$DIR" <<'PY' || die "could not write the watcher plist. Run ./server-mode.sh off to undo."
+  "$python" - "$LW_PLIST" "$LW_LABEL" "$DIR" "$python" <<'PY' || die "could not write the watcher plist. Run ./server-mode.sh off to undo."
 import os, plistlib, sys
-path, label, d = sys.argv[1:]
+path, label, d, python = sys.argv[1:]
 job = {
     "Label": label,
     "ProgramArguments": ["/bin/bash", f"{d}/lidwatch.sh"],
@@ -140,6 +140,7 @@ job = {
     "ThrottleInterval": 10,     # ...but at most once per 10 s, so it can never crash-loop hot
     "StandardOutPath": f"{d}/lidwatch.err.log",
     "StandardErrorPath": f"{d}/lidwatch.err.log",
+    "EnvironmentVariables": {"LIDWATCH_PYTHON": python},  # same python3 as the RSI job, for the battery alert
 }
 with open(path + ".tmp", "wb") as f:
     plistlib.dump(job, f)
@@ -175,6 +176,7 @@ cmd_on() {
   echo "  - $SUDOERS lets it switch Low Power Mode (only 'pmset -c|-b lowpowermode 0|1')"
   echo "  - lid closed: mute, brightness 0, Low Power Mode on (charger + battery), lock."
   echo "  - lid opened: Low Power Mode back to normal, brightness 100, volume 20 %, stays locked."
+  echo "  - on battery: one critical Bark push at 20 % and one at 10 % (re-armed when the charger is connected)."
   missing="$(missing_shortcuts)"
   if [[ -n "$missing" ]]; then
     echo "WARNING: these Shortcuts are missing, so brightness will not change until you create them"
@@ -244,11 +246,19 @@ cmd_off() {
 }
 
 cmd_status() {
-  local pid lid missing saved
+  local pid lid missing saved batt src pct left
   is_macos || { echo "Not macOS: server mode is not available."; return 0; }
   echo "SleepDisabled (disablesleep): $(read_sleep_disabled || echo '?')"
   echo "AC idle sleep (minutes):      $(read_ac_sleep || echo '?')"
   echo "Low Power Mode:               AC $(read_lowpower_ac || echo '?'), battery $(read_lowpower_batt || echo '?')"
+  if batt="$(battery_status)"; then
+    read -r src pct left <<<"$batt"
+    if [[ "$src" == battery ]]; then src="on battery"; else src="on charger"; fi
+    [[ "$left" == "-" ]] && left="" || left=", $left left"
+    echo "Battery:                      $pct% $src$left (critical push at ${BATTERY_LEVELS// /% and }%)"
+  else
+    echo "Battery:                      unknown"
+  fi
   if watcher_loaded; then
     pid="$(watcher_pid || true)"
     if [[ -n "$pid" ]]; then echo "Lid watcher:                  running (pid $pid)"

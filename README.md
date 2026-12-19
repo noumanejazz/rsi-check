@@ -149,6 +149,10 @@ What it does:
   `visudo` before it goes in, and `off` removes it.
 - A small watcher (LaunchAgent `com.chnoumanejaz.lidwatch`, `lidwatch.sh`) checks the lid every 3 s and acts only when
   it changes. Its log is `lidwatch.log`, capped at 256 KB (rotated to `lidwatch.log.1`).
+- **Battery alert**: while on battery power, it sends one **critical** Bark push, `🪫 Mac battery 20%`, when the battery
+  drops to 20 %, and one more at 10 %. Critical pushes sound even when the iPhone is on silent or in a Focus mode. The first
+  time, Bark asks on the iPhone to allow Critical Alerts: tap **Allow**. Plugging in the charger re-arms both alerts.
+  To test it: `python3 rsi_alert.py --battery-alert 10`.
 
 One-time setup: brightness is set through two Shortcuts you create once in the **Shortcuts** app. Name them exactly:
 - `RSI Brightness 0`: one action, **Set Brightness** to 0 %

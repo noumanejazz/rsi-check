@@ -84,6 +84,7 @@ STUBS = {
               -e "s/{lpac}/$(cat "$STUB/lpac")/" -e "s/{lpb}/$(cat "$STUB/lpb")/" "$1"
         }
         case "$1 $2" in
+          "-g batt")            cat "$STUB/batt" ;;
           "-g custom")          render "$STUB/pmset_custom" ;;
           "-g ")                render "$STUB/pmset_g" ;;
           "-a disablesleep")    echo "$3" > "$STUB/sd" ;;
@@ -102,6 +103,7 @@ STUBS = {
         exec "$@"
     """),
     "visudo": "",
+    "fakepython": "",   # LIDWATCH_PYTHON: records the rsi_alert.py --battery-alert call
     # install -m 0440 -o root -g wheel SRC DST -> plain copy (no root in tests).
     "install": textwrap.dedent("""\
         src="${@:$#-1:1}"; dst="${@:$#:1}"
@@ -120,6 +122,13 @@ STUBS = {
 # Stub executables are written once per module: macOS scans each new executable on its first run
 # (about 0.3 s each), so per-test copies would make the suite slow. Their state lives in $STUB per test.
 _STUB_BIN: Optional[str] = None
+
+
+ON_CHARGER = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n"
+
+
+def on_battery(pct: int, left: str = "0:41 remaining") -> str:
+    return f"Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t{pct}%; discharging; {left} present: true\n"
 
 
 def setUpModule() -> None:
@@ -154,6 +163,7 @@ class ShellHarness(unittest.TestCase):
         self.write("pmset_g", PMSET_G)
         self.write("pmset_custom", PMSET_G_CUSTOM)
         self.write("lid_default", "open\n")
+        self.write("batt", ON_CHARGER)
         self.write("shortcut_names", "Todo\nRSI Brightness 0\nRSI Brightness 100\n")
         self.log = os.path.join(self.tmp, "lidwatch.log")
         self.plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.lidwatch.plist")
@@ -187,6 +197,7 @@ class ShellHarness(unittest.TestCase):
             "SERVER_MODE_PLIST": self.plist,
             "SERVER_MODE_BACKUP": self.backup,
             "SERVER_MODE_SUDOERS": self.sudoers,
+            "LIDWATCH_PYTHON": os.path.join(self.bin, "fakepython"),
         }
         env.update(extra or {})
         return env
@@ -212,7 +223,8 @@ class LidWatchTests(ShellHarness):
         return result
 
     def action_calls(self) -> List[str]:
-        return [c for c in self.calls() if c.split()[0] in ("osascript", "shortcuts", "pmset")]
+        return [c for c in self.calls()
+                if c.split()[0] in ("osascript", "shortcuts", "pmset") and not c.startswith("pmset -g")]
 
     def test_first_reading_only_records_state(self):
         self.watch(["open", "open", "open"])
@@ -312,6 +324,69 @@ class LidWatchTests(ShellHarness):
         self.assertNotEqual(result.returncode, 0)
 
 
+class BatteryAlertTests(ShellHarness):
+    """Battery levels are fed one per poll; the battery is checked on every poll here (LIDWATCH_BATTERY_EVERY=1)."""
+
+    def run_battery(self, readings: List[str], fail_send: bool = False) -> None:
+        # One shell keeps the in-memory "already sent" state; before each check_battery call the next reading
+        # (NUL-separated in batt_queue) becomes what the pmset stub prints for `pmset -g batt`.
+        self.write("batt_queue", "".join(r + "\x00" for r in readings))
+        if fail_send:
+            self.write("fail_fakepython", "")
+        script = (f'source "{LIDWATCH}" --functions-only\n'
+                  'while IFS= read -r -d "" reading; do\n'
+                  '  printf "%s" "$reading" > "$STUB/batt"; check_battery\n'
+                  'done < "$STUB/batt_queue"\n')
+        result = self.run_script(["-c", script])
+        self.assertEqual(result.returncode, 0, result.stdout + self.logtext())
+
+    def alerts(self) -> List[str]:
+        return [c.split(" --battery-alert ", 1)[1] for c in self.calls("fakepython")]
+
+    def test_parse_battery(self):
+        cases = {on_battery(79, "2:56 remaining"): "battery 79 2:56", ON_CHARGER: "ac 100 -",
+                 on_battery(9, "(no estimate)"): "battery 9 -"}
+        for text, want in cases.items():
+            self.write("batt", text)
+            result = self.run_script(["-c", f'source "{LIDWATCH}" --functions-only; battery_status'])
+            self.assertEqual(result.stdout.strip(), want, text)
+
+    def test_20_then_10_each_sent_once(self):
+        self.run_battery([on_battery(p) for p in (35, 21, 20, 19, 15, 11, 10, 9, 5)])
+        self.assertEqual(self.alerts(), ["20 --battery-now 20 --battery-left 0:41",
+                                         "10 --battery-now 10 --battery-left 0:41"])
+        self.assertIn("sent the critical 20% alert", self.logtext())
+
+    def test_starting_below_10_sends_only_the_10_alert(self):
+        self.run_battery([on_battery(8, "(no estimate)"), on_battery(7)])
+        self.assertEqual(self.alerts(), ["10 --battery-now 8"])
+
+    def test_charger_rearms_and_charging_never_alerts(self):
+        charging = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t15%; charging; 1:10 remaining\n"
+        self.run_battery([on_battery(19), charging, ON_CHARGER, on_battery(18)])
+        self.assertEqual(len(self.alerts()), 2)   # 19 % alert, nothing while charging, again at 18 %
+        self.assertIn("battery alerts re-armed", self.logtext())
+
+    def test_failed_send_is_retried_on_the_next_check(self):
+        self.run_battery([on_battery(19), on_battery(19)], fail_send=True)
+        self.assertEqual(len(self.alerts()), 2)
+        self.assertIn("failed: battery alert 20%", self.logtext())
+        self.assertNotIn("sent the critical", self.logtext())
+
+    def test_unreadable_battery_is_logged_once(self):
+        self.run_battery(["garbage", "garbage", on_battery(50)])
+        self.assertEqual(self.logtext().count("could not read the battery"), 1)
+        self.assertEqual(self.alerts(), [])
+
+    def test_watcher_loop_checks_the_battery(self):
+        self.write("batt", on_battery(9))
+        self.write("lid_states", "open\nopen\nopen\n")
+        result = self.run_script([LIDWATCH], {"LIDWATCH_MAX_POLLS": "3", "LIDWATCH_BATTERY_EVERY": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertTrue(self.calls("fakepython")[0].endswith("rsi_alert.py --battery-alert 10 --battery-now 9 --battery-left 0:41"))
+
+
 class ServerModeTests(ShellHarness):
     def server(self, *args: str) -> subprocess.CompletedProcess:
         return self.run_script([SERVER_MODE] + list(args))
@@ -350,6 +425,7 @@ class ServerModeTests(ShellHarness):
         self.assertEqual(job["Label"], "com.chnoumanejaz.lidwatch")
         self.assertEqual(job["ProgramArguments"], ["/bin/bash", os.path.join(HERE, "lidwatch.sh")])
         self.assertTrue(job["KeepAlive"])
+        self.assertTrue(job["EnvironmentVariables"]["LIDWATCH_PYTHON"].endswith("python3"))
         self.assertEqual(job["ThrottleInterval"], 10)
         self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
         self.assertIn("Lid-closed server mode is ON", result.stdout)
@@ -467,6 +543,7 @@ class ServerModeTests(ShellHarness):
         self.assertIn("SleepDisabled (disablesleep): 1", out)
         self.assertIn("Low Power Mode:               AC 0, battery 0", out)
         self.assertIn("Low Power Mode sudo rule:     installed", out)
+        self.assertIn("Battery:                      100% on charger (critical push at 20% and 10%)", out)
         self.assertIn("running (pid 4242)", out)
         self.assertIn("Lid:                          open", out)
         self.assertIn("disablesleep=0, AC sleep=1, Low Power Mode AC=0 battery=0", out)

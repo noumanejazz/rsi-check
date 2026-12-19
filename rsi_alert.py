@@ -466,6 +466,9 @@ NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 BARK_MAX_CHARS = 2500  # APNs payload limit is 4 KB including title and metadata
 DEFAULT_BARK_SERVER = "https://api.day.app"
 BARK_KEY_RE = re.compile(r"[A-Za-z0-9]{8,64}")
+BARK_LEVEL_DEFAULT = "timeSensitive"  # shows through Focus modes if allowed in iOS settings
+BARK_LEVEL_CRITICAL = "critical"      # sounds even on silent / Focus (Bark asks once to allow Critical Alerts)
+BARK_CRITICAL_VOLUME = 5              # 0..10
 
 
 def parse_bark_key(value: str, server: str) -> Tuple[str, str]:
@@ -553,13 +556,15 @@ class Notifier:
                    ntfy=settings.notify_ntfy, ntfy_server=server, ntfy_topic=topic,
                    bark=settings.notify_bark, bark_server=bark_server, bark_key=bark_key)
 
-    def send(self, title: str, text: str, short_text: Optional[str] = None) -> None:
-        """Succeeds if at least one channel delivers."""
+    def send(self, title: str, text: str, short_text: Optional[str] = None,
+             level: str = BARK_LEVEL_DEFAULT) -> None:
+        """Succeeds if at least one channel delivers. `level` is Bark's interruption level
+        (BARK_LEVEL_DEFAULT for RSI pushes, BARK_LEVEL_CRITICAL for the Mac battery alert)."""
         delivered, errors = 0, []
         if self.bark:
             try:
                 for chunk in _chunk_lines(text, BARK_MAX_CHARS):
-                    self._send_bark(title, chunk)
+                    self._send_bark(title, chunk, level)
                 delivered += 1
             except NotifyError as exc:
                 errors.append(f"bark: {exc}")
@@ -588,14 +593,16 @@ class Notifier:
         for err in errors:
             log.warning("partial notification failure: %s", err)
 
-    def _send_bark(self, title: str, text: str) -> None:
+    def _send_bark(self, title: str, text: str, level: str = BARK_LEVEL_DEFAULT) -> None:
         payload = {
             "device_key": self.bark_key,
             "title": title,
             "body": text,
             "group": "rsi-alert",
-            "level": "timeSensitive",  # shows through Focus modes if allowed in iOS settings
+            "level": level,
         }
+        if level == BARK_LEVEL_CRITICAL:
+            payload["volume"] = BARK_CRITICAL_VOLUME
         req = urllib.request.Request(
             f"{self.bark_server}/push",
             data=json.dumps(payload).encode("utf-8"),
@@ -794,6 +801,42 @@ def build_trend_message(uptrend: Sequence[UptrendCoin], checked: int, failed: in
         body += f"\n\n\u2754 {failed} coin(s) could not be checked"
     body += f"\n\n\U0001F552 {stamp}"
     return title, body, short
+
+
+def build_battery_message(threshold: int, percent: Optional[int], remaining: Optional[str],
+                          now: Optional[datetime] = None) -> Tuple[str, str]:
+    """Mac battery alert, sent by lidwatch.sh (server mode) when the battery drops to a threshold."""
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    title = f"\U0001FAAB Mac battery {threshold}%"
+    lines = [f"MacBook at {percent if percent is not None else threshold}%, on battery."]
+    if remaining:
+        lines.append(f"About {remaining} left.")
+    lines.append("Plug in the charger.")
+    return title, "\n".join(lines) + f"\n\n\U0001F552 {stamp}"
+
+
+def _int_in_range(text: str, low: int, high: int) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(f"must be {low}..{high}, got {value}")
+    return value
+
+
+def _threshold_arg(text: str) -> int:
+    return _int_in_range(text, 1, 100)
+
+
+def _battery_now_arg(text: str) -> int:
+    return _int_in_range(text, 0, 100)
+
+
+def _remaining_arg(text: str) -> str:
+    if not re.fullmatch(r"\d{1,2}:\d{2}", text):
+        raise argparse.ArgumentTypeError(f"expected H:MM, got {text!r}")
+    return text
 
 
 def run_check(
@@ -996,7 +1039,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="skip the daily trend alert (when another scheduler sends it, e.g. GitHub Actions)")
     group.add_argument("--new-ntfy-topic", action="store_true", help="print a new random private ntfy topic")
     group.add_argument("--get-chat-id", action="store_true", help="list Telegram chat ids that messaged your bot")
+    group.add_argument("--battery-alert", type=_threshold_arg, metavar="THRESHOLD",
+                       help="send the critical Mac battery push for THRESHOLD %% (used by lidwatch.sh)")
+    parser.add_argument("--battery-now", type=_battery_now_arg, metavar="PERCENT", help="current battery %% (with --battery-alert)")
+    parser.add_argument("--battery-left", type=_remaining_arg, metavar="H:MM", help="time left (with --battery-alert)")
     args = parser.parse_args(argv)
+    if (args.battery_now is not None or args.battery_left) and args.battery_alert is None:
+        parser.error("--battery-now / --battery-left need --battery-alert")
 
     if args.new_ntfy_topic:
         print(f"NTFY_TOPIC=rsi-{secrets.token_hex(12)}")
@@ -1046,6 +1095,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.trend_now:
         return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
+
+    if args.battery_alert is not None:
+        title, body = build_battery_message(args.battery_alert, args.battery_now, args.battery_left)
+        try:
+            notifier.send(title, body, level=BARK_LEVEL_CRITICAL)
+            log.info("battery alert sent: %s", title)
+            return EXIT_OK
+        except NotifyError as exc:
+            log.error("battery alert failed: %s", exc)
+            return EXIT_PARTIAL_FAILURE
 
     active_keys = {w.key for w in settings.watches}
     if settings.level_enabled:

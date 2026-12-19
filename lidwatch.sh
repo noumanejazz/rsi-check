@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Lid watcher for lid-closed server mode (MacBook only). Run by the LaunchAgent com.chnoumanejaz.lidwatch,
+# which server-mode.sh installs. macOS has no lid event, so this polls the lid every few seconds and acts
+# only when the state CHANGES:
+#   open -> closed: mute, brightness 0 (Shortcuts), lock (pmset displaysleepnow + "require password immediately")
+#   closed -> open: brightness 100 (Shortcuts), volume 20 % unmuted. Never unlocks.
+# Every failure is logged to a size-capped log and the loop keeps going.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG="${LIDWATCH_LOG:-$DIR/lidwatch.log}"
+ERR_LOG="${LIDWATCH_ERR_LOG:-$DIR/lidwatch.err.log}"   # launchd's stdout/stderr for this job
+LOG_MAX_BYTES="${LIDWATCH_LOG_MAX_BYTES:-262144}"       # 256 KB, then rotate to .1 (one backup)
+POLL_SECONDS="${LIDWATCH_POLL_SECONDS:-3}"
+MAX_POLLS="${LIDWATCH_MAX_POLLS:-0}"                    # 0 = run forever (tests set a limit)
+OPEN_SETTLE_SECONDS=1   # give the panel a moment to come back online before setting brightness
+BRIGHTNESS_TRIES=3
+OPEN_VOLUME=20
+SHORTCUT_DARK="RSI Brightness 0"
+SHORTCUT_BRIGHT="RSI Brightness 100"
+
+rotate_log() {
+  local size
+  [[ -f "$LOG" ]] || return 0
+  size="$(stat -f %z "$LOG" 2>/dev/null)" || return 0
+  if (( size > LOG_MAX_BYTES )); then mv -f "$LOG" "$LOG.1" 2>/dev/null || true; fi
+}
+
+log() {
+  rotate_log
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+# launchd appends to ERR_LOG forever; empty it at startup once it passes the cap.
+cap_err_log() {
+  local size
+  [[ -f "$ERR_LOG" ]] || return 0
+  size="$(stat -f %z "$ERR_LOG" 2>/dev/null)" || return 0
+  if (( size > LOG_MAX_BYTES )); then : >"$ERR_LOG" 2>/dev/null || true; fi
+}
+
+# lid_state -> prints "closed" or "open". Returns 1 (prints nothing) when the state cannot be read.
+lid_state() {
+  local out
+  out="$(ioreg -r -k AppleClamshellState -d 1 2>/dev/null)" || return 1
+  case "$out" in
+    *'"AppleClamshellState" = Yes'*) echo closed ;;
+    *'"AppleClamshellState" = No'*)  echo open ;;
+    *) return 1 ;;
+  esac
+}
+
+# run_step "what" cmd args...: runs the command, logs its output on failure. Returns the command's status.
+run_step() {
+  local what=$1 out status=0
+  shift
+  out="$("$@" 2>&1)" || status=$?
+  if (( status != 0 )); then
+    log "  failed: $what (exit $status)${out:+: $out}"
+  fi
+  return "$status"
+}
+
+lock_delay_immediate() {
+  local out
+  out="$(sysadminctl -screenLock status 2>&1)" || return 1
+  [[ "$out" == *"immediate"* ]]
+}
+
+on_lid_closed() {
+  local mute=failed dark=failed lock=failed
+  log "lid closed"
+  if run_step "mute" osascript -e 'set volume output muted true'; then mute=ok; fi
+  # The panel is usually already off here, so this can fail harmlessly.
+  if run_step "shortcut '$SHORTCUT_DARK'" shortcuts run "$SHORTCUT_DARK"; then dark=ok; fi
+  if ! lock_delay_immediate; then
+    log "  warning: 'require password' delay is not immediate, so display sleep may not lock the Mac." \
+        "Set it in System Settings > Lock Screen."
+  fi
+  if run_step "lock (pmset displaysleepnow)" pmset displaysleepnow; then lock=requested; fi
+  log "  closed: mute=$mute brightness0=$dark lock=$lock"
+  return 0
+}
+
+on_lid_open() {
+  local bright=failed volume=failed tries=0
+  log "lid opened"
+  sleep "$OPEN_SETTLE_SECONDS" || true
+  while (( tries < BRIGHTNESS_TRIES )); do
+    tries=$((tries + 1))
+    if run_step "shortcut '$SHORTCUT_BRIGHT' (try $tries)" shortcuts run "$SHORTCUT_BRIGHT"; then
+      bright=ok
+      break
+    fi
+    sleep 1 || true
+  done
+  if run_step "volume $OPEN_VOLUME" osascript -e "set volume output volume $OPEN_VOLUME without output muted"; then
+    volume=ok
+  fi
+  log "  opened: brightness100=$bright volume$OPEN_VOLUME=$volume (screen stays locked)"
+  return 0
+}
+
+main() {
+  local last="" now polls=0 unreadable=0
+  trap 'log "watcher exiting (status $?)"' EXIT
+  cap_err_log
+  log "watcher started (pid $$, polling every ${POLL_SECONDS}s)"
+  while :; do
+    if now="$(lid_state)"; then
+      if (( unreadable )); then log "lid state readable again"; unreadable=0; fi
+      if [[ -z "$last" ]]; then
+        log "initial lid state: $now (no action)"
+      elif [[ "$now" != "$last" ]]; then
+        if [[ "$now" == closed ]]; then on_lid_closed; else on_lid_open; fi
+      fi
+      last="$now"
+    elif (( ! unreadable )); then
+      # Logged once per streak so a persistent failure cannot flood the log.
+      log "could not read lid state; keeping last known state '${last:-unknown}'"
+      unreadable=1
+    fi
+    polls=$((polls + 1))
+    if (( MAX_POLLS > 0 && polls >= MAX_POLLS )); then break; fi
+    sleep "$POLL_SECONDS" || true
+  done
+}
+
+# Allow `source lidwatch.sh --functions-only` (server-mode.sh reuses lid_state; tests drive the functions).
+# shellcheck disable=SC2317  # `exit` runs when the file is executed rather than sourced
+if [[ "${1:-}" == "--functions-only" ]]; then return 0 2>/dev/null || exit 0; fi
+
+main

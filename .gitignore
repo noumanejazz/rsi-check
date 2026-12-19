@@ -1,7 +1,9 @@
 # Secrets: never commit. The Bark key lives in GitHub Secrets instead.
 .env
 
-# Runtime files
+# Runtime files (lidwatch.log / lidwatch.err.log are covered by *.log)
+.server-mode-backup
+.server-mode-backup.tmp
 state.json
 state.*.json
 *.log

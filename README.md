@@ -131,6 +131,45 @@ Good to know about the interval:
 
 If the Mac sleeps anyway, missed checks are skipped and one check runs on wake.
 
+## Lid-closed server mode (MacBook)
+
+Optional. It keeps a MacBook running the checks 24/7 **with the lid closed** and no external display.
+`./install.sh` asks `Enable lid-closed server mode? [y/N]` after installing, but only on a Mac with a lid.
+On a desktop Mac it says so and skips the question. It never runs on GitHub Actions.
+
+What it does:
+- **Never sleeps**: `sudo pmset -a disablesleep 1` and `sudo pmset -c sleep 0` (sudo asks for your password,
+  which is never stored). Your original values are saved first in `.server-mode-backup` (gitignored).
+- **Lid closed**: mutes audio, sets brightness to 0 and locks the Mac (`pmset displaysleepnow`, which locks because
+  *Require password* is set to *immediately*).
+- **Lid opened**: sets brightness to 100 % and volume to 20 % (unmuted). It does **not** unlock: you type your password as usual.
+- A small watcher (LaunchAgent `com.chnoumanejaz.lidwatch`, `lidwatch.sh`) checks the lid every 3 s and acts only when
+  it changes. Its log is `lidwatch.log`, capped at 256 KB (rotated to `lidwatch.log.1`).
+
+One-time setup: brightness is set through two Shortcuts you create once in the **Shortcuts** app. Name them exactly:
+- `RSI Brightness 0`: one action, **Set Brightness** to 0 %
+- `RSI Brightness 100`: one action, **Set Brightness** to 100 %
+
+Run each one once by hand so macOS can ask for any permission it needs. Also check
+System Settings → Lock Screen → *Require password after screen saver begins or display is turned off* = **Immediately**.
+`./server-mode.sh status` checks both for you.
+
+```bash
+./server-mode.sh status   # disablesleep value, watcher running?, lid open/closed, shortcuts, password delay
+./server-mode.sh off      # before the bag: normal sleep restored, watcher stopped
+./server-mode.sh on       # back at home
+```
+
+> **Turn it off before putting the laptop in a bag.** `disablesleep` applies on battery too, and an awake laptop in a
+> closed bag can overheat.
+
+Good to know:
+- With an external display attached, closing the lid still mutes and locks.
+- If *Automatically adjust brightness* is on (System Settings → Displays), macOS may lower the 100 % level afterwards.
+- `disablesleep` is an undocumented pmset flag. `status` shows its real value if a macOS update ever changes it.
+- `./uninstall.sh` (or `./server-mode.sh off`) restores your exact original values. It is safe to run twice, and safe after a
+  partial setup.
+
 ## Day to day
 
 | Task | Command |
@@ -138,8 +177,9 @@ If the Mac sleeps anyway, missed checks are skipped and one check runs on wake.
 | See activity | `tail -f ~/rsi-alert/rsi_alert.log` |
 | Change coins or range | edit `config.json` (takes effect next run, no reinstall) |
 | Change interval | `./install.sh 10m` (reinstalls with the new interval) |
-| Stop | `./uninstall.sh` |
-| Run tests | `python3 -m unittest -v test_rsi_alert.py` |
+| Stop | `./uninstall.sh` (also turns off lid-closed server mode) |
+| Lid-closed server mode | `./server-mode.sh on\|off\|status` |
+| Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 
 ## Troubleshooting

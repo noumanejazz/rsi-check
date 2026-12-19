@@ -44,6 +44,7 @@ describe_interval() {
 }
 
 # Allow `source install.sh --functions-only` so the parser can be tested without installing anything.
+# shellcheck disable=SC2317  # `exit` runs when the file is executed rather than sourced
 if [[ "${1:-}" == "--functions-only" ]]; then return 0 2>/dev/null || exit 0; fi
 
 INTERVAL_SECONDS="$(parse_interval "$INTERVAL_ARG")" \
@@ -104,4 +105,19 @@ fi
 if (( INTERVAL_SECONDS > 1800 )); then
   echo "Note: the trend list (daily_trend_times) goes out on the first run after each listed time, so with"
   echo "      this interval it can arrive up to $(describe_interval "$INTERVAL_SECONDS") late. Use 30m or less to keep it on time."
+fi
+
+# Lid-closed server mode (MacBook only, opt-in): keeps the Mac awake with the lid closed. See server-mode.sh.
+if [[ -z "$(ioreg -r -k AppleClamshellState -d 1 2>/dev/null || true)" ]]; then
+  echo "No lid detected (desktop Mac): skipping lid-closed server mode."
+elif [[ ! -t 0 ]]; then
+  echo "Not an interactive terminal: skipping the lid-closed server mode question (run ./server-mode.sh on later)."
+else
+  read -r -p "Enable lid-closed server mode? [y/N] " ANSWER || ANSWER=""
+  case "$ANSWER" in
+    [yY]|[yY][eE][sS])
+      "$DIR/server-mode.sh" on \
+        || die "server mode setup failed (the RSI job itself is installed). Fix the error above and run ./server-mode.sh on, or ./server-mode.sh off to undo" ;;
+    *) echo "Lid-closed server mode not enabled (turn it on any time with ./server-mode.sh on)." ;;
+  esac
 fi

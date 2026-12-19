@@ -66,6 +66,23 @@ launchd never overlaps runs and counts the interval from when the previous run e
 5 s interval starts every 17 s), so the real gap is about run time + interval. Only one of the two deployments
 should be active at a time.
 
+**Lid-closed server mode (MacBook only, opt-in, macOS launchd deployment only).** `install.sh` offers it (default No)
+only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
+- `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
+  AC `sleep` from `pmset -g custom`) are saved first to `.server-mode-backup` (gitignored, `key=value`, read with
+  awk and never sourced, never overwritten). Then it installs the LaunchAgent `com.chnoumanejaz.lidwatch`
+  (`KeepAlive`, `ThrottleInterval 10`).
+- `off`: stops and removes the agent, restores and verifies the backup values, then deletes the backup. It needs no lid,
+  and it is idempotent and safe after a partial setup. `uninstall.sh` calls it.
+- `lidwatch.sh` polls the lid every 3 s (one `ioreg` call, about 15 ms CPU) and acts only on changes. The first
+  reading after start takes no action. Closing: mute (osascript), run the Shortcut `RSI Brightness 0`, check
+  `sysadminctl -screenLock status` is immediate (a warning is logged if not), then `pmset displaysleepnow` to lock.
+  Opening: wait 1 s, run `RSI Brightness 100` (3 tries), then volume 20 unmuted. It never unlocks. Every failure is logged
+  to `lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
+- Owner's choices: brightness through the **Shortcuts app** (not the private DisplayServices API, not key codes, not
+  Homebrew). Lock through `pmset displaysleepnow` with the immediate password delay (not the private
+  `SACLockScreenImmediate`). Don't switch these without asking.
+
 ## Git / accounts
 
 This repo is pushed over **HTTPS as `noumanejazz`** with a fine-grained token (Contents + Workflows
@@ -79,10 +96,13 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
 | `test_rsi_alert.py` | unittest suite (66 tests, no network) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (22 tests; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
-| `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`) |
+| `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
+| `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset + lid watcher agent) |
+| `lidwatch.sh` | Lid watcher loop run by `com.chnoumanejaz.lidwatch` |
 | `README.md` | User-facing setup guide |
 
 ## rsi_alert.py layout
@@ -143,7 +163,8 @@ bands 20 / 30 / 70. Read `config.json` for the current values rather than assumi
 ## Commands
 
 ```bash
-python3 -m unittest -v test_rsi_alert.py   # run before every commit
+python3 -m unittest -v test_rsi_alert.py test_lidwatch.py   # run before every commit
+./server-mode.sh status                    # lid-closed server mode state (read-only)
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now
@@ -164,7 +185,9 @@ Locally, `--dry-run` / `--test-notify` need `BARK_KEY` in `.env` (dry run only w
   `fetch`, or monkeypatch `rsi_alert.http_request`. Note that default arguments bind module paths at
   import time; for full `main()` simulations copy `rsi_alert.py` to a temp dir and import it there.
 - Run the suite on Python 3.9 as well when touching syntax or typing (e.g.
-  `uv run --python 3.9 --no-project python -m unittest test_rsi_alert.py`).
+  `uv run --python 3.9 --no-project python -m unittest test_rsi_alert.py test_lidwatch.py`).
+- Shell scripts: `set -euo pipefail`, bash 3.2 compatible (macOS `/bin/bash`; no `${var,,}`, no empty arrays under
+  `set -u`). Check with `bash -n` and `uvx --from shellcheck-py shellcheck -x *.sh` (must be clean).
 - Keep notification lines short enough for a phone (the message test asserts <= 45 chars per line).
 - After code changes, update `README.md` and this file if behaviour or config keys change.
 - Binance spot weight budget: 6,000/minute per IP; one klines call costs about 2. Fine for dozens of

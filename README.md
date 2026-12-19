@@ -140,9 +140,13 @@ On a desktop Mac it says so and skips the question. It never runs on GitHub Acti
 What it does:
 - **Never sleeps**: `sudo pmset -a disablesleep 1` and `sudo pmset -c sleep 0` (sudo asks for your password,
   which is never stored). Your original values are saved first in `.server-mode-backup` (gitignored).
-- **Lid closed**: mutes audio, sets brightness to 0 and locks the Mac (`pmset displaysleepnow`, which locks because
-  *Require password* is set to *immediately*).
-- **Lid opened**: sets brightness to 100 % and volume to 20 % (unmuted). It does **not** unlock: you type your password as usual.
+- **Lid closed**: mutes audio, sets brightness to 0, turns **Low Power Mode on** (charger and battery) and locks the Mac
+  (`pmset displaysleepnow`, which locks because *Require password* is set to *immediately*).
+- **Lid opened**: puts Low Power Mode back to your normal values, sets brightness to 100 % and volume to 20 % (unmuted).
+  It does **not** unlock: you type your password as usual.
+- **Low Power Mode needs root**, so `on` installs a narrow sudo rule, `/etc/sudoers.d/rsi-lidwatch`. It lets your user run
+  exactly `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else. The rule is checked with
+  `visudo` before it goes in, and `off` removes it.
 - A small watcher (LaunchAgent `com.chnoumanejaz.lidwatch`, `lidwatch.sh`) checks the lid every 3 s and acts only when
   it changes. Its log is `lidwatch.log`, capped at 256 KB (rotated to `lidwatch.log.1`).
 
@@ -155,7 +159,7 @@ System Settings → Lock Screen → *Require password after screen saver begins 
 `./server-mode.sh status` checks both for you.
 
 ```bash
-./server-mode.sh status   # disablesleep value, watcher running?, lid open/closed, shortcuts, password delay
+./server-mode.sh status   # disablesleep, Low Power Mode, watcher running?, sudo rule, lid open/closed, shortcuts
 ./server-mode.sh off      # before the bag: normal sleep restored, watcher stopped
 ./server-mode.sh on       # back at home
 ```
@@ -167,7 +171,8 @@ Good to know:
 - With an external display attached, closing the lid still mutes and locks.
 - If *Automatically adjust brightness* is on (System Settings → Displays), macOS may lower the 100 % level afterwards.
 - `disablesleep` is an undocumented pmset flag. `status` shows its real value if a macOS update ever changes it.
-- `./uninstall.sh` (or `./server-mode.sh off`) restores your exact original values. It is safe to run twice, and safe after a
+- `./uninstall.sh` (or `./server-mode.sh off`) removes the sudo rule and restores your exact original values
+  (sleep and Low Power Mode). It is safe to run twice, and safe after a
   partial setup.
 
 ## Day to day

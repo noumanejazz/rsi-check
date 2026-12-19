@@ -2,8 +2,12 @@
 # Lid watcher for lid-closed server mode (MacBook only). Run by the LaunchAgent com.chnoumanejaz.lidwatch,
 # which server-mode.sh installs. macOS has no lid event, so this polls the lid every few seconds and acts
 # only when the state CHANGES:
-#   open -> closed: mute, brightness 0 (Shortcuts), lock (pmset displaysleepnow + "require password immediately")
-#   closed -> open: brightness 100 (Shortcuts), volume 20 % unmuted. Never unlocks.
+#   open -> closed: mute, brightness 0 (Shortcuts), Low Power Mode on (charger + battery),
+#                   lock (pmset displaysleepnow + "require password immediately")
+#   closed -> open: Low Power Mode back to your normal values, brightness 100 (Shortcuts), volume 20 % unmuted.
+#                   Never unlocks.
+# Low Power Mode needs root: server-mode.sh installs a sudoers rule that allows exactly
+# `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else.
 # Every failure is logged to a size-capped log and the loop keeps going.
 set -euo pipefail
 
@@ -13,6 +17,7 @@ ERR_LOG="${LIDWATCH_ERR_LOG:-$DIR/lidwatch.err.log}"   # launchd's stdout/stderr
 LOG_MAX_BYTES="${LIDWATCH_LOG_MAX_BYTES:-262144}"       # 256 KB, then rotate to .1 (one backup)
 POLL_SECONDS="${LIDWATCH_POLL_SECONDS:-3}"
 MAX_POLLS="${LIDWATCH_MAX_POLLS:-0}"                    # 0 = run forever (tests set a limit)
+BACKUP="${SERVER_MODE_BACKUP:-$DIR/.server-mode-backup}"   # original pmset values, written by server-mode.sh
 OPEN_SETTLE_SECONDS=1   # give the panel a moment to come back online before setting brightness
 BRIGHTNESS_TRIES=3
 OPEN_VOLUME=20
@@ -61,6 +66,27 @@ run_step() {
   return "$status"
 }
 
+# backup_value key -> value from the backup file (read as data, never sourced). Empty when absent.
+backup_value() {
+  [[ -f "$BACKUP" ]] || return 0
+  awk -F= -v k="$1" '$1 == k && !found { print $2; found = 1 }' "$BACKUP"
+}
+
+# normal_low_power lowpower_ac|lowpower_batt -> your original 0/1 value, or 0 when unknown.
+normal_low_power() {
+  local v
+  v="$(backup_value "$1" 2>/dev/null || true)"
+  if [[ "$v" == 0 || "$v" == 1 ]]; then echo "$v"; else echo 0; fi
+}
+
+# set_low_power AC BATTERY (each 0 or 1): returns 1 if either change failed (already logged).
+set_low_power() {
+  local status=0
+  run_step "low power mode AC=$1" sudo -n /usr/bin/pmset -c lowpowermode "$1" || status=1
+  run_step "low power mode battery=$2" sudo -n /usr/bin/pmset -b lowpowermode "$2" || status=1
+  return "$status"
+}
+
 lock_delay_immediate() {
   local out
   out="$(sysadminctl -screenLock status 2>&1)" || return 1
@@ -68,23 +94,27 @@ lock_delay_immediate() {
 }
 
 on_lid_closed() {
-  local mute=failed dark=failed lock=failed
+  local mute=failed dark=failed lowpower=failed lock=failed
   log "lid closed"
   if run_step "mute" osascript -e 'set volume output muted true'; then mute=ok; fi
   # The panel is usually already off here, so this can fail harmlessly.
   if run_step "shortcut '$SHORTCUT_DARK'" shortcuts run "$SHORTCUT_DARK"; then dark=ok; fi
+  if set_low_power 1 1; then lowpower=on; fi
   if ! lock_delay_immediate; then
     log "  warning: 'require password' delay is not immediate, so display sleep may not lock the Mac." \
         "Set it in System Settings > Lock Screen."
   fi
   if run_step "lock (pmset displaysleepnow)" pmset displaysleepnow; then lock=requested; fi
-  log "  closed: mute=$mute brightness0=$dark lock=$lock"
+  log "  closed: mute=$mute brightness0=$dark lowpower=$lowpower lock=$lock"
   return 0
 }
 
 on_lid_open() {
-  local bright=failed volume=failed tries=0
+  local bright=failed volume=failed lowpower=failed tries=0 lp_ac lp_batt
   log "lid opened"
+  lp_ac="$(normal_low_power lowpower_ac)"
+  lp_batt="$(normal_low_power lowpower_batt)"
+  if set_low_power "$lp_ac" "$lp_batt"; then lowpower="normal(AC=$lp_ac,battery=$lp_batt)"; fi
   sleep "$OPEN_SETTLE_SECONDS" || true
   while (( tries < BRIGHTNESS_TRIES )); do
     tries=$((tries + 1))
@@ -97,7 +127,7 @@ on_lid_open() {
   if run_step "volume $OPEN_VOLUME" osascript -e "set volume output volume $OPEN_VOLUME without output muted"; then
     volume=ok
   fi
-  log "  opened: brightness100=$bright volume$OPEN_VOLUME=$volume (screen stays locked)"
+  log "  opened: lowpower=$lowpower brightness100=$bright volume$OPEN_VOLUME=$volume (screen stays locked)"
   return 0
 }
 

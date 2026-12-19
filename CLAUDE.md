@@ -70,16 +70,23 @@ should be active at a time.
 only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
 - `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
   AC `sleep` from `pmset -g custom`) are saved first to `.server-mode-backup` (gitignored, `key=value`, read with
-  awk and never sourced, never overwritten). Then it installs the LaunchAgent `com.chnoumanejaz.lidwatch`
-  (`KeepAlive`, `ThrottleInterval 10`).
-- `off`: stops and removes the agent, restores and verifies the backup values, then deletes the backup. It needs no lid,
+  awk and never sourced, never overwritten), together with `lowpower_ac` / `lowpower_batt` (an older backup only gets
+  those keys appended). Next it installs `/etc/sudoers.d/rsi-lidwatch`: NOPASSWD for exactly
+  `/usr/bin/pmset -c|-b lowpowermode 0|1`, checked with `visudo -cf`, installed root:wheel 0440, then proven with
+  `sudo -k; sudo -n`. Finally it installs the LaunchAgent `com.chnoumanejaz.lidwatch` (`KeepAlive`, `ThrottleInterval 10`).
+  Low Power Mode is not touched while the lid is open.
+- `off`: stops and removes the agent, removes the sudoers rule, restores and verifies the backup values
+  (Low Power Mode too when the backup has it), then deletes the backup. It needs no lid,
   and it is idempotent and safe after a partial setup. `uninstall.sh` calls it.
 - `lidwatch.sh` polls the lid every 3 s (one `ioreg` call, about 15 ms CPU) and acts only on changes. The first
-  reading after start takes no action. Closing: mute (osascript), run the Shortcut `RSI Brightness 0`, check
-  `sysadminctl -screenLock status` is immediate (a warning is logged if not), then `pmset displaysleepnow` to lock.
-  Opening: wait 1 s, run `RSI Brightness 100` (3 tries), then volume 20 unmuted. It never unlocks. Every failure is logged
+  reading after start takes no action. Closing: mute (osascript), run the Shortcut `RSI Brightness 0`, turn Low Power
+  Mode on with `sudo -n /usr/bin/pmset -c|-b lowpowermode 1`, check `sysadminctl -screenLock status` is immediate (a
+  warning is logged if not), then `pmset displaysleepnow` to lock. Opening: put Low Power Mode back to the backup's
+  `lowpower_*` (0 when missing or not 0/1, because the sudo rule only allows 0 and 1), wait 1 s, run `RSI Brightness 100`
+  (3 tries), then volume 20 unmuted. It never unlocks. Every failure is logged
   to `lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
-- Owner's choices: brightness through the **Shortcuts app** (not the private DisplayServices API, not key codes, not
+- Owner's choices: Low Power Mode **only while the lid is closed**, on charger and battery, through the narrow sudoers
+  rule (not a root LaunchDaemon running a user-writable script). Brightness through the **Shortcuts app** (not the private DisplayServices API, not key codes, not
   Homebrew). Lock through `pmset displaysleepnow` with the immediate password delay (not the private
   `SACLockScreenImmediate`). Don't switch these without asking.
 
@@ -96,12 +103,12 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
 | `test_rsi_alert.py` | unittest suite (66 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (22 tests; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (28 tests; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
 | `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
-| `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset + lid watcher agent) |
+| `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset, Low Power Mode sudoers rule, lid watcher agent) |
 | `lidwatch.sh` | Lid watcher loop run by `com.chnoumanejaz.lidwatch` |
 | `README.md` | User-facing setup guide |
 

@@ -1,7 +1,8 @@
 """Tests for lid-closed server mode: lidwatch.sh and server-mode.sh.
 
-The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep
-commands placed first on PATH, so nothing touches the real system, launchd or the network.
+The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep/visudo/install
+commands placed first on PATH, so nothing touches the real system, sudoers, launchd or the network.
+The sudo stub never elevates: it runs the command as you, mapping /usr/bin/pmset to the pmset stub.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ System-wide power settings:
  SleepDisabled\t\t{sd}
 Currently in use:
  standby              1
+ lowpowermode         {lpac}
  sleep                {ac} (sleep prevented by powerd)
  displaysleep         20
 """
@@ -31,10 +33,12 @@ Currently in use:
 PMSET_G_CUSTOM = """\
 Battery Power:
  Sleep On Power Button 1
+ lowpowermode         {lpb}
  sleep                1
  displaysleep         2
 AC Power:
  Sleep On Power Button 1
+ lowpowermode         {lpac}
  standby              1
  sleep                {ac}
  displaysleep         20
@@ -73,17 +77,35 @@ STUBS = {
         if [[ -f "$STUB/lock_delay_5s" ]]; then echo "screenLock delay is 5 seconds" >&2
         else echo "2026-12-19 21:41:47.876 sysadminctl[1:2] screenLock delay is immediate" >&2; fi
     """),
+    # Power state lives in $STUB/{sd,ac,lpac,lpb}; -g / -g custom render the fixtures with those values.
     "pmset": textwrap.dedent("""\
-        sd="$(cat "$STUB/sd")"; ac="$(cat "$STUB/ac")"
-        if [[ "$1 $2" == "-g custom" ]]; then printf "$(cat "$STUB/pmset_custom_fmt")" "$ac"
-        elif [[ "$1" == "-g" ]]; then printf "$(cat "$STUB/pmset_g_fmt")" "$sd" "$ac"
-        elif [[ "$1 $2" == "-a disablesleep" ]]; then echo "$3" > "$STUB/sd"
-        elif [[ "$1 $2" == "-c sleep" ]]; then echo "$3" > "$STUB/ac"
-        fi
+        render() {
+          sed -e "s/{sd}/$(cat "$STUB/sd")/" -e "s/{ac}/$(cat "$STUB/ac")/" \\
+              -e "s/{lpac}/$(cat "$STUB/lpac")/" -e "s/{lpb}/$(cat "$STUB/lpb")/" "$1"
+        }
+        case "$1 $2" in
+          "-g custom")          render "$STUB/pmset_custom" ;;
+          "-g ")                render "$STUB/pmset_g" ;;
+          "-a disablesleep")    echo "$3" > "$STUB/sd" ;;
+          "-c sleep")           echo "$3" > "$STUB/ac" ;;
+          "-c lowpowermode")    echo "$3" > "$STUB/lpac" ;;
+          "-b lowpowermode")    echo "$3" > "$STUB/lpb" ;;
+          "-a lowpowermode")    echo "$3" > "$STUB/lpac"; echo "$3" > "$STUB/lpb" ;;
+        esac
     """),
     "sudo": textwrap.dedent("""\
-        if [[ "$1" == "-v" ]]; then exit 0; fi
+        while [[ "${1:-}" == -* ]]; do
+          case "$1" in -v|-k) exit 0 ;; esac
+          shift   # -n etc.
+        done
+        if [[ "$1" == /usr/bin/pmset ]]; then shift; set -- pmset "$@"; fi
         exec "$@"
+    """),
+    "visudo": "",
+    # install -m 0440 -o root -g wheel SRC DST -> plain copy (no root in tests).
+    "install": textwrap.dedent("""\
+        src="${@:$#-1:1}"; dst="${@:$#:1}"
+        cp "$src" "$dst"
     """),
     "launchctl": textwrap.dedent("""\
         case "$1" in
@@ -93,12 +115,6 @@ STUBS = {
         esac
     """),
 }
-
-
-def _pmset_fmt(template: str) -> str:
-    # Turn the fixture into a printf format for the pmset stub ({sd}/{ac} -> %s, tabs/newlines escaped).
-    return (template.replace("%", "%%").replace("{sd}", "%s").replace("{ac}", "%s")
-            .replace("\t", "\\t").replace("\n", "\\n"))
 
 
 # Stub executables are written once per module: macOS scans each new executable on its first run
@@ -133,13 +149,16 @@ class ShellHarness(unittest.TestCase):
             os.makedirs(d)
         self.write("sd", "0\n")
         self.write("ac", "1\n")
-        self.write("pmset_g_fmt", _pmset_fmt(PMSET_G))
-        self.write("pmset_custom_fmt", _pmset_fmt(PMSET_G_CUSTOM))
+        self.write("lpac", "0\n")
+        self.write("lpb", "0\n")
+        self.write("pmset_g", PMSET_G)
+        self.write("pmset_custom", PMSET_G_CUSTOM)
         self.write("lid_default", "open\n")
         self.write("shortcut_names", "Todo\nRSI Brightness 0\nRSI Brightness 100\n")
         self.log = os.path.join(self.tmp, "lidwatch.log")
         self.plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.lidwatch.plist")
         self.backup = os.path.join(self.tmp, ".server-mode-backup")
+        self.sudoers = os.path.join(self.tmp, "sudoers.d-rsi-lidwatch")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -167,6 +186,7 @@ class ShellHarness(unittest.TestCase):
             "LIDWATCH_ERR_LOG": os.path.join(self.tmp, "lidwatch.err.log"),
             "SERVER_MODE_PLIST": self.plist,
             "SERVER_MODE_BACKUP": self.backup,
+            "SERVER_MODE_SUDOERS": self.sudoers,
         }
         env.update(extra or {})
         return env
@@ -208,18 +228,45 @@ class LidWatchTests(ShellHarness):
         self.assertEqual(self.action_calls(), [
             "osascript -e set volume output muted true",
             "shortcuts run RSI Brightness 0",
+            "pmset -c lowpowermode 1",
+            "pmset -b lowpowermode 1",
             "pmset displaysleepnow",
         ])
+        self.assertEqual(self.calls("sudo"), ["sudo -n /usr/bin/pmset -c lowpowermode 1",
+                                              "sudo -n /usr/bin/pmset -b lowpowermode 1"])
+        self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("1", "1"))
         self.assertEqual(len(self.calls("sysadminctl -screenLock status")), 1)
-        self.assertIn("closed: mute=ok brightness0=ok lock=requested", self.logtext())
+        self.assertIn("closed: mute=ok brightness0=ok lowpower=on lock=requested", self.logtext())
 
     def test_open_restores_brightness_and_volume_without_unlocking(self):
         self.watch(["closed", "open", "open"])
         self.assertEqual(self.action_calls(), [
+            "pmset -c lowpowermode 0",
+            "pmset -b lowpowermode 0",
             "shortcuts run RSI Brightness 100",
             "osascript -e set volume output volume 20 without output muted",
         ])
-        self.assertIn("opened: brightness100=ok volume20=ok", self.logtext())
+        self.assertIn("opened: lowpower=normal(AC=0,battery=0) brightness100=ok volume20=ok", self.logtext())
+
+    def test_open_restores_your_own_low_power_values(self):
+        with open(self.backup, "w") as f:
+            f.write("disablesleep=0\nac_sleep=1\nlowpower_ac=0\nlowpower_batt=1\n")
+        self.watch(["open", "closed", "open"])
+        self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("0", "1"))
+
+    def test_open_with_old_or_odd_backup_falls_back_to_normal_power(self):
+        with open(self.backup, "w") as f:
+            f.write("disablesleep=0\nac_sleep=1\nlowpower_batt=2\n")  # no AC key, battery not 0/1
+        self.watch(["open", "closed", "open"])
+        self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("0", "0"))
+
+    def test_low_power_failure_is_logged_and_the_rest_still_runs(self):
+        self.write("fail_sudo", "")
+        self.watch(["open", "closed", "open"])
+        log = self.logtext()
+        self.assertIn("failed: low power mode AC=1 (exit 1)", log)
+        self.assertIn("closed: mute=ok brightness0=ok lowpower=failed lock=requested", log)
+        self.assertIn("opened: lowpower=failed brightness100=ok volume20=ok", log)
 
     def test_full_cycle_acts_on_every_change(self):
         self.watch(["open", "closed", "open", "closed"])
@@ -234,8 +281,8 @@ class LidWatchTests(ShellHarness):
         self.assertEqual(len(self.calls("pmset displaysleepnow")), 1)            # next change still handled
         log = self.logtext()
         self.assertIn("failed: shortcut 'RSI Brightness 100' (try 3) (exit 1): stub shortcuts failure", log)
-        self.assertIn("opened: brightness100=failed volume20=failed", log)
-        self.assertIn("closed: mute=failed brightness0=failed lock=requested", log)
+        self.assertIn("opened: lowpower=normal(AC=0,battery=0) brightness100=failed volume20=failed", log)
+        self.assertIn("closed: mute=failed brightness0=failed lowpower=on lock=requested", log)
 
     def test_unreadable_lid_keeps_last_state_and_logs_once(self):
         self.watch(["open", "fail", "fail", "fail", "closed"])
@@ -274,19 +321,30 @@ class ServerModeTests(ShellHarness):
             return f.read()
 
     def test_parsers_read_real_pmset_layout(self):
-        script = (f'source "{SERVER_MODE}" --functions-only; '
-                  'read_sleep_disabled; read_ac_sleep; printf "x\\n" | parse_sleep_disabled')
+        script = (f'source "{SERVER_MODE}" --functions-only; read_sleep_disabled; read_ac_sleep; '
+                  'read_lowpower_ac; read_lowpower_batt; printf "x\\n" | parse_sleep_disabled')
         self.write("sd", "1\n")
         self.write("ac", "7\n")
+        self.write("lpb", "1\n")
         result = self.run_script(["-c", script])
-        self.assertEqual(result.stdout.split(), ["1", "7", "0"])  # missing SleepDisabled line -> 0
+        self.assertEqual(result.stdout.split(), ["1", "7", "0", "1", "0"])  # missing SleepDisabled line -> 0
 
     def test_on_saves_originals_applies_pmset_and_installs_watcher(self):
         result = self.server("on")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.backup_text(), "disablesleep=0\nac_sleep=1\n")
+        self.assertEqual(self.backup_text(), "disablesleep=0\nac_sleep=1\nlowpower_ac=0\nlowpower_batt=0\n")
         self.assertEqual(self.read("sd").strip(), "1")
         self.assertEqual(self.read("ac").strip(), "0")
+        # Low Power Mode is left alone while the lid is open; only the watcher switches it.
+        self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("0", "0"))
+        with open(self.sudoers) as f:
+            rule = f.read()
+        user = subprocess.run(["id", "-un"], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        self.assertIn(f"{user} ALL=(root) NOPASSWD: /usr/bin/pmset -c lowpowermode 0, /usr/bin/pmset -c lowpowermode 1,", rule)
+        self.assertIn("/usr/bin/pmset -b lowpowermode 0, /usr/bin/pmset -b lowpowermode 1", rule)
+        self.assertEqual(len(self.calls("visudo -cf")), 1)
+        self.assertEqual(len(self.calls("install -m 0440 -o root -g wheel")), 1)
+        self.assertIn("sudo -k", self.calls("sudo"))   # rule proven without a cached password
         with open(self.plist, "rb") as f:
             job = plistlib.load(f)
         self.assertEqual(job["Label"], "com.chnoumanejaz.lidwatch")
@@ -302,7 +360,26 @@ class ServerModeTests(ShellHarness):
         result = self.server("on")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("kept, not overwritten", result.stdout)
-        self.assertEqual(self.backup_text(), "disablesleep=0\nac_sleep=1\n")
+        self.assertEqual(self.backup_text(), "disablesleep=0\nac_sleep=1\nlowpower_ac=0\nlowpower_batt=0\n")
+
+    def test_on_adds_low_power_values_to_an_old_backup(self):
+        with open(self.backup, "w") as f:
+            f.write("disablesleep=0\nac_sleep=1\n")
+        self.write("lpb", "1\n")
+        result = self.server("on")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.backup_text(), "disablesleep=0\nac_sleep=1\nlowpower_ac=0\nlowpower_batt=1\n")
+
+    def test_on_stops_when_the_sudoers_rule_fails_visudo(self):
+        self.write("fail_visudo", "")
+        result = self.server("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("NOT installed", result.stdout)
+        self.assertFalse(os.path.exists(self.sudoers))
+        self.assertFalse(os.path.exists(self.plist))
+        off = self.server("off")   # the documented way out restores everything
+        self.assertEqual(off.returncode, 0, off.stdout)
+        self.assertEqual(self.read("sd").strip(), "0")
 
     def test_on_refuses_without_a_lid_and_changes_nothing(self):
         self.write("lid_default", "none\n")
@@ -331,10 +408,14 @@ class ServerModeTests(ShellHarness):
     def test_off_restores_originals_and_is_idempotent(self):
         self.write("ac", "5\n")
         self.assertEqual(self.server("on").returncode, 0)
+        self.write("lpac", "1\n")   # as if the lid were closed (watcher turned Low Power Mode on)
+        self.write("lpb", "1\n")
         result = self.server("off")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.read("sd").strip(), "0")
         self.assertEqual(self.read("ac").strip(), "5")
+        self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("0", "0"))
+        self.assertFalse(os.path.exists(self.sudoers))
         self.assertFalse(os.path.exists(self.backup))
         self.assertFalse(os.path.exists(self.plist))
         self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
@@ -354,6 +435,14 @@ class ServerModeTests(ShellHarness):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.read("sd").strip(), "0")
         self.assertEqual(self.read("ac").strip(), "1")
+        self.assertEqual(self.calls("pmset -b"), [])   # old backup: Low Power Mode left as is
+
+    def test_off_removes_a_leftover_sudoers_rule_without_backup(self):
+        with open(self.sudoers, "w") as f:
+            f.write("rule\n")
+        result = self.server("off")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(os.path.exists(self.sudoers))
 
     def test_off_without_backup_leaves_pmset_alone(self):
         self.write("sd", "1\n")
@@ -376,9 +465,11 @@ class ServerModeTests(ShellHarness):
         self.assertEqual(result.returncode, 0, result.stdout)
         out = result.stdout
         self.assertIn("SleepDisabled (disablesleep): 1", out)
+        self.assertIn("Low Power Mode:               AC 0, battery 0", out)
+        self.assertIn("Low Power Mode sudo rule:     installed", out)
         self.assertIn("running (pid 4242)", out)
         self.assertIn("Lid:                          open", out)
-        self.assertIn("disablesleep=0, AC sleep=1", out)
+        self.assertIn("disablesleep=0, AC sleep=1, Low Power Mode AC=0 battery=0", out)
         self.assertIn("Brightness shortcuts:         present", out)
 
     def test_usage_error(self):

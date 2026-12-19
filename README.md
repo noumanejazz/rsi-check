@@ -40,6 +40,25 @@ Telegram is blocked in Pakistan and ntfy's iOS pushes are unreliable, so alerts 
 Alerts are sent as Time Sensitive. To get them during Focus/Do Not Disturb:
 Settings → Bark → Notifications → turn on **Time Sensitive Notifications**.
 
+Each kind of push has its own Bark group, so iOS stacks them separately and Bark's history can be filtered:
+`rsi-range`, `rsi-level`, `rsi-divergence`, `rsi-trend` (twice-daily list), `mac-battery`, `rsi-test`.
+
+### What a coin looks like in a push
+
+```
+📈 SOLUSDT
+     RSI 24.10 │ 4h 38.20   💵 $120.50
+     EMA200 4h +3.2%   24h -5.1%
+```
+
+- `RSI 24.10`: RSI on the coin's own `interval` (1h). `│ 4h 38.20`: the same RSI length on `trend_interval`.
+- `EMA200 4h +3.2%`: price distance from the `trend_ema` EMA on `trend_interval`. This is what sets 📈 / 📉:
+  `+0.4%` means the uptrend is close to breaking, `+8%` means it is solid.
+- `24h -5.1%`: price change over the last 24 hours.
+- All of it comes from candles the check already downloads (the 4h ones are the trend check's), so it costs
+  no extra Binance calls. If the 4h download fails, the push still goes out with ❔ and `4h n/a`.
+- Range, level and divergence pushes all use this layout. The twice-daily uptrend list stays one line per coin.
+
 ## 3. Set your coins and range in `config.json`
 
 ```json
@@ -101,7 +120,8 @@ Booleans are `true` / `false` without quotes.
 📊 Spot  ·  ⏱ 1h  ·  RSI length 18
 
 📉 SOLUSDT
-     RSI 34.20   💵 $120.50
+     RSI 34.20 │ 4h 28.40   💵 $120.50
+     EMA200 4h -6.3%   24h -8.0%
      RSI low 24.10 → 29.83
      Price low $121.40 → $118.90
      Swing low 7 candles ago
@@ -113,7 +133,7 @@ Booleans are `true` / `false` without quotes.
   That is the same delay as TradingView's indicator.
 - It repeats every check for `divergence_max_age` candles, then stops. It stops sooner if any later candle
   (the live one too) trades below the divergence low, because then that low was not the bottom.
-- Only closed candles form swing lows, whatever `use_closed_candle` says. The `RSI` and 💵 lines are the current values.
+- Only closed candles form swing lows, whatever `use_closed_candle` says. The `RSI`, 💵, EMA and 24h values are the current ones.
 - It uses the candles the range check already downloads, so it costs no extra Binance calls.
 
 ### coin_overrides

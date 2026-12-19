@@ -456,17 +456,58 @@ def trend_from_closes(closes: Sequence[float], length: int) -> str:
     return UPTREND if closes[-1] > ema(closes, length) else DOWNTREND
 
 
+@dataclass(frozen=True)
+class TrendInfo:
+    """One fetch of the trend timeframe (trend_interval, 4h by default) gives all three."""
+    trend: str            # UPTREND or DOWNTREND: price vs EMA trend_ema
+    ema_gap_pct: float    # price distance from that EMA in %, + above / - below
+    rsi: Optional[float]  # RSI on the trend timeframe, same period as the coin; None if too few candles
+
+
+def get_trend_info(
+    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+) -> Optional[TrendInfo]:
+    """Trend, EMA distance and RSI on the trend timeframe. None if the trend can't be determined
+    (logged, never fatal)."""
+    trend_watch = replace(watch, interval=settings.trend_interval)
+    try:
+        closes = fetch(trend_watch, settings.use_closed_candle)
+        average = ema(closes, settings.trend_ema)
+    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
+        log.warning("%s trend unavailable: %s", watch.symbol, exc)
+        return None
+    try:
+        rsi: Optional[float] = wilder_rsi(closes, watch.period)
+    except ValueError:
+        rsi = None
+    price = closes[-1]
+    return TrendInfo(trend=UPTREND if price > average else DOWNTREND,
+                     ema_gap_pct=(price / average - 1.0) * 100.0 if average else 0.0, rsi=rsi)
+
+
 def get_trend(
     watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
 ) -> Optional[str]:
     """Price vs EMA on the trend timeframe. None if it can't be determined (logged, never fatal)."""
-    trend_watch = replace(watch, interval=settings.trend_interval)
-    try:
-        closes = fetch(trend_watch, settings.use_closed_candle)
-        return trend_from_closes(closes, settings.trend_ema)
-    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
-        log.warning("%s trend unavailable: %s", watch.symbol, exc)
+    info = get_trend_info(watch, settings, fetch)
+    return info.trend if info else None
+
+
+_INTERVAL_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240,
+                     "6h": 360, "8h": 480, "12h": 720, "1d": 1440}  # 3d, 1w, 1M: longer than a day
+
+
+def change_24h_pct(closes: Sequence[float], interval: str) -> Optional[float]:
+    """Price change over the last 24 hours in %, from the candles already fetched: the last close
+    (the live price when the forming candle is included) vs the close 24 hours of candles earlier.
+    None for intervals longer than a day or too little history."""
+    minutes = _INTERVAL_MINUTES.get(interval)
+    if minutes is None:
         return None
+    back = 1440 // minutes
+    if len(closes) <= back or not closes[-1 - back]:
+        return None
+    return (closes[-1] / closes[-1 - back] - 1.0) * 100.0
 
 
 def get_rsi(
@@ -589,6 +630,13 @@ BARK_MAX_CHARS = 2500  # APNs payload limit is 4 KB including title and metadata
 DEFAULT_BARK_SERVER = "https://api.day.app"
 BARK_KEY_RE = re.compile(r"[A-Za-z0-9]{8,64}")
 BARK_LEVEL_DEFAULT = "timeSensitive"  # shows through Focus modes if allowed in iOS settings
+BARK_GROUP_DEFAULT = "rsi-alert"
+BARK_GROUP_RANGE = "rsi-range"          # one Bark group (iOS notification stack) per push type
+BARK_GROUP_LEVEL = "rsi-level"
+BARK_GROUP_DIVERGENCE = "rsi-divergence"
+BARK_GROUP_TREND = "rsi-trend"
+BARK_GROUP_BATTERY = "mac-battery"
+BARK_GROUP_TEST = "rsi-test"
 BARK_LEVEL_CRITICAL = "critical"      # sounds even on silent / Focus (Bark asks once to allow Critical Alerts)
 BARK_CRITICAL_VOLUME = 5              # 0..10
 
@@ -679,14 +727,15 @@ class Notifier:
                    bark=settings.notify_bark, bark_server=bark_server, bark_key=bark_key)
 
     def send(self, title: str, text: str, short_text: Optional[str] = None,
-             level: str = BARK_LEVEL_DEFAULT) -> None:
+             level: str = BARK_LEVEL_DEFAULT, group: str = BARK_GROUP_DEFAULT) -> None:
         """Succeeds if at least one channel delivers. `level` is Bark's interruption level
-        (BARK_LEVEL_DEFAULT for RSI pushes, BARK_LEVEL_CRITICAL for the Mac battery alert)."""
+        (BARK_LEVEL_DEFAULT for RSI pushes, BARK_LEVEL_CRITICAL for the Mac battery alert).
+        `group` is the Bark group: iOS stacks notifications per group (BARK_GROUP_*)."""
         delivered, errors = 0, []
         if self.bark:
             try:
                 for chunk in _chunk_lines(text, BARK_MAX_CHARS):
-                    self._send_bark(title, chunk, level)
+                    self._send_bark(title, chunk, level, group)
                 delivered += 1
             except NotifyError as exc:
                 errors.append(f"bark: {exc}")
@@ -715,12 +764,13 @@ class Notifier:
         for err in errors:
             log.warning("partial notification failure: %s", err)
 
-    def _send_bark(self, title: str, text: str, level: str = BARK_LEVEL_DEFAULT) -> None:
+    def _send_bark(self, title: str, text: str, level: str = BARK_LEVEL_DEFAULT,
+                   group: str = BARK_GROUP_DEFAULT) -> None:
         payload = {
             "device_key": self.bark_key,
             "title": title,
             "body": text,
-            "group": "rsi-alert",
+            "group": group,
             "level": level,
         }
         if level == BARK_LEVEL_CRITICAL:
@@ -827,6 +877,10 @@ def _fmt_price(price: float, symbol: str = "") -> str:
     return f"${text}" if symbol.endswith(_USD_QUOTES) else text
 
 
+def _fmt_rsi(rsi: Optional[float], digits: int = 2) -> str:
+    return "n/a" if rsi is None else f"{rsi:.{digits}f}"
+
+
 TREND_ICONS = {UPTREND: "\U0001F4C8", DOWNTREND: "\U0001F4C9", None: "\u2754"}  # chart up / down / ?
 
 
@@ -835,7 +889,37 @@ def _group_header(w: Watch) -> str:
             f"\U0001F3AF RSI {w.low:g}-{w.high:g}")
 
 
-Hit = Tuple[Watch, float, float, Optional[str]]  # watch, rsi, price, trend
+@dataclass(frozen=True)
+class Context:
+    """Extra lines for one coin in a push. Everything comes from candles the run already fetched."""
+    trend: Optional[str] = None             # UPTREND / DOWNTREND / None (unknown, shown as ❔)
+    htf: Optional[str] = None               # trend timeframe, e.g. "4h"; None = no second-timeframe info
+    htf_rsi: Optional[float] = None         # RSI on that timeframe
+    ema_length: int = 200
+    ema_gap_pct: Optional[float] = None     # price vs that EMA in %
+    change_24h_pct: Optional[float] = None  # price change over 24 hours in %
+
+
+def _coin_lines(w: Watch, rsi: float, price: float, ctx: Context) -> List[str]:
+    """   📈 SOLUSDT
+             RSI 24.10 │ 4h 38.20   💵 $120.50
+             EMA200 4h +3.2%   24h -5.1%"""
+    rsi_text = f"RSI {rsi:.2f}"
+    if ctx.htf:
+        rsi_text += f" \u2502 {ctx.htf} {_fmt_rsi(ctx.htf_rsi)}"
+    lines = [f"{TREND_ICONS[ctx.trend]} {w.symbol}",
+             f"     {rsi_text}   \U0001F4B5 {_fmt_price(price, w.symbol)}"]
+    extra = []
+    if ctx.htf and ctx.ema_gap_pct is not None:
+        extra.append(f"EMA{ctx.ema_length} {ctx.htf} {ctx.ema_gap_pct:+.1f}%")
+    if ctx.change_24h_pct is not None:
+        extra.append(f"24h {ctx.change_24h_pct:+.1f}%")
+    if extra:
+        lines.append("     " + "   ".join(extra))
+    return lines
+
+
+Hit = Tuple[Watch, float, float, Context]  # watch, rsi, price, context
 
 
 def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[str, str, str]:
@@ -853,11 +937,10 @@ def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[
     blocks: List[str] = []
     for group in groups.values():
         lines = [_group_header(group[0][0]), ""]
-        for i, (w, rsi, price, trend) in enumerate(group):
+        for i, (w, rsi, price, ctx) in enumerate(group):
             if i:
                 lines.append("")  # blank line between coins
-            lines.append(f"{TREND_ICONS[trend]} {w.symbol}")
-            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+            lines.extend(_coin_lines(w, rsi, price, ctx))
         blocks.append("\n".join(lines))
 
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
@@ -866,7 +949,7 @@ def build_message(hits: Sequence[Hit], now: Optional[datetime] = None) -> Tuple[
     return title, body, short
 
 
-LevelHit = Tuple[Watch, float, float]  # watch, rsi, price (the trend is always up for a level hit)
+LevelHit = Tuple[Watch, float, float, Context]  # watch, rsi, price, context (trend is always up)
 
 
 def build_level_message(hits: Sequence[LevelHit], settings: Settings,
@@ -887,21 +970,20 @@ def build_level_message(hits: Sequence[LevelHit], settings: Settings,
         w0 = group[0][0]
         lines = [f"\U0001F4CA {w0.market.capitalize()}  ·  ⏱ {w0.interval}  ·  "
                  f"\U0001F3AF RSI {level} ±{settings.rsi_level_tolerance:g}", ""]
-        for i, (w, rsi, price) in enumerate(group):
+        for i, (w, rsi, price, ctx) in enumerate(group):
             if i:
                 lines.append("")  # blank line between coins
-            lines.append(f"{TREND_ICONS[UPTREND]} {w.symbol}")
-            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+            lines.extend(_coin_lines(w, rsi, price, replace(ctx, trend=UPTREND)))
         blocks.append("\n".join(lines))
 
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
     trend_line = f"{TREND_ICONS[UPTREND]} Uptrend · {settings.trend_interval} EMA {settings.trend_ema}"
     body = trend_line + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
-    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _ in hits)
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _ in hits)
     return title, body, short
 
 
-DivergenceHit = Tuple[Watch, float, float, Optional[str], Divergence]  # watch, rsi now, price, trend, swing
+DivergenceHit = Tuple[Watch, float, float, Context, Divergence]  # watch, rsi now, price, context, swing
 
 
 def build_divergence_message(hits: Sequence[DivergenceHit],
@@ -921,11 +1003,10 @@ def build_divergence_message(hits: Sequence[DivergenceHit],
         w0 = group[0][0]
         lines = [f"\U0001F4CA {w0.market.capitalize()}  \u00B7  \u23F1 {w0.interval}  \u00B7  "
                  f"RSI length {w0.period}", ""]
-        for i, (w, rsi, price, trend, div) in enumerate(group):
+        for i, (w, rsi, price, ctx, div) in enumerate(group):
             if i:
                 lines.append("")  # blank line between coins
-            lines.append(f"{TREND_ICONS[trend]} {w.symbol}")
-            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+            lines.extend(_coin_lines(w, rsi, price, ctx))
             lines.append(f"     RSI low {div.prev_rsi:.2f} \u2192 {div.rsi:.2f}")
             lines.append(f"     Price low {_fmt_price(div.prev_low, w.symbol)} \u2192 "
                          f"{_fmt_price(div.low, w.symbol)}")
@@ -939,10 +1020,6 @@ def build_divergence_message(hits: Sequence[DivergenceHit],
 
 
 UptrendCoin = Tuple[str, Optional[float]]  # symbol, current RSI (None = could not be fetched)
-
-
-def _fmt_rsi(rsi: Optional[float], digits: int = 2) -> str:
-    return "n/a" if rsi is None else f"{rsi:.{digits}f}"
 
 
 def build_trend_message(uptrend: Sequence[UptrendCoin], checked: int, failed: int,
@@ -1018,12 +1095,24 @@ def run_check(
     div_hits: List[DivergenceHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
+    trends: Dict[Tuple[str, str, int], Optional[TrendInfo]] = {}  # one trend fetch per coin per run
+
+    def info_of(w: Watch) -> Optional[TrendInfo]:
+        key = (w.market, w.symbol, w.period)
+        if key not in trends:
+            trends[key] = get_trend_info(w, settings, fetch)
+        return trends[key]
 
     def trend_of(w: Watch) -> Optional[str]:
-        if (w.market, w.symbol) not in trends:
-            trends[(w.market, w.symbol)] = get_trend(w, settings, fetch)
-        return trends[(w.market, w.symbol)]
+        info = info_of(w)
+        return info.trend if info else None
+
+    def context_of(w: Watch, closes: Sequence[float]) -> Context:
+        info = info_of(w)  # only called for coins that alert
+        return Context(trend=info.trend if info else None, htf=settings.trend_interval,
+                       htf_rsi=info.rsi if info else None, ema_length=settings.trend_ema,
+                       ema_gap_pct=info.ema_gap_pct if info else None,
+                       change_24h_pct=change_24h_pct(closes, w.interval))
 
     for i, watch in enumerate(settings.watches):
         if i:
@@ -1051,8 +1140,7 @@ def run_check(
         log.info("%-28s RSI(%d)=%6.2f  range %g-%g  %s", watch.label, watch.period, rsi,
                  watch.low, watch.high, "INSIDE" if inside else "outside")
         if inside if settings.repeat_alerts else entered:
-            trend = trend_of(watch)  # only fetched for coins that will alert
-            hits.append((watch, rsi, closes[-1], trend))
+            hits.append((watch, rsi, closes[-1], context_of(watch, closes)))  # trend fetched only now
         new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
 
         if settings.level_enabled:
@@ -1068,7 +1156,7 @@ def run_check(
                          "ALERT" if active else "skip")
             was_active = bool(level_prev.get("inside", False))
             if active if settings.repeat_alerts else active and not was_active:
-                level_hits.append((watch, rsi, closes[-1]))
+                level_hits.append((watch, rsi, closes[-1], context_of(watch, closes)))
             new_state[level_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
 
         if settings.divergence_enabled:
@@ -1080,13 +1168,13 @@ def run_check(
             active = div is not None
             was_active = bool(div_prev.get("inside", False))
             if div is not None and (settings.repeat_alerts or not was_active):
-                div_hits.append((watch, rsi, closes[-1], trend_of(watch), div))
+                div_hits.append((watch, rsi, closes[-1], context_of(watch, closes), div))
             new_state[div_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)
         try:
-            notifier.send(title, text, short)
+            notifier.send(title, text, short, group=BARK_GROUP_RANGE)
             log.info("notified %d coin(s): %s", len(hits), short)
         except NotifyError as exc:
             log.error("notification failed, will retry next run: %s", exc)
@@ -1099,12 +1187,12 @@ def run_check(
     if level_hits and notifier is not None:
         title, text, short = build_level_message(level_hits, settings)
         try:
-            notifier.send(title, text, short)
+            notifier.send(title, text, short, group=BARK_GROUP_LEVEL)
             log.info("level alert sent for %d coin(s): %s", len(level_hits), short)
         except NotifyError as exc:
             log.error("level notification failed, will retry next run: %s", exc)
             failures += 1
-            for watch, _, _ in level_hits:
+            for watch, _, _, _ in level_hits:
                 new_state[level_state_key(watch, settings)]["inside"] = False
     elif settings.level_enabled and not level_hits:
         log.info("no coins at RSI level %g in an uptrend", settings.rsi_level)
@@ -1112,7 +1200,7 @@ def run_check(
     if div_hits and notifier is not None:
         title, text, short = build_divergence_message(div_hits)
         try:
-            notifier.send(title, text, short)
+            notifier.send(title, text, short, group=BARK_GROUP_DIVERGENCE)
             log.info("divergence alert sent for %d coin(s): %s", len(div_hits), short)
         except NotifyError as exc:
             log.error("divergence notification failed, will retry next run: %s", exc)
@@ -1178,7 +1266,7 @@ def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
         return False
     title, body, short = build_trend_message(uptrend, checked, failed, now)
     try:
-        notifier.send(title, body, short)
+        notifier.send(title, body, short, group=BARK_GROUP_TREND)
     except NotifyError as exc:
         log.error("daily trend notification failed, will retry next run: %s", exc)
         return False
@@ -1276,7 +1364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.test_notify:
         try:
-            notifier.send("RSI alert: test", "If you can read this, notifications work.")
+            notifier.send("RSI alert: test", "If you can read this, notifications work.", group=BARK_GROUP_TEST)
             log.info("test notification sent")
             return EXIT_OK
         except NotifyError as exc:
@@ -1289,7 +1377,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.battery_alert is not None:
         title, body = build_battery_message(args.battery_alert, args.battery_now, args.battery_left)
         try:
-            notifier.send(title, body, level=BARK_LEVEL_CRITICAL)
+            notifier.send(title, body, level=BARK_LEVEL_CRITICAL, group=BARK_GROUP_BATTERY)
             log.info("battery alert sent: %s", title)
             return EXIT_OK
         except NotifyError as exc:

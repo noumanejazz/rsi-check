@@ -27,12 +27,13 @@ def watch(**kw):
 
 class FakeNotifier:
     def __init__(self, fail=False):
-        self.sent, self.fail = [], fail
+        self.sent, self.groups, self.fail = [], [], fail
 
-    def send(self, title, text, short=None):
+    def send(self, title, text, short=None, level=None, group=None):
         if self.fail:
             raise ra.NotifyError("boom")
         self.sent.append((title, text))
+        self.groups.append(group)
 
 
 class RsiTests(unittest.TestCase):
@@ -361,9 +362,11 @@ class RunCheckTests(unittest.TestCase):
 class MessageTests(unittest.TestCase):
     def test_format(self):
         from datetime import datetime
-        hits = [(watch(symbol="BTCUSDT", low=20, high=31), 27.41, 45547.82, ra.UPTREND),
-                (watch(symbol="POLUSDT", low=20, high=31), 22.08, 0.05966, ra.DOWNTREND),
-                (watch(symbol="ETHUSDT", interval="4h", low=20, high=25), 24.0, 1495.88, None)]
+        ctx = ra.Context(trend=ra.UPTREND, htf="4h", htf_rsi=38.2, ema_gap_pct=3.21, change_24h_pct=-5.08)
+        hits = [(watch(symbol="BTCUSDT", low=20, high=31), 27.41, 45547.82, ctx),
+                (watch(symbol="POLUSDT", low=20, high=31), 22.08, 0.05966, ra.Context(trend=ra.DOWNTREND)),
+                (watch(symbol="ETHUSDT", interval="4h", low=20, high=25), 24.0, 1495.88,
+                 ra.Context(htf="4h", change_24h_pct=0.04))]  # trend fetch failed
         title, body, short = ra.build_message(hits, now=datetime(2026, 12, 19, 14, 36))
         self.assertIn("3 coins", title)
         self.assertIn("$45,547.82", body)
@@ -377,6 +380,17 @@ class MessageTests(unittest.TestCase):
         self.assertIn("\U0001F4C8 BTCUSDT", body)
         self.assertIn("\U0001F4C9 POLUSDT", body)
         self.assertIn("\u2754 ETHUSDT", body)
+        # second timeframe and price context
+        self.assertIn("     RSI 27.41 \u2502 4h 38.20   \U0001F4B5 $45,547.82\n     EMA200 4h +3.2%   24h -5.1%", body)
+        self.assertIn("     RSI 24.00 \u2502 4h n/a   \U0001F4B5 $1,495.88\n     24h +0.0%", body)
+        self.assertIn("     RSI 22.08   \U0001F4B5 $0.05966\n\n", body)  # no context known: no extra line
+
+    def test_coin_lines_fit_a_phone_at_their_longest(self):
+        ctx = ra.Context(trend=ra.UPTREND, htf="12h", htf_rsi=100.0, ema_length=200, ema_gap_pct=-100.0,
+                         change_24h_pct=1234.5)
+        lines = ra._coin_lines(watch(symbol="1000SATSUSDT"), 100.0, 123456.78, ctx)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(len(line) <= 45 for line in lines), lines)
 
     def test_trend_message(self):
         from datetime import datetime
@@ -429,6 +443,30 @@ class TrendTests(unittest.TestCase):
         self.assertEqual(ra.get_trend(watch(), s, fetch), ra.UPTREND)
         self.assertEqual(seen, ["4h"])
         self.assertIsNone(ra.get_trend(watch(), s, lambda *_: [1.0] * 50))  # too few candles
+
+    def test_trend_info_gives_ema_distance_and_rsi_from_one_fetch(self):
+        calls = []
+
+        def fetch(w, _closed):
+            calls.append(w.interval)
+            return WALK
+        s = ra.Settings(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True,
+                        notify_ntfy=False, notify_telegram=False, notify_macos=False)
+        info = ra.get_trend_info(watch(period=18), s, fetch)
+        average = ra.ema(WALK, 200)
+        self.assertEqual(calls, ["4h"])
+        self.assertAlmostEqual(info.ema_gap_pct, (WALK[-1] / average - 1) * 100)
+        self.assertEqual(info.trend, ra.UPTREND if WALK[-1] > average else ra.DOWNTREND)
+        self.assertEqual(info.rsi, ra.wilder_rsi(WALK, 18))  # the coin's own RSI length
+        self.assertIsNone(ra.get_trend_info(watch(), s, lambda *_: [1.0] * 50))
+
+    def test_change_24h(self):
+        hourly = [100.0] * 10 + [80.0] + [90.0] * 23 + [100.0]  # 24 candles ago: 80
+        self.assertAlmostEqual(ra.change_24h_pct(hourly, "1h"), 25.0)
+        self.assertAlmostEqual(ra.change_24h_pct([50.0] + [0.0] * 5 + [55.0], "4h"), 10.0)  # 6 x 4h
+        self.assertAlmostEqual(ra.change_24h_pct([40.0, 30.0], "1d"), -25.0)
+        self.assertIsNone(ra.change_24h_pct(hourly[-24:], "1h"))  # not enough history
+        self.assertIsNone(ra.change_24h_pct([1.0] * 10, "1w"))   # longer than a day
 
     def settings(self, enabled=True, at=((0, 0), (12, 0))):
         return ra.Settings(watches=(watch(symbol="BTCUSDT"), watch(symbol="ETHUSDT")), use_closed_candle=False,
@@ -587,6 +625,7 @@ class LevelAlertTests(unittest.TestCase):
         state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(fails, 0)
         self.assertEqual(self.kinds(n), ["range", "level"])
+        self.assertEqual(n.groups, ["rsi-range", "rsi-level"])
         title, body = n.sent[1]
         self.assertIn("Uptrend", title)
         self.assertIn("1 coin", title)
@@ -714,9 +753,10 @@ class LevelAlertTests(unittest.TestCase):
     def test_message_format(self):
         from datetime import datetime
         s = self.settings(level=30)
-        hits = [(watch(symbol="BTCUSDT"), 29.87, 45547.82),
-                (watch(symbol="POLUSDT"), 29.5, 0.05966),
-                (watch(symbol="ETHUSDT", interval="4h"), 30.4, 1495.88)]
+        ctx = ra.Context(trend=ra.UPTREND, htf="4h", htf_rsi=55.0, ema_gap_pct=0.4, change_24h_pct=1.2)
+        hits = [(watch(symbol="BTCUSDT"), 29.87, 45547.82, ctx),
+                (watch(symbol="POLUSDT"), 29.5, 0.05966, ctx),
+                (watch(symbol="ETHUSDT", interval="4h"), 30.4, 1495.88, ctx)]
         title, body, short = ra.build_level_message(hits, s, now=datetime(2026, 12, 19, 14, 36))
         self.assertIn("RSI 30", title)
         self.assertIn("3 coins", title)
@@ -729,6 +769,8 @@ class LevelAlertTests(unittest.TestCase):
         self.assertLess(body.index("POLUSDT"), body.index("BTCUSDT"))  # lowest RSI first
         self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
         self.assertNotIn("\U0001F4C9", body)  # never a downtrend icon
+        self.assertIn("RSI 29.87 \u2502 4h 55.00", body)
+        self.assertIn("EMA200 4h +0.4%   24h +1.2%", body)
         self.assertEqual(short, "POLUSDT 29.5, BTCUSDT 29.9, ETHUSDT 30.4")
         t, _, _ = ra.build_level_message(hits[:1], s)
         self.assertIn("1 coin", t)
@@ -849,6 +891,14 @@ class MainFlowTests(unittest.TestCase):
         rng = [p for p in self.pushes if "RSI Alert" in p["title"]][0]
         self.assertIn("BTCUSDT", rng["body"])
         self.assertIn("ETHUSDT", rng["body"])  # the range alert lists both coins, trend or not
+        self.assertEqual([(p["title"][:2], p["group"]) for p in self.pushes],
+                         [(rng["title"][:2], "rsi-range"), (level["title"][:2], "rsi-level"),
+                          (trend["title"][:2], "rsi-trend")])
+        # 4h RSI, EMA distance and 24h change come from the 4h and 1h candles already fetched
+        up_gap = (UP_4H[-1] / self.mod.ema(UP_4H, 200) - 1) * 100
+        change = (WALK[-1] / WALK[-25] - 1) * 100
+        self.assertIn(f"\u2502 4h {self.mod.wilder_rsi(UP_4H, 14):.2f}", level["body"])
+        self.assertIn(f"EMA200 4h {up_gap:+.1f}%   24h {change:+.1f}%", level["body"])
 
         # the rest of the morning: only range + level, every run
         for h, mi in ((0, 8), (3, 30), (11, 55)):
@@ -921,6 +971,7 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(self.pushes), 1)
         push = self.pushes[0]
+        self.assertEqual(push["group"], "mac-battery")
         self.assertEqual((push["title"], push["level"], push["volume"]), ("\U0001FAAB Mac battery 10%", "critical", 5))
         self.assertEqual(push["body"], "MacBook at 9%, on battery.\nAbout 0:41 left.\nPlug in the charger."
                                        "\n\n\U0001F552 10:05 PM")
@@ -1045,9 +1096,10 @@ class DivergenceTests(unittest.TestCase):
         from datetime import datetime
         d = ra.Divergence(prev_rsi=24.1, rsi=29.83, prev_low=121.4, low=118.9, candles_ago=7)
         tiny = ra.Divergence(prev_rsi=20.0, rsi=22.5, prev_low=0.00001234, low=0.0000111, candles_ago=6)
-        hits = [(watch(symbol="SOLUSDT"), 34.2, 120.5, ra.DOWNTREND, d),
-                (watch(symbol="PEPEUSDT"), 31.0, 0.0000115, ra.UPTREND, tiny),
-                (watch(symbol="BTCUSDT", interval="4h"), 40.0, 99000.0, None, d)]
+        down = ra.Context(trend=ra.DOWNTREND, htf="4h", htf_rsi=28.4, ema_gap_pct=-6.3, change_24h_pct=-8.0)
+        hits = [(watch(symbol="SOLUSDT"), 34.2, 120.5, down, d),
+                (watch(symbol="PEPEUSDT"), 31.0, 0.0000115, ra.Context(trend=ra.UPTREND), tiny),
+                (watch(symbol="BTCUSDT", interval="4h"), 40.0, 99000.0, ra.Context(), d)]
         title, body, short = ra.build_divergence_message(hits, now=datetime(2026, 12, 20, 15, 7))
         self.assertEqual(title, "\U0001F500 Bullish divergence \u00B7 3 coins")
         self.assertIn("\U0001F4C9 SOLUSDT", body)
@@ -1056,6 +1108,8 @@ class DivergenceTests(unittest.TestCase):
         self.assertIn("RSI low 24.10 \u2192 29.83", body)
         self.assertIn("Price low $121.40 \u2192 $118.90", body)
         self.assertIn("Swing low 7 candles ago", body)
+        self.assertIn("RSI 34.20 \u2502 4h 28.40   \U0001F4B5 $120.50\n     EMA200 4h -6.3%   24h -8.0%\n"
+                      "     RSI low", body)
         self.assertEqual(body.count("RSI length 14"), 2)  # one header per (market, interval) group
         self.assertIn("3:07 PM", body)
         self.assertLess(body.index("PEPEUSDT"), body.index("SOLUSDT"))  # lowest RSI first
@@ -1093,6 +1147,7 @@ class DivergenceRunTests(unittest.TestCase):
         n = FakeNotifier()
         state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual((fails, self.kinds(n)), (0, ["range", "divergence"]))
+        self.assertEqual(n.groups, ["rsi-range", "rsi-divergence"])
         self.assertIn("\U0001F4C9 BTCUSDT", n.sent[1][1])  # downtrend coins are included, with their icon
         self.assertTrue(state[ra.divergence_state_key(w)]["inside"])
 

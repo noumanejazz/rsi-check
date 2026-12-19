@@ -140,10 +140,10 @@ On a desktop Mac it says so and skips the question. It never runs on GitHub Acti
 What it does:
 - **Never sleeps**: `sudo pmset -a disablesleep 1` and `sudo pmset -c sleep 0` (sudo asks for your password,
   which is never stored). Your original values are saved first in `.server-mode-backup` (gitignored).
-- **Lid closed**: mutes audio, sets brightness to 0, turns **Low Power Mode on** (charger and battery) and locks the Mac
+- **Lid closed**: pauses whatever is playing (music, Spotify, YouTube, ...), mutes audio, sets brightness to 0, turns **Low Power Mode on** (charger and battery) and locks the Mac
   (`pmset displaysleepnow`, which locks because *Require password* is set to *immediately*).
 - **Lid opened**: puts Low Power Mode back to your normal values, sets brightness to 100 % and volume to 20 % (unmuted).
-  It does **not** unlock: you type your password as usual.
+  It does **not** unlock (you type your password as usual) and does **not** resume playback.
 - **Low Power Mode needs root**, so `on` installs a narrow sudo rule, `/etc/sudoers.d/rsi-lidwatch`. It lets your user run
   exactly `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else. The rule is checked with
   `visudo` before it goes in, and `off` removes it.
@@ -154,7 +154,8 @@ What it does:
   time, Bark asks on the iPhone to allow Critical Alerts: tap **Allow**. Plugging in the charger re-arms both alerts.
   To test it: `python3 rsi_alert.py --battery-alert 10`.
 
-One-time setup: brightness is set through two Shortcuts you create once in the **Shortcuts** app. Name them exactly:
+One-time setup: pausing and brightness go through three Shortcuts you create once in the **Shortcuts** app. Name them exactly:
+- `RSI Pause Media`: one action, **Play/Pause**, set to **Pause** on **Mac**. It only pauses and never starts playback.
 - `RSI Brightness 0`: one action, **Set Brightness** to 0 %
 - `RSI Brightness 100`: one action, **Set Brightness** to 100 %
 

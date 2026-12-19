@@ -164,7 +164,7 @@ class ShellHarness(unittest.TestCase):
         self.write("pmset_custom", PMSET_G_CUSTOM)
         self.write("lid_default", "open\n")
         self.write("batt", ON_CHARGER)
-        self.write("shortcut_names", "Todo\nRSI Brightness 0\nRSI Brightness 100\n")
+        self.write("shortcut_names", "Todo\nRSI Pause Media\nRSI Brightness 0\nRSI Brightness 100\n")
         self.log = os.path.join(self.tmp, "lidwatch.log")
         self.plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.lidwatch.plist")
         self.backup = os.path.join(self.tmp, ".server-mode-backup")
@@ -238,6 +238,7 @@ class LidWatchTests(ShellHarness):
     def test_close_mutes_darkens_and_locks_once(self):
         self.watch(["open", "closed", "closed", "closed"])
         self.assertEqual(self.action_calls(), [
+            "shortcuts run RSI Pause Media",
             "osascript -e set volume output muted true",
             "shortcuts run RSI Brightness 0",
             "pmset -c lowpowermode 1",
@@ -248,7 +249,7 @@ class LidWatchTests(ShellHarness):
                                               "sudo -n /usr/bin/pmset -b lowpowermode 1"])
         self.assertEqual((self.read("lpac").strip(), self.read("lpb").strip()), ("1", "1"))
         self.assertEqual(len(self.calls("sysadminctl -screenLock status")), 1)
-        self.assertIn("closed: mute=ok brightness0=ok lowpower=on lock=requested", self.logtext())
+        self.assertIn("closed: paused=ok mute=ok brightness0=ok lowpower=on lock=requested", self.logtext())
 
     def test_open_restores_brightness_and_volume_without_unlocking(self):
         self.watch(["closed", "open", "open"])
@@ -259,6 +260,12 @@ class LidWatchTests(ShellHarness):
             "osascript -e set volume output volume 20 without output muted",
         ])
         self.assertIn("opened: lowpower=normal(AC=0,battery=0) brightness100=ok volume20=ok", self.logtext())
+        self.assertEqual(self.calls("shortcuts run RSI Pause Media"), [])   # opening never resumes or pauses
+
+    def test_close_pauses_media_but_never_starts_it(self):
+        self.watch(["open", "closed", "open", "closed"])
+        self.assertEqual(len(self.calls("shortcuts run RSI Pause Media")), 2)   # once per close only
+        self.assertFalse([c for c in self.calls("osascript") if "play" in c.lower()])
 
     def test_open_restores_your_own_low_power_values(self):
         with open(self.backup, "w") as f:
@@ -277,7 +284,7 @@ class LidWatchTests(ShellHarness):
         self.watch(["open", "closed", "open"])
         log = self.logtext()
         self.assertIn("failed: low power mode AC=1 (exit 1)", log)
-        self.assertIn("closed: mute=ok brightness0=ok lowpower=failed lock=requested", log)
+        self.assertIn("closed: paused=ok mute=ok brightness0=ok lowpower=failed lock=requested", log)
         self.assertIn("opened: lowpower=failed brightness100=ok volume20=ok", log)
 
     def test_full_cycle_acts_on_every_change(self):
@@ -294,7 +301,7 @@ class LidWatchTests(ShellHarness):
         log = self.logtext()
         self.assertIn("failed: shortcut 'RSI Brightness 100' (try 3) (exit 1): stub shortcuts failure", log)
         self.assertIn("opened: lowpower=normal(AC=0,battery=0) brightness100=failed volume20=failed", log)
-        self.assertIn("closed: mute=failed brightness0=failed lowpower=on lock=requested", log)
+        self.assertIn("closed: paused=failed mute=failed brightness0=failed lowpower=on lock=requested", log)
 
     def test_unreadable_lid_keeps_last_state_and_logs_once(self):
         self.watch(["open", "fail", "fail", "fail", "closed"])
@@ -468,10 +475,12 @@ class ServerModeTests(ShellHarness):
         self.assertEqual(self.calls("sudo"), [])
 
     def test_on_warns_about_missing_shortcuts(self):
-        self.write("shortcut_names", "Todo\n")
+        self.write("shortcut_names", "Todo\nRSI Brightness 100\n")
         result = self.server("on")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("RSI Brightness 0", result.stdout)
+        self.assertIn("- RSI Pause Media", result.stdout)
+        self.assertIn("- RSI Brightness 0", result.stdout)
+        self.assertNotIn("- RSI Brightness 100", result.stdout)
         self.assertIn("WARNING: these Shortcuts are missing", result.stdout)
 
     def test_on_stops_before_changes_when_sudo_fails(self):
@@ -547,7 +556,7 @@ class ServerModeTests(ShellHarness):
         self.assertIn("running (pid 4242)", out)
         self.assertIn("Lid:                          open", out)
         self.assertIn("disablesleep=0, AC sleep=1, Low Power Mode AC=0 battery=0", out)
-        self.assertIn("Brightness shortcuts:         present", out)
+        self.assertIn("Shortcuts:                    present", out)
 
     def test_usage_error(self):
         self.assertEqual(self.server("bogus").returncode, 2)

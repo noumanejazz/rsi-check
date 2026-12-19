@@ -2,10 +2,10 @@
 # Lid watcher for lid-closed server mode (MacBook only). Run by the LaunchAgent com.chnoumanejaz.lidwatch,
 # which server-mode.sh installs. macOS has no lid event, so this polls the lid every few seconds and acts
 # only when the state CHANGES:
-#   open -> closed: mute, brightness 0 (Shortcuts), Low Power Mode on (charger + battery),
+#   open -> closed: pause media (Shortcuts, pause only), mute, brightness 0 (Shortcuts), Low Power Mode on (charger + battery),
 #                   lock (pmset displaysleepnow + "require password immediately")
 #   closed -> open: Low Power Mode back to your normal values, brightness 100 (Shortcuts), volume 20 % unmuted.
-#                   Never unlocks.
+#                   Never unlocks, never resumes media.
 # Low Power Mode needs root: server-mode.sh installs a sudoers rule that allows exactly
 # `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else.
 # Battery: about once a minute, while on battery power, sends one critical Bark push when the battery drops to
@@ -25,6 +25,7 @@ BRIGHTNESS_TRIES=3
 OPEN_VOLUME=20
 SHORTCUT_DARK="RSI Brightness 0"
 SHORTCUT_BRIGHT="RSI Brightness 100"
+SHORTCUT_PAUSE="RSI Pause Media"   # Play/Pause action set to Pause on This Mac (never starts playback)
 BATTERY_LEVELS="20 10"                                   # alert thresholds in %, highest first
 BATTERY_CHECK_EVERY="${LIDWATCH_BATTERY_EVERY:-20}"      # polls between checks (20 x 3 s = 1 min)
 PYTHON="${LIDWATCH_PYTHON:-python3}"                     # server-mode.sh passes install's python3 path
@@ -152,8 +153,10 @@ lock_delay_immediate() {
 }
 
 on_lid_closed() {
-  local mute=failed dark=failed lowpower=failed lock=failed
+  local paused=failed mute=failed dark=failed lowpower=failed lock=failed
   log "lid closed"
+  # Pause whatever is in Now Playing. With nothing playing this is a no-op or a harmless logged failure.
+  if run_step "shortcut '$SHORTCUT_PAUSE'" shortcuts run "$SHORTCUT_PAUSE"; then paused=ok; fi
   if run_step "mute" osascript -e 'set volume output muted true'; then mute=ok; fi
   # The panel is usually already off here, so this can fail harmlessly.
   if run_step "shortcut '$SHORTCUT_DARK'" shortcuts run "$SHORTCUT_DARK"; then dark=ok; fi
@@ -163,7 +166,7 @@ on_lid_closed() {
         "Set it in System Settings > Lock Screen."
   fi
   if run_step "lock (pmset displaysleepnow)" pmset displaysleepnow; then lock=requested; fi
-  log "  closed: mute=$mute brightness0=$dark lowpower=$lowpower lock=$lock"
+  log "  closed: paused=$paused mute=$mute brightness0=$dark lowpower=$lowpower lock=$lock"
   return 0
 }
 

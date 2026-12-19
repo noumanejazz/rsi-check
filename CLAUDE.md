@@ -82,11 +82,12 @@ only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `ser
   (Low Power Mode too when the backup has it), then deletes the backup. It needs no lid,
   and it is idempotent and safe after a partial setup. `uninstall.sh` calls it.
 - `lidwatch.sh` polls the lid every 3 s (one `ioreg` call, about 15 ms CPU) and acts only on changes. The first
-  reading after start takes no action. Closing: mute (osascript), run the Shortcut `RSI Brightness 0`, turn Low Power
+  reading after start takes no action. Closing: run the Shortcut `RSI Pause Media` (Play/Pause set to Pause on
+  This Mac: pause only, works for any Now Playing app), mute (osascript), run the Shortcut `RSI Brightness 0`, turn Low Power
   Mode on with `sudo -n /usr/bin/pmset -c|-b lowpowermode 1`, check `sysadminctl -screenLock status` is immediate (a
   warning is logged if not), then `pmset displaysleepnow` to lock. Opening: put Low Power Mode back to the backup's
   `lowpower_*` (0 when missing or not 0/1, because the sudo rule only allows 0 and 1), wait 1 s, run `RSI Brightness 100`
-  (3 tries), then volume 20 unmuted. It never unlocks. Every failure is logged
+  (3 tries), then volume 20 unmuted. Media is never resumed. It never unlocks. Every failure is logged
   to `lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
 - Battery alert: every `BATTERY_CHECK_EVERY` polls (20, so about 1 min) `check_battery` parses `pmset -g batt`. On
   battery power it sends the lowest threshold reached in `BATTERY_LEVELS` ("20 10") once, via
@@ -96,7 +97,8 @@ only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `ser
   "sent" memory lives in the process, so a watcher restart below a threshold can repeat that alert once.
   Thresholds are constants in `lidwatch.sh`, not config keys.
 - Owner's choices: Low Power Mode **only while the lid is closed**, on charger and battery, through the narrow sudoers
-  rule (not a root LaunchDaemon running a user-writable script). Brightness through the **Shortcuts app** (not the private DisplayServices API, not key codes, not
+  rule (not a root LaunchDaemon running a user-writable script). Brightness and media pause through the **Shortcuts app** (pause: not the toggling media key, not per-app
+  AppleScript, which needs Automation prompts, not private MediaRemote) (not the private DisplayServices API, not key codes, not
   Homebrew). Lock through `pmset displaysleepnow` with the immediate password delay (not the private
   `SACLockScreenImmediate`). Don't switch these without asking.
 
@@ -113,7 +115,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
 | `test_rsi_alert.py` | unittest suite (70 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (35 tests; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (36 tests; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |

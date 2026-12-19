@@ -62,7 +62,7 @@ watcher_loaded() { launchctl print "gui/$(id -u)/$LW_LABEL" >/dev/null 2>&1; }
 missing_shortcuts() {
   local list name
   list="$(shortcuts list 2>/dev/null || true)"
-  for name in "$SHORTCUT_DARK" "$SHORTCUT_BRIGHT"; do
+  for name in "$SHORTCUT_PAUSE" "$SHORTCUT_DARK" "$SHORTCUT_BRIGHT"; do
     grep -Fxq "$name" <<<"$list" || echo "$name"
   done
 }
@@ -174,13 +174,13 @@ cmd_on() {
   echo "  - sleep disabled (pmset disablesleep 1, AC idle sleep 0); originals saved in $BACKUP"
   echo "  - lid watcher $LW_LABEL running; log: $DIR/lidwatch.log"
   echo "  - $SUDOERS lets it switch Low Power Mode (only 'pmset -c|-b lowpowermode 0|1')"
-  echo "  - lid closed: mute, brightness 0, Low Power Mode on (charger + battery), lock."
-  echo "  - lid opened: Low Power Mode back to normal, brightness 100, volume 20 %, stays locked."
+  echo "  - lid closed: pause media, mute, brightness 0, Low Power Mode on (charger + battery), lock."
+  echo "  - lid opened: Low Power Mode back to normal, brightness 100, volume 20 %, stays locked, media stays paused."
   echo "  - on battery: one critical Bark push at 20 % and one at 10 % (re-armed when the charger is connected)."
   missing="$(missing_shortcuts)"
   if [[ -n "$missing" ]]; then
-    echo "WARNING: these Shortcuts are missing, so brightness will not change until you create them"
-    echo "         (Shortcuts app, one 'Set Brightness' action each; see README):"
+    echo "WARNING: these Shortcuts are missing, so media pause / brightness will not work until you create them"
+    echo "         (Shortcuts app, one action each; see README):"
     while IFS= read -r name; do echo "           - $name"; done <<<"$missing"
   fi
   if ! lock_delay_immediate; then
@@ -282,8 +282,8 @@ cmd_status() {
     echo "Saved originals:              none (server mode has not changed pmset)"
   fi
   missing="$(missing_shortcuts)"
-  if [[ -z "$missing" ]]; then echo "Brightness shortcuts:         present"
-  else echo "Brightness shortcuts:         missing: $(printf '%s' "$missing" | paste -sd ',' - | sed 's/,/, /g')"; fi
+  if [[ -z "$missing" ]]; then echo "Shortcuts:                    present (pause media, brightness 0/100)"
+  else echo "Shortcuts:                    missing: $(printf '%s' "$missing" | paste -sd ',' - | sed 's/,/, /g')"; fi
   if lock_delay_immediate; then echo "Require password:             immediately"
   else echo "Require password:             NOT immediately (closing the lid may not lock)"; fi
 }

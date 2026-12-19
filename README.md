@@ -1,14 +1,16 @@
 # RSI Alert (Binance → iPhone push via Bark, runs on your Mac)
 
 Checks RSI for your list of Binance coins on an interval you choose when you install (`./install.sh 5s`,
-`2m`, `10m`, `1h`, up to `1d`; default 30 min). It sends up to three kinds of phone notification, each one
+`2m`, `10m`, `1h`, up to `1d`; default 30 min). It sends up to four kinds of phone notification, each one
 combined message, never one per coin:
 
 1. **RSI range**: every check where any coin is inside your RSI range, one push listing all of them. It keeps
    alerting each check for as long as RSI stays in range.
 2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 30)
    **and** whose trend is up. Coins in a downtrend are skipped.
-3. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
+3. **Bullish divergence** (optional): a third push for coins where price made a lower low but RSI made a higher
+   low, a sign the selling is weakening (a possible buy, not a guarantee). Any trend; each coin shows 📈 / 📉.
+4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 
 No paid services, no pip installs.
 
@@ -61,6 +63,9 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
   "rsi_level": 30,
   "rsi_level_tolerance": 0.5,
 
+  "divergence_alert": true,
+  "divergence_max_age": 5,
+
   "alert_once_per_entry": false,
   "use_closed_candle": false,
   "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": true }
@@ -82,10 +87,34 @@ Settings → Bark → Notifications → turn on **Time Sensitive Notifications**
 | `level_alert` | `true`: turn on the RSI level push (default `false`) |
 | `rsi_level` | The RSI value to watch, 0-100, for example `30`. Uses each coin's own `interval` and `period` (1h today), so it is the same RSI as the range alert |
 | `rsi_level_tolerance` | How close counts as "at the value", default `0.5`. `30` with `0.5` means RSI from 29.5 to 30.5. The coin must also be in an uptrend (price above the `trend_ema` EMA on `trend_interval`); downtrend coins never alert |
+| `divergence_alert` | `true`: turn on the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
+| `divergence_max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
 | `use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 | `notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 
 Booleans are `true` / `false` without quotes.
+
+### Bullish divergence
+
+```
+🔀 Bullish divergence · 1 coin
+📊 Spot  ·  ⏱ 1h  ·  RSI length 18
+
+📉 SOLUSDT
+     RSI 34.20   💵 $120.50
+     RSI low 24.10 → 29.83
+     Price low $121.40 → $118.90
+     Swing low 7 candles ago
+```
+
+- A **swing low** is a candle whose RSI is lower than the 5 candles before it and the 5 closed candles after it.
+  The newest swing low is compared with the one before it: price lower, RSI higher = bullish divergence.
+- Because 5 candles must close after the low, **the push comes 5 candles after the bottom** (5 hours on 1h).
+  That is the same delay as TradingView's indicator.
+- It repeats every check for `divergence_max_age` candles, then stops. It stops sooner if any later candle
+  (the live one too) trades below the divergence low, because then that low was not the bottom.
+- Only closed candles form swing lows, whatever `use_closed_candle` says. The `RSI` and 💵 lines are the current values.
+- It uses the candles the range check already downloads, so it costs no extra Binance calls.
 
 ### coin_overrides
 
@@ -108,7 +137,7 @@ python3 rsi_alert.py --dry-run      # compare these RSI numbers to TradingView
 ```
 
 The interval is a number plus `s`, `m`, `h` or `d`, from `1s` to `1d` (1 day is the maximum). At each run you
-get the RSI range push and, if `level_alert` is on, the RSI level push. The uptrend list goes out at the
+get the RSI range push and, if turned on, the RSI level push and the divergence push. The uptrend list goes out at the
 times in `daily_trend_times`.
 
 The installer runs a dry run and sends a test notification before scheduling.
@@ -117,7 +146,7 @@ Good to know about the interval:
 - **The real gap is run time + interval.** One run takes about 20 s for 31 coins. launchd never overlaps runs and
   waits the interval after a run ends, so `5s` is a new run about every 25 s.
   (The installer also lowers launchd's own 10 s minimum when you pick under 10 s, otherwise `5s` would run every 10 s.)
-- **Short intervals mean many pushes** while a coin stays in range or at the level. Set
+- **Short intervals mean many pushes** while a coin stays in range, at the level or in a divergence. Set
   `"alert_once_per_entry": true` to be told once when it enters (this works on the Mac because `state.json` is kept).
 - **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
   up to an hour late. Use `30m` or less to keep it on time.
@@ -252,7 +281,7 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
 - To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5, so `3 7,19 * * *` is 12:03 and 00:03 PKT). `daily_trend_times` in config is ignored here: every run of that workflow sends the list.
-- The RSI level push runs inside the every-5-minutes RSI check, so it needs no extra workflow. Keep `alert_once_per_entry` `false` here.
+- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Keep `alert_once_per_entry` `false` here.
 - `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.

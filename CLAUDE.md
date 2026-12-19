@@ -6,11 +6,14 @@ Guidance for Claude Code when working in this repository.
 
 A personal RSI alert tool for **Binance spot** crypto. Every run (every 5 min on GitHub Actions; an
 interval of 1s to 1 day chosen at install time on macOS) it computes RSI for a list of coins and pushes
-up to two iPhone notifications (via Bark):
+up to three iPhone notifications (via Bark):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
 2. **RSI level** (optional, `level_alert`): one push listing every coin whose RSI is within
    `rsi_level ± rsi_level_tolerance` AND whose trend is up. Downtrend or unknown-trend coins are skipped.
+3. **Bullish divergence** (optional, `divergence_alert`): one push listing every coin whose newest RSI swing
+   low is higher than the previous one while the candle low is lower, like TradingView's built-in
+   "RSI Divergence Indicator" with default settings. Any trend (icon shown).
 
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
 Pakistan time): by cron on GitHub Actions, by `daily_trend_times` on the macOS launchd deployment.
@@ -31,7 +34,7 @@ TradingView's RSI and EMA exactly (same length, source = close, chart timeframe)
   pushes only appear when the app is open. Keep those notifiers but leave them off.
 - **Never commit secrets.** `.env` is gitignored. On GitHub the Bark key is the `BARK_KEY` repository
   secret, read from the environment by `load_env()`.
-- **One combined message per alert type per run** (range, level), never one push per coin.
+- **One combined message per alert type per run** (range, level, divergence), never one push per coin.
 - RSI must stay **Wilder RSI** (RMA seeded by SMA) and EMA must stay **SMA-seeded**, matching
   TradingView's `ta.rsi` / `ta.ema`. Tests pin both against independent references.
 
@@ -55,7 +58,7 @@ Facts that shape the code:
 - Runs start on a fresh machine: `state.json` is not persisted. Therefore
   `alert_once_per_entry: true` does not work on GitHub, and the twice-daily trend is a separate workflow
   rather than the in-process `due_trend_slot()` logic (which needs `state.json` and is macOS-only).
-- The RSI level alert needs no workflow of its own: it runs inside `rsi.yml`'s `run_check()`.
+- The RSI level and divergence alerts need no workflow of their own: they run inside `rsi.yml`'s `run_check()`.
 - The 🕒 time in each push comes from `datetime.now()`, which is UTC on a GitHub runner.
 - GitHub may start scheduled runs 5 to 15 minutes late. 5 minutes is the minimum cron interval.
 - Scheduled workflows pause after 60 days without a commit on a public repo.
@@ -127,7 +130,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (70 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (85 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, RSI range, trend and notifier settings (no secrets) |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
@@ -146,11 +149,19 @@ Top to bottom:
    `load_env()` (`.env` then real env vars win).
 2. **HTTP**: `http_request()` retries network errors, 418/429 (honours `Retry-After`) and 5xx with
    backoff; fails fast on other 4xx (400 bad symbol, 451 restricted).
-3. **Market data**: `parse_klines()` (drops the forming candle when `use_closed_candle`),
-   `fetch_closes()` (endpoint fallback list per market, 1000 candles).
-4. **Indicators**: `wilder_rsi()`, `ema()`, `trend_from_closes()`, `get_trend()` (fetches the coin
+3. **Market data**: `parse_klines()` returns `Closes`, a `list` of close prices that also carries `.lows`
+   and `.forming` (last candle still open). It drops the forming candle when `use_closed_candle`.
+   `fetch_closes()` (endpoint fallback list per market, 1000 candles). Fake fetches in tests may return a
+   plain list; the divergence code then uses the closes as lows.
+4. **Indicators**: `rsi_series()` (Wilder RSI at every candle, `None` for the first `period`) and
+   `wilder_rsi()` (its last value), `ema()`, `trend_from_closes()`, `get_trend()` (fetches the coin
    on `trend_interval`; returns `None` on any failure so the RSI alert still goes out with ❔),
    `get_rsi()` (RSI on the coin's own interval/period, `None` on failure; used by the daily list).
+   `bullish_divergence()`: TradingView "RSI Divergence Indicator" rules (`DIV_PIVOT_LEFT/RIGHT` 5,
+   `DIV_RANGE_MIN/MAX` 5..60 for `barssince(plFound[1])`), swing lows on closed candles only, reported for
+   `divergence_max_age` candles after confirmation, dropped when any later candle (forming one too) has a
+   lower low. A test ports the Pine logic bar by bar and compares on random walks. `divergence_of()`
+   wraps it for a `Closes` (no extra klines call).
 5. **Notify**: `Notifier.from_settings()` validates credentials per enabled channel;
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only),
@@ -160,10 +171,12 @@ Top to bottom:
    Keys starting with `__` are metadata (e.g. `__daily_trend__`) and survive pruning.
 7. **Messages**: `build_message()` groups coins by (market, interval, range, period), shows the shared
    header once, lowest RSI first, blank line between coins. `build_level_message()` is the same shape for
-   the level alert (all coins are 📈). `build_trend_message()` for the trend list: one
+   the level alert (all coins are 📈). `build_divergence_message()` adds the RSI-low and price-low lines and
+   "Swing low N candles ago". `build_trend_message()` for the trend list: one
    `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_battery_message()` for the
    Mac battery alert (`🪫 Mac battery N%`).
-8. **Run**: `run_check()` sends the range push, then the level push (per-coin failures are isolated; on a
+8. **Run**: `run_check()` sends the range push, then the level push, then the divergence push
+   (state key `div:<watch.key>`; per-coin failures are isolated; on a
    failed notify, alerted coins are not marked so the next run retries; trend is fetched at most once per
    coin per run and only for coins that need it; the level RSI is the range alert's RSI, so no extra klines
    call; level state keys are `level:<watch.key>:<level>+-<tol>` and the level state stores
@@ -186,7 +199,8 @@ Trend: `trend_interval`, `trend_ema` (price above EMA = uptrend). Trend list: `d
 `daily_trend_times` (list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only;
 the old single `daily_trend_time` string is still accepted). Level alert: `level_alert` (default false),
 `rsi_level` (0..100), `rsi_level_tolerance` (>0, <=10, default 0.5); inclusive band, uses each coin's own
-interval/period.
+interval/period. Divergence alert: `divergence_alert` (default false), `divergence_max_age` (whole candles
+1..60, default 5).
 
 Behaviour: `alert_once_per_entry` (false = alert every run while in range), `use_closed_candle`
 (false = live candle, matches what TradingView shows now). `notify` has `bark`, `ntfy`, `telegram`,

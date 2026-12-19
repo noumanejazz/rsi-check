@@ -41,6 +41,13 @@ class RsiTests(unittest.TestCase):
             got = ra.wilder_rsi(STOCKCHARTS_CLOSES[: 15 + offset], 14)
             self.assertAlmostEqual(got, expected, delta=0.01, msg=f"index {14 + offset}")
 
+    def test_series_matches_reference_and_latest_value(self):
+        series = ra.rsi_series(STOCKCHARTS_CLOSES, 14)
+        self.assertEqual(series[:14], [None] * 14)  # like TradingView's na before enough candles
+        for got, expected in zip(series[14:], STOCKCHARTS_RSI):
+            self.assertAlmostEqual(got, expected, delta=0.01)
+        self.assertEqual(series[-1], ra.wilder_rsi(STOCKCHARTS_CLOSES, 14))
+
     def test_edges(self):
         self.assertEqual(ra.wilder_rsi([float(i) for i in range(30)]), 100.0)
         self.assertEqual(ra.wilder_rsi([float(30 - i) for i in range(30)]), 0.0)
@@ -67,6 +74,16 @@ class KlineTests(unittest.TestCase):
         self.assertEqual(ra.parse_klines(self.rows(5000), False, now_ms=2000), [10.5, 11.0])
         self.assertEqual(ra.parse_klines(self.rows(1500), True, now_ms=2000), [10.5, 11.0])
 
+    def test_carries_lows_and_forming_flag(self):
+        rows = json.dumps([[0, "1", "1", "9.5", "10.5", "1", 1000, 0, 0, 0, 0, 0],
+                           [0, "1", "1", "10.2", "11.0", "1", 5000, 0, 0, 0, 0, 0]]).encode()
+        live = ra.parse_klines(rows, False, now_ms=2000)
+        self.assertEqual((list(live), live.lows, live.forming), ([10.5, 11.0], [9.5, 10.2], True))
+        closed = ra.parse_klines(rows, True, now_ms=2000)
+        self.assertEqual((list(closed), closed.lows, closed.forming), ([10.5], [9.5], False))
+        done = ra.parse_klines(rows, False, now_ms=9000)
+        self.assertFalse(done.forming)
+
     def test_rejects_garbage(self):
         for payload in (b"not json", b"[]", b'{"code":-1121}', b"[[1,2]]"):
             with self.assertRaises(ra.FetchError):
@@ -87,6 +104,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([w.symbol for w in s.watches], ["BTCUSDT", "ETHUSDT", "LTCUSDT"])
         self.assertTrue(all(w.market == "spot" and w.high == 30 for w in s.watches))
         self.assertTrue(s.repeat_alerts)
+
+    def test_divergence_settings(self):
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_alert": True, "divergence_max_age": 8})
+        self.assertEqual((s.divergence_enabled, s.divergence_max_age), (True, 8))
+        d = self.load({**self.BASE, "coins": ["BTCUSDT"]})
+        self.assertEqual((d.divergence_enabled, d.divergence_max_age), (False, 5))
+        for bad in (0, 61, 2.5, "5", True):
+            with self.assertRaises(ra.ConfigError, msg=bad):
+                self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_max_age": bad})
+        with self.assertRaises(ra.ConfigError):
+            self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_alert": "true"})
 
     def test_trend_settings(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "daily_trend_alert": True,
@@ -920,6 +948,196 @@ class BatteryMessageTests(unittest.TestCase):
         _, body = ra.build_battery_message(10, None, "12:59")
         self.assertIn("MacBook at 10%", body)  # unknown current % falls back to the threshold
         self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
+
+
+def _candles(seed, n=400):
+    """Random-walk closes plus candle lows a little under min(previous close, close)."""
+    import random
+    rnd = random.Random(seed)
+    closes, lows = [100.0], [99.5]
+    for _ in range(n - 1):
+        close = closes[-1] * (1 + rnd.gauss(0, 0.01))
+        lows.append(min(closes[-1], close) * (1 - abs(rnd.gauss(0, 0.003))))
+        closes.append(close)
+    return closes, lows
+
+
+def _pine_bull_flags(closes, lows, period):
+    """Independent bar-by-bar port of TradingView's "RSI Divergence Indicator" (bullish part):
+    plFound = pivotlow(osc, 5, 5); bull = osc[5] > valuewhen(plFound, osc[5], 1)
+    and 5 <= barssince(plFound[1]) <= 60 and low[5] < valuewhen(plFound, low[5], 1).
+    Returns {bar t where the alert fires: the swing-low bar t-5}."""
+    osc = ra.rsi_series(closes, period)
+
+    def pivot_low(p):
+        if p < 5 or osc[p] is None:
+            return False
+        return all(osc[j] is not None and osc[j] > osc[p] for j in range(p - 5, p + 6) if j != p)
+
+    found = [t >= 10 and pivot_low(t - 5) for t in range(len(closes))]
+    flags, prev = {}, None
+    for t in range(len(closes)):
+        if not found[t]:
+            continue
+        if prev is not None:
+            bars_since = t - (prev + 1)  # barssince(plFound[1]) on bar t
+            if (osc[t - 5] > osc[prev - 5] and 5 <= bars_since <= 60
+                    and lows[t - 5] < lows[prev - 5]):
+                flags[t] = t - 5
+        prev = t
+    return flags
+
+
+DIV_CLOSES, DIV_LOWS = (x[:123] for x in _candles(0))  # a divergence is confirmed on the last candle
+
+
+class DivergenceTests(unittest.TestCase):
+    def test_matches_tradingview_indicator_bar_by_bar(self):
+        flagged = 0
+        for seed in range(15):
+            closes, lows = _candles(seed)
+            flags = _pine_bull_flags(closes, lows, 14)
+            for t in range(100, len(closes)):
+                got = ra.bullish_divergence(closes[:t + 1], lows[:t + 1], 14, max_age=1)
+                swing = flags.get(t)
+                expected = swing is not None and min(lows[swing + 1:t + 1]) >= lows[swing]  # not broken
+                self.assertEqual(got is not None, expected, f"seed {seed} bar {t}")
+                if got is not None:
+                    flagged += 1
+                    self.assertEqual(got.candles_ago, 5)
+                    self.assertGreater(got.rsi, got.prev_rsi)
+                    self.assertLess(got.low, got.prev_low)
+        self.assertGreaterEqual(flagged, 10)  # the comparison actually exercised divergences
+
+    def test_fixture_is_a_divergence(self):
+        d = ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, max_age=5)
+        self.assertIsNotNone(d)
+        self.assertEqual(d.low, DIV_LOWS[-6])
+
+    def test_reported_for_max_age_candles_then_dropped(self):
+        closes, lows = list(DIV_CLOSES), list(DIV_LOWS)
+        for age in range(1, 7):  # rising candles: no new swing low, no break
+            lows.append(closes[-1])
+            closes.append(closes[-1] * 1.01)
+            got = ra.bullish_divergence(closes, lows, 14, max_age=5)
+            self.assertEqual(got is not None, age < 5, f"age {age}")
+            if got is not None:
+                self.assertEqual(got.candles_ago, 5 + age)
+
+    def test_dropped_when_price_breaks_below_the_low(self):
+        d = ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, max_age=5)
+        closes, lows = DIV_CLOSES + [DIV_CLOSES[-1]], DIV_LOWS + [d.low * 0.999]
+        self.assertIsNone(ra.bullish_divergence(closes, lows, 14, max_age=5))
+        # the forming candle counts for the break...
+        self.assertIsNone(ra.bullish_divergence(closes, lows, 14, max_age=5, forming=True))
+        # ...but is otherwise ignored: a forming candle above the low changes nothing
+        closes, lows = DIV_CLOSES + [DIV_CLOSES[-1] * 0.9], DIV_LOWS + [d.low * 1.001]
+        self.assertEqual(ra.bullish_divergence(closes, lows, 14, max_age=5, forming=True), d)
+
+    def test_no_divergence_on_a_steady_trend_or_short_history(self):
+        falling = [100.0 - i * 0.5 for i in range(150)]
+        self.assertIsNone(ra.bullish_divergence(falling, falling, 14, max_age=5))
+        self.assertIsNone(ra.bullish_divergence(falling[:20], falling[:20], 14, max_age=5))
+        with self.assertRaises(ValueError):
+            ra.bullish_divergence([1.0] * 10, [1.0] * 10, 14, max_age=5)
+
+    def test_message_format(self):
+        from datetime import datetime
+        d = ra.Divergence(prev_rsi=24.1, rsi=29.83, prev_low=121.4, low=118.9, candles_ago=7)
+        tiny = ra.Divergence(prev_rsi=20.0, rsi=22.5, prev_low=0.00001234, low=0.0000111, candles_ago=6)
+        hits = [(watch(symbol="SOLUSDT"), 34.2, 120.5, ra.DOWNTREND, d),
+                (watch(symbol="PEPEUSDT"), 31.0, 0.0000115, ra.UPTREND, tiny),
+                (watch(symbol="BTCUSDT", interval="4h"), 40.0, 99000.0, None, d)]
+        title, body, short = ra.build_divergence_message(hits, now=datetime(2026, 12, 20, 15, 7))
+        self.assertEqual(title, "\U0001F500 Bullish divergence \u00B7 3 coins")
+        self.assertIn("\U0001F4C9 SOLUSDT", body)
+        self.assertIn("\U0001F4C8 PEPEUSDT", body)
+        self.assertIn("\u2754 BTCUSDT", body)
+        self.assertIn("RSI low 24.10 \u2192 29.83", body)
+        self.assertIn("Price low $121.40 \u2192 $118.90", body)
+        self.assertIn("Swing low 7 candles ago", body)
+        self.assertEqual(body.count("RSI length 14"), 2)  # one header per (market, interval) group
+        self.assertIn("3:07 PM", body)
+        self.assertLess(body.index("PEPEUSDT"), body.index("SOLUSDT"))  # lowest RSI first
+        self.assertTrue(all(len(line) <= 45 for line in body.splitlines()), body)  # fits a phone
+        self.assertEqual(short, "PEPEUSDT 31.0, SOLUSDT 34.2, BTCUSDT 40.0")
+        self.assertEqual(ra.build_divergence_message(hits[:1])[0], "\U0001F500 Bullish divergence \u00B7 1 coin")
+
+
+class DivergenceRunTests(unittest.TestCase):
+    """The divergence push inside run_check: a third, separate push; any trend."""
+
+    def settings(self, *watches, repeat=True, enabled=True):
+        return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=repeat, notify_bark=True,
+                           notify_ntfy=False, notify_telegram=False, notify_macos=False,
+                           divergence_enabled=enabled)
+
+    @staticmethod
+    def fetcher(closes=None, trend=DOWN_4H, trend_calls=None):
+        series = ra.Closes(DIV_CLOSES, DIV_LOWS) if closes is None else closes
+
+        def fetch(w, _closed):
+            if w.interval == "4h":
+                if trend_calls is not None:
+                    trend_calls.append(w.symbol)
+                return trend
+            return series
+        return fetch
+
+    @staticmethod
+    def kinds(notifier):
+        return ["divergence" if t.startswith("\U0001F500") else "range" for t, _ in notifier.sent]
+
+    def test_sends_a_separate_push_in_any_trend(self):
+        w = watch(low=0, high=100)  # the range alert fires too
+        n = FakeNotifier()
+        state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual((fails, self.kinds(n)), (0, ["range", "divergence"]))
+        self.assertIn("\U0001F4C9 BTCUSDT", n.sent[1][1])  # downtrend coins are included, with their icon
+        self.assertTrue(state[ra.divergence_state_key(w)]["inside"])
+
+    def test_no_divergence_no_push(self):
+        w = watch(low=0, high=10)
+        n = FakeNotifier()
+        calls = []
+        state, _ = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(ra.Closes(WALK), trend_calls=calls),
+                                sleep=NO_SLEEP)
+        self.assertEqual((n.sent, calls), ([], []))  # and no trend fetch
+        self.assertFalse(state[ra.divergence_state_key(w)]["inside"])
+
+    def test_disabled_sends_nothing_and_saves_no_state(self):
+        w = watch(low=0, high=10)
+        n = FakeNotifier()
+        state, _ = ra.run_check(self.settings(w, enabled=False), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual((n.sent, list(state)), ([], [w.key]))
+
+    def test_repeats_every_run_in_repeat_mode(self):
+        w = watch(low=0, high=10)
+        n, state = FakeNotifier(), {}
+        for _ in range(3):
+            state, _ = ra.run_check(self.settings(w), n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["divergence"] * 3)
+
+    def test_once_mode_and_failed_notify_retry(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w, repeat=False)
+        state, fails = ra.run_check(s, FakeNotifier(fail=True), {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(fails, 1)
+        self.assertFalse(state[ra.divergence_state_key(w)]["inside"])  # not marked: retried next run
+        n = FakeNotifier()
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["divergence"])  # once, then quiet
+
+    def test_fetch_failure_keeps_last_state(self):
+        w = watch()
+        key = ra.divergence_state_key(w)
+
+        def broken(*_):
+            raise ra.FetchError("down")
+        state, fails = ra.run_check(self.settings(w), FakeNotifier(), {key: {"inside": True}}, fetch=broken,
+                                    sleep=NO_SLEEP)
+        self.assertEqual((fails, state[key]), (1, {"inside": True}))
 
 
 if __name__ == "__main__":

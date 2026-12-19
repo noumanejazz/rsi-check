@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Binance RSI alerts: RSI range, RSI level (uptrend coins only) and a twice-daily uptrend list.
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), RSI bullish divergence and a
+twice-daily uptrend list.
 
 Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
 Standard library only, Python 3.9+.
@@ -58,6 +59,12 @@ MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
 USER_AGENT = "rsi-alert/1.0"
 
+# Bullish divergence: the defaults of TradingView's built-in "RSI Divergence Indicator".
+DIV_PIVOT_LEFT = 5    # an RSI swing low is lower than this many candles before it...
+DIV_PIVOT_RIGHT = 5   # ...and this many closed candles after it (so it is confirmed 5 candles late)
+DIV_RANGE_MIN = 5     # bars between the previous swing's confirmation and this one: 5..60
+DIV_RANGE_MAX = 60
+
 EXIT_OK = 0
 EXIT_PARTIAL_FAILURE = 1
 EXIT_CONFIG_ERROR = 2
@@ -114,6 +121,8 @@ class Settings:
     level_enabled: bool = False
     rsi_level: float = 30.0
     rsi_level_tolerance: float = 0.5
+    divergence_enabled: bool = False
+    divergence_max_age: int = 5  # candles a confirmed divergence keeps alerting
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -253,6 +262,10 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
     trend_ema = data.get("trend_ema", 200)
     if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or not 2 <= trend_ema <= KLINE_LIMIT // 2:
         raise ConfigError(f"trend_ema must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
+    max_age = data.get("divergence_max_age", 5)
+    if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= DIV_RANGE_MAX:
+        raise ConfigError(f"divergence_max_age must be a whole number of candles 1..{DIV_RANGE_MAX} "
+                          f"(got {max_age!r})")
 
     return Settings(
         watches=tuple(watches),
@@ -269,6 +282,8 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         level_enabled=_get_bool(data, "level_alert", False),
         rsi_level=_get_number(data, "rsi_level", 30.0, 0, 100),
         rsi_level_tolerance=_get_number(data, "rsi_level_tolerance", 0.5, 0, 10, low_inclusive=False),
+        divergence_enabled=_get_bool(data, "divergence_alert", False),
+        divergence_max_age=max_age,
     )
 
 
@@ -329,7 +344,20 @@ def http_request(req: urllib.request.Request, sleep: Callable[[float], None] = t
 # --------------------------------------------------------------------------- market data
 
 
-def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> List[float]:
+class Closes(list):
+    """Close prices, oldest first. A plain list of floats to every caller, plus what the divergence
+    alert needs: each candle's low (`lows`, same length) and whether the last candle is still forming."""
+
+    def __init__(self, closes: Sequence[float] = (), lows: Optional[Sequence[float]] = None,
+                 forming: bool = False) -> None:
+        super().__init__(closes)
+        self.lows: List[float] = list(self if lows is None else lows)
+        if len(self.lows) != len(self):
+            raise ValueError("closes and lows must have the same length")
+        self.forming = forming
+
+
+def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> Closes:
     try:
         rows = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -338,15 +366,19 @@ def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> List[float]:
         raise FetchError(f"unexpected kline payload: {str(rows)[:200]}")
     try:
         closes = [float(r[4]) for r in rows]
+        lows = [float(r[3]) for r in rows]
         last_close_time = int(rows[-1][6])
     except (TypeError, ValueError, IndexError) as exc:
         raise FetchError(f"malformed kline row: {exc}") from None
-    if closed_only and last_close_time >= now_ms:
+    forming = last_close_time >= now_ms
+    if closed_only and forming:
         closes.pop()  # drop the still-forming candle
-    return closes
+        lows.pop()
+        forming = False
+    return Closes(closes, lows, forming)
 
 
-def fetch_closes(watch: Watch, closed_only: bool) -> List[float]:
+def fetch_closes(watch: Watch, closed_only: bool) -> Closes:
     params = urllib.parse.urlencode({"symbol": watch.symbol, "interval": watch.interval, "limit": KLINE_LIMIT})
     errors = []
     endpoints = KLINE_ENDPOINTS[watch.market]
@@ -364,8 +396,17 @@ def fetch_closes(watch: Watch, closed_only: bool) -> List[float]:
 # --------------------------------------------------------------------------- indicator
 
 
-def wilder_rsi(closes: Sequence[float], period: int = 14) -> float:
-    """RSI with Wilder smoothing (RMA seeded by SMA), same as TradingView's ta.rsi."""
+def _rsi_value(avg_gain: float, avg_loss: float) -> float:
+    if avg_loss == 0:
+        return 100.0
+    if avg_gain == 0:
+        return 0.0
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+
+def rsi_series(closes: Sequence[float], period: int = 14) -> List[Optional[float]]:
+    """Wilder RSI (RMA seeded by SMA, like TradingView's ta.rsi) at every candle.
+    The first `period` entries are None, like TradingView's na."""
     if period < 1:
         raise ValueError("period must be >= 1")
     if len(closes) < period + 1:
@@ -377,17 +418,22 @@ def wilder_rsi(closes: Sequence[float], period: int = 14) -> float:
         gain_sum += max(change, 0.0)
         loss_sum += max(-change, 0.0)
     avg_gain, avg_loss = gain_sum / period, loss_sum / period
+    series: List[Optional[float]] = [None] * period
+    series.append(_rsi_value(avg_gain, avg_loss))
 
     for i in range(period + 1, len(closes)):
         change = closes[i] - closes[i - 1]
         avg_gain = (avg_gain * (period - 1) + max(change, 0.0)) / period
         avg_loss = (avg_loss * (period - 1) + max(-change, 0.0)) / period
+        series.append(_rsi_value(avg_gain, avg_loss))
+    return series
 
-    if avg_loss == 0:
-        return 100.0
-    if avg_gain == 0:
-        return 0.0
-    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+def wilder_rsi(closes: Sequence[float], period: int = 14) -> float:
+    """RSI with Wilder smoothing (RMA seeded by SMA), same as TradingView's ta.rsi. Latest value."""
+    value = rsi_series(closes, period)[-1]
+    assert value is not None  # rsi_series guarantees a value from index `period` on
+    return value
 
 
 def ema(closes: Sequence[float], length: int) -> float:
@@ -454,6 +500,82 @@ def at_level(rsi: float, settings: Settings) -> bool:
 def level_state_key(watch: Watch, settings: Settings) -> str:
     """State key for the level alert; changing the level or tolerance starts from a clean slate."""
     return f"level:{watch.key}:{settings.rsi_level:g}+-{settings.rsi_level_tolerance:g}"
+
+
+@dataclass(frozen=True)
+class Divergence:
+    prev_rsi: float     # RSI at the previous swing low
+    rsi: float          # RSI at the newest swing low (higher)
+    prev_low: float     # candle low at the previous swing low
+    low: float          # candle low at the newest swing low (lower)
+    candles_ago: int    # newest swing low, counted back from the last closed candle
+
+
+def _is_rsi_swing_low(rsi: Sequence[Optional[float]], i: int) -> bool:
+    centre = rsi[i]
+    if centre is None:
+        return False
+    for j in range(i - DIV_PIVOT_LEFT, i + DIV_PIVOT_RIGHT + 1):
+        other = rsi[j]
+        if j != i and (other is None or other <= centre):
+            return False
+    return True
+
+
+def bullish_divergence(closes: Sequence[float], lows: Sequence[float], period: int, max_age: int,
+                       forming: bool = False) -> Optional[Divergence]:
+    """Regular bullish divergence, as TradingView's built-in "RSI Divergence Indicator" flags it:
+    the newest RSI swing low (lower than the 5 candles before and the 5 closed candles after it) is
+    HIGHER than the swing low before it, while the candle low at that swing is LOWER, and the two
+    swings are 5..60 bars apart (TradingView's barssince(plFound[1]) range).
+
+    The swing is confirmed DIV_PIVOT_RIGHT candles after it. It is reported from then on for
+    `max_age` candles, and dropped as soon as any later candle (the forming one too) trades below the
+    swing's candle low, because then that low was not the bottom.
+    `forming=True` means the last candle is still forming: it is never used as a swing or as a
+    confirming candle, only for the price-break check."""
+    if len(closes) != len(lows):
+        raise ValueError("closes and lows must have the same length")
+    closed = len(closes) - (1 if forming else 0)
+    rsi = rsi_series(closes[:closed], period)
+
+    swings: List[int] = []  # newest first; only the newest two matter
+    for i in range(closed - 1 - DIV_PIVOT_RIGHT, DIV_PIVOT_LEFT - 1, -1):
+        if _is_rsi_swing_low(rsi, i):
+            swings.append(i)
+            if len(swings) == 1 and (closed - 1) - (i + DIV_PIVOT_RIGHT) >= max_age:
+                return None  # newest swing was confirmed too long ago
+            if len(swings) == 2:
+                break
+    if len(swings) < 2:
+        return None
+    new, prev = swings
+    new_rsi, prev_rsi = rsi[new], rsi[prev]
+    assert new_rsi is not None and prev_rsi is not None
+    if not DIV_RANGE_MIN <= new - prev - 1 <= DIV_RANGE_MAX:
+        return None
+    if not (new_rsi > prev_rsi and lows[new] < lows[prev]):
+        return None
+    if any(low < lows[new] for low in lows[new + 1:]):
+        return None  # price broke below the divergence low
+    return Divergence(prev_rsi=prev_rsi, rsi=new_rsi, prev_low=lows[prev], low=lows[new],
+                      candles_ago=closed - 1 - new)
+
+
+def divergence_of(closes: Sequence[float], watch: Watch, settings: Settings) -> Optional[Divergence]:
+    """Divergence on the closes run_check already fetched (no extra Binance call). A plain list
+    without lows (tests) falls back to closes as lows. None on too little history (logged)."""
+    lows = getattr(closes, "lows", closes)
+    forming = bool(getattr(closes, "forming", False))
+    try:
+        return bullish_divergence(closes, lows, watch.period, settings.divergence_max_age, forming)
+    except ValueError as exc:
+        log.warning("%s divergence unavailable: %s", watch.symbol, exc)
+        return None
+
+
+def divergence_state_key(watch: Watch) -> str:
+    return f"div:{watch.key}"
 
 
 # --------------------------------------------------------------------------- notify
@@ -779,6 +901,43 @@ def build_level_message(hits: Sequence[LevelHit], settings: Settings,
     return title, body, short
 
 
+DivergenceHit = Tuple[Watch, float, float, Optional[str], Divergence]  # watch, rsi now, price, trend, swing
+
+
+def build_divergence_message(hits: Sequence[DivergenceHit],
+                             now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for coins with a fresh RSI bullish divergence."""
+    hits = sorted(hits, key=lambda h: h[1])  # lowest RSI first
+    count = len(hits)
+    title = f"\U0001F500 Bullish divergence \u00B7 {count} coin{'s' if count != 1 else ''}"
+
+    groups: Dict[Tuple[str, str, int], List[DivergenceHit]] = {}
+    for hit in hits:
+        w = hit[0]
+        groups.setdefault((w.market, w.interval, w.period), []).append(hit)
+
+    blocks: List[str] = []
+    for group in groups.values():
+        w0 = group[0][0]
+        lines = [f"\U0001F4CA {w0.market.capitalize()}  \u00B7  \u23F1 {w0.interval}  \u00B7  "
+                 f"RSI length {w0.period}", ""]
+        for i, (w, rsi, price, trend, div) in enumerate(group):
+            if i:
+                lines.append("")  # blank line between coins
+            lines.append(f"{TREND_ICONS[trend]} {w.symbol}")
+            lines.append(f"     RSI {rsi:.2f}   \U0001F4B5 {_fmt_price(price, w.symbol)}")
+            lines.append(f"     RSI low {div.prev_rsi:.2f} \u2192 {div.rsi:.2f}")
+            lines.append(f"     Price low {_fmt_price(div.prev_low, w.symbol)} \u2192 "
+                         f"{_fmt_price(div.low, w.symbol)}")
+            lines.append(f"     Swing low {div.candles_ago} candles ago")
+        blocks.append("\n".join(lines))
+
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    body = "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _, _ in hits)
+    return title, body, short
+
+
 UptrendCoin = Tuple[str, Optional[float]]  # symbol, current RSI (None = could not be fetched)
 
 
@@ -846,15 +1005,17 @@ def run_check(
     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Checks every coin, then sends up to TWO notifications (never one per coin):
+    """Checks every coin, then sends up to THREE notifications (never one per coin):
       1. the RSI range alert: every coin whose RSI is inside its range;
-      2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend.
+      2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend;
+      3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend).
     repeat_alerts=True: alert on every run while the condition holds.
     repeat_alerts=False: alert once when the condition becomes true.
     Returns (new_state, failure_count). notifier=None means dry run."""
     new_state: Dict[str, Dict[str, Any]] = {}
     hits: List[Hit] = []
     level_hits: List[LevelHit] = []
+    div_hits: List[DivergenceHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
@@ -870,6 +1031,8 @@ def run_check(
         prev = state.get(watch.key, {})
         level_key = level_state_key(watch, settings)
         level_prev = state.get(level_key, {})
+        div_key = divergence_state_key(watch)
+        div_prev = state.get(div_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -880,6 +1043,8 @@ def run_check(
                 new_state[watch.key] = prev  # keep last known state on transient failure
             if level_prev:
                 new_state[level_key] = level_prev
+            if div_prev:
+                new_state[div_key] = div_prev
             continue
 
         inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
@@ -906,6 +1071,18 @@ def run_check(
                 level_hits.append((watch, rsi, closes[-1]))
             new_state[level_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
 
+        if settings.divergence_enabled:
+            div = divergence_of(closes, watch, settings)
+            if div is not None:
+                log.info("%-28s bullish divergence: RSI low %.2f -> %.2f, price low %s -> %s, %d candles ago",
+                         watch.label, div.prev_rsi, div.rsi, _fmt_price(div.prev_low), _fmt_price(div.low),
+                         div.candles_ago)
+            active = div is not None
+            was_active = bool(div_prev.get("inside", False))
+            if div is not None and (settings.repeat_alerts or not was_active):
+                div_hits.append((watch, rsi, closes[-1], trend_of(watch), div))
+            new_state[div_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
+
     if hits and notifier is not None:
         title, text, short = build_message(hits)
         try:
@@ -931,6 +1108,19 @@ def run_check(
                 new_state[level_state_key(watch, settings)]["inside"] = False
     elif settings.level_enabled and not level_hits:
         log.info("no coins at RSI level %g in an uptrend", settings.rsi_level)
+
+    if div_hits and notifier is not None:
+        title, text, short = build_divergence_message(div_hits)
+        try:
+            notifier.send(title, text, short)
+            log.info("divergence alert sent for %d coin(s): %s", len(div_hits), short)
+        except NotifyError as exc:
+            log.error("divergence notification failed, will retry next run: %s", exc)
+            failures += 1
+            for hit in div_hits:
+                new_state[divergence_state_key(hit[0])]["inside"] = False
+    elif settings.divergence_enabled and not div_hits:
+        log.info("no coins with a fresh bullish divergence")
 
     return new_state, failures
 
@@ -1109,6 +1299,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     active_keys = {w.key for w in settings.watches}
     if settings.level_enabled:
         active_keys |= {level_state_key(w, settings) for w in settings.watches}
+    if settings.divergence_enabled:
+        active_keys |= {divergence_state_key(w) for w in settings.watches}
     state = load_state()
     meta = {k: v for k, v in state.items() if k.startswith("__")}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches

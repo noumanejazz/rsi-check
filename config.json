@@ -50,6 +50,9 @@
   "rsi_level": 55,
   "rsi_level_tolerance": 0.8,
 
+  "divergence_alert": true,
+  "divergence_max_age": 5,
+
   "alert_once_per_entry": false,
   "use_closed_candle": false,
   "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }

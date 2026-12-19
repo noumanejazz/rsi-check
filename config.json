@@ -46,9 +46,9 @@
   "daily_trend_alert": true,
   "daily_trend_times": ["00:00", "12:00"],
 
-  "level_alert": false,
+  "level_alert": true,
   "rsi_level": 55,
-  "rsi_level_tolerance": 0.5,
+  "rsi_level_tolerance": 0.8,
 
   "alert_once_per_entry": false,
   "use_closed_candle": false,

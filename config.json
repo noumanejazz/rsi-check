@@ -19,6 +19,7 @@
     "level": true,             // RSI level push, uptrend coins only (settings in rsi_level)
     "divergence": true,        // bullish divergence push (settings in divergence)
     "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
+    "fear_greed": true,        // crypto Fear & Greed Index push (settings in fear_greed)
     // Channels. Bark is the only one that works reliably in Pakistan.
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
   },
@@ -72,6 +73,16 @@
     "ema": 200,
     // Mac only (local time). GitHub sends the list on the cron in trend.yml.
     "daily_list_times": ["00:00", "12:00", "17:00", "21:20"]
+  },
+
+  // ─── Fear & Greed Index ─────────────────────────────────────────────────
+  // One push with the crypto Fear & Greed Index (alternative.me, 0 = extreme fear, 100 = extreme greed).
+  // Times are Pakistan time, on the Mac and on GitHub. GitHub checks once an hour, so there only the
+  // hour counts ("23:30" goes out at about 23:05 to 23:20).
+  "fear_greed": {
+    "times": ["23:00"],          // one or more 24h "HH:MM", e.g. ["09:00", "23:00"]
+    "every_days": 1,             // 1 = every day, 2 = every 2 days ... 7 = once a week
+    "start_date": "2026-12-20"   // first day it sends; every_days counts from this day
   },
 
   // ─── Other ──────────────────────────────────────────────────────────────

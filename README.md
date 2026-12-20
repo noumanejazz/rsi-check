@@ -2,7 +2,7 @@
 
 Checks RSI for your list of Binance coins on an interval you choose when you install (`./install.sh 5s`,
 `2m`, `10m`, `1h`, up to `1d`; default 30 min). It sends up to four kinds of phone notification, each one
-combined message, never one per coin:
+combined message, never one per coin (plus an optional market-wide Fear & Greed push):
 
 1. **RSI range**: every check where any coin is inside your RSI range, one push listing all of them. It keeps
    alerting each check for as long as RSI stays in range.
@@ -12,6 +12,8 @@ combined message, never one per coin:
 3. **Bullish divergence** (optional): a third push for coins where price made a lower low but RSI made a higher
    low, a sign the selling is weakening (a possible buy, not a guarantee). Any trend; each coin shows 📈 / 📉.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
+5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
+   choose, every day or every 2 to 7 days.
 
 No paid services, no pip installs.
 
@@ -73,7 +75,7 @@ Short version:
   "coins": ["BTCUSDT", "ETHUSDT", "LTCUSDT"],
 
   "alerts": {
-    "range": true, "level": true, "divergence": true, "daily_trend_list": true,
+    "range": true, "level": true, "divergence": true, "daily_trend_list": true, "fear_greed": true,
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
   },
   "rsi":        { "market": "spot", "interval": "1h", "period": 14 },
@@ -83,6 +85,7 @@ Short version:
   "leading_rsi": { "interval": "30m" },
   "divergence": { "max_age": 5 },
   "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
+  "fear_greed": { "times": ["23:00"], "every_days": 1, "start_date": "2026-12-20" },
   "other":      { "alert_once_per_entry": false, "use_closed_candle": false }
 }
 ```
@@ -95,6 +98,7 @@ Short version:
 | `alerts.level` | `true`: the RSI level push (default `false`) |
 | `alerts.divergence` | `true`: the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
 | `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
+| `alerts.fear_greed` | `true`: the Fear & Greed Index push at `fear_greed.times` (default `false`) |
 | `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 | **rsi** (shared by every alert) | |
 | `rsi.market` | `spot` (Binance spot) |
@@ -115,6 +119,11 @@ Short version:
 | **trend** | |
 | `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
+| **fear_greed** | |
+| `fear_greed.times` | List of 24-hour `"HH:MM"` times, **Pakistan time** on the Mac and on GitHub. Default `["23:00"]`. On GitHub only the hour counts (`"23:30"` arrives at about 23:05-23:20). On the Mac a missed time is sent at the next check, once |
+| `fear_greed.every_days` | `1` = every day (default), `2` = every 2 days ... `7` = once a week |
+| `fear_greed.start_date` | `"YYYY-MM-DD"`, the first day it sends; `every_days` counts from here. With `2` and `"2026-12-20"`: Dec 20, 22, 24 ... |
+| | The push shows today's index with its class (😱 Extreme Fear, 😟 Fear, 😐 Neutral, 🙂 Greed, 🤑 Extreme Greed) and yesterday's and last week's value. It is alternative.me's index (mostly Bitcoin, updated once a day), not CoinMarketCap's, so the two numbers differ |
 | **other** | |
 | `other.alert_once_per_entry` | `false` (default): alert every check while the condition holds. `true`: one alert when it starts, then quiet until it ends and comes back |
 | `other.use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
@@ -272,6 +281,7 @@ Good to know:
 | Menu bar icon | `./menubar.sh on\|off\|status` (then click instead of typing) |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
+| Send the Fear & Greed push now | `python3 rsi_alert.py --fear-greed-now` |
 
 ## Troubleshooting
 
@@ -291,6 +301,7 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 |---|---|---|
 | `.github/workflows/rsi.yml` | every 5 min, at :02, :07, :12 ... :57 (UTC) | `python3 rsi_alert.py --no-daily` |
 | `.github/workflows/trend.yml` ("Twice-daily trend") | 07:03 and 19:03 UTC = 12:03 and 00:03 Pakistan time | `python3 rsi_alert.py --trend-now` |
+| `.github/workflows/fear-greed.yml` ("Fear & Greed") | every hour at :04 (UTC); sends only in the hour of a `fear_greed.times` entry on a send day | `python3 rsi_alert.py --fear-greed-due` (Run workflow button: `--fear-greed-now`) |
 
 1. Create a **public** repo on GitHub (e.g. `rsi-alert`), with no README.
 2. Push this folder:
@@ -311,6 +322,9 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
 - To change when the uptrend list is sent: edit the cron in `trend.yml` (UTC; PKT = UTC+5, so `3 7,19 * * *` is 12:03 and 00:03 PKT). `trend.daily_list_times` in config is ignored here: every run of that workflow sends the list.
+- The Fear & Greed push follows `config.json` (`fear_greed.times`, `every_days`, `start_date`), no cron edit
+  needed. Its hourly workflow does nothing on the other hours. If GitHub skips a run, that push is missed
+  (nothing is saved between runs, so it can't catch up).
 - The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Keep `other.alert_once_per_entry` `false` here.
 - `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.

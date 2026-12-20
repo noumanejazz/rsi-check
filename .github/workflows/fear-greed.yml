@@ -1,0 +1,28 @@
+name: Fear & Greed
+
+on:
+  schedule:
+    # Every hour at :04 UTC, off the busy top-of-hour minute. The script sends only when one of
+    # fear_greed.times in config.json (Pakistan time) is in this hour on a send day (fear_greed.every_days).
+    - cron: "4 * * * *"
+  workflow_dispatch:        # "Run workflow" button: sends the push now, whatever the time
+
+permissions:
+  contents: read
+
+jobs:
+  fear-greed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Send Fear & Greed Index if due
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python3 rsi_alert.py --fear-greed-now
+          else
+            python3 rsi_alert.py --fear-greed-due
+          fi

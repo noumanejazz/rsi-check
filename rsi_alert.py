@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), RSI bullish divergence and a
-twice-daily uptrend list.
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), RSI bullish divergence, a
+twice-daily uptrend list and a scheduled crypto Fear & Greed Index push.
 
 Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
 Standard library only, Python 3.9+.
@@ -10,7 +10,9 @@ Usage:
     python3 rsi_alert.py --dry-run       # print RSI values, send nothing, save nothing
     python3 rsi_alert.py --test-notify   # send a test notification
     python3 rsi_alert.py --trend-now     # send the uptrend list right now (for testing)
-    python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the trend list separately)
+    python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the scheduled pushes separately)
+    python3 rsi_alert.py --fear-greed-now   # send the Fear & Greed Index push right now
+    python3 rsi_alert.py --fear-greed-due   # send it if one of fear_greed.times is in this hour (GitHub, hourly)
     python3 rsi_alert.py --new-ntfy-topic  # generate a private ntfy topic name
     python3 rsi_alert.py --get-chat-id   # print Telegram chat ids that messaged your bot
 """
@@ -31,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -58,6 +60,10 @@ MAX_ATTEMPTS = 3
 MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
 USER_AGENT = "rsi-alert/1.0"
+
+# Crypto Fear & Greed Index (alternative.me, free, no key). Newest first; 8 days = today, yesterday, a week ago.
+FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=8"
+PKT = timezone(timedelta(hours=5), "PKT")  # Pakistan time (no daylight saving): fear_greed.times use it
 
 # Bullish divergence: the defaults of TradingView's built-in "RSI Divergence Indicator".
 DIV_PIVOT_LEFT = 5    # an RSI swing low is lower than this many candles before it...
@@ -126,6 +132,10 @@ class Settings:
     range_enabled: bool = True
     leading_rsi_interval: str = "30m"  # second, faster RSI shown in every push
     rsi_level_min_gain_7d: float = 10.0  # level push needs a 7-day price change above this (%)
+    fear_greed_enabled: bool = False
+    fear_greed_times: Tuple[Tuple[int, int], ...] = ((23, 0),)  # Pakistan time
+    fear_greed_every_days: int = 1  # 1 = every day ... 7 = once a week
+    fear_greed_start: date = date(2026, 1, 1)  # first day; every_days counts from here
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -178,18 +188,36 @@ def _parse_time(value: Any, key: str) -> Tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
+def _parse_time_list(raw: Any, label: str) -> Tuple[Tuple[int, int], ...]:
+    """A non-empty list of "HH:MM" -> sorted unique (hour, minute) pairs."""
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f'{label} must be a non-empty list, e.g. ["00:00", "12:00"]')
+    return tuple(sorted({_parse_time(item, label) for item in raw}))
+
+
 def _parse_times(data: Dict[str, Any], label: str = "daily_trend_times") -> Tuple[Tuple[int, int], ...]:
     """`daily_trend_times` is a list of "HH:MM". The old single `daily_trend_time` is still accepted."""
     if "daily_trend_times" in data:
-        raw = data["daily_trend_times"]
-        key = label
-        if not isinstance(raw, list) or not raw:
-            raise ConfigError(f'{label} must be a non-empty list, e.g. ["00:00", "12:00"]')
-    elif "daily_trend_time" in data:
-        raw, key = [data["daily_trend_time"]], "daily_trend_time"
-    else:
-        return ((0, 0), (12, 0))
-    return tuple(sorted({_parse_time(item, key) for item in raw}))
+        return _parse_time_list(data["daily_trend_times"], label)
+    if "daily_trend_time" in data:
+        return (_parse_time(data["daily_trend_time"], "daily_trend_time"),)
+    return ((0, 0), (12, 0))
+
+
+def _get_every_days(data: Dict[str, Any], label: str) -> int:
+    value = data.get("fear_greed_every_days", 1)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 7:
+        raise ConfigError(f"{label} must be a whole number of days 1..7 (1 = daily, 7 = weekly) (got {value!r})")
+    return value
+
+
+def _get_date(data: Dict[str, Any], key: str, default: date, label: str) -> date:
+    if key not in data:
+        return default
+    try:
+        return datetime.strptime(str(data[key]).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        raise ConfigError(f'{label} must be a date "YYYY-MM-DD", e.g. "2026-12-20" (got {data[key]!r})') from None
 
 
 def _get_number(data: Dict[str, Any], key: str, default: float, low: float, high: float,
@@ -243,13 +271,15 @@ def strip_json_comments(text: str) -> str:
 # layout) still works; setting the same thing in both places is an error.
 CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "alerts": {"range": "range_alert", "level": "level_alert", "divergence": "divergence_alert",
-               "daily_trend_list": "daily_trend_alert", "notify": "notify"},
+               "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
     "leading_rsi": {"interval": "leading_rsi_interval"},
     "divergence": {"max_age": "divergence_max_age"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
+    "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
+                   "start_date": "fear_greed_start_date"},
     "other": {"alert_once_per_entry": "alert_once_per_entry", "use_closed_candle": "use_closed_candle"},
 }
 
@@ -373,6 +403,11 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         leading_rsi_interval=leading_interval,
         rsi_level_min_gain_7d=_get_number(data, "rsi_level_min_gain_7d", 10.0, -100, 1000,
                                           label=name("rsi_level_min_gain_7d")),
+        fear_greed_enabled=_get_bool(data, "fear_greed_alert", False, name("fear_greed_alert")),
+        fear_greed_times=(_parse_time_list(data["fear_greed_times"], name("fear_greed_times"))
+                          if "fear_greed_times" in data else ((23, 0),)),
+        fear_greed_every_days=_get_every_days(data, name("fear_greed_every_days")),
+        fear_greed_start=_get_date(data, "fear_greed_start_date", date(2026, 1, 1), name("fear_greed_start_date")),
     )
 
 
@@ -480,6 +515,40 @@ def fetch_closes(watch: Watch, closed_only: bool) -> Closes:
         except FetchError as exc:
             errors.append(f"{urllib.parse.urlparse(base).netloc}: {exc}")
     raise FetchError("; ".join(errors))
+
+
+@dataclass(frozen=True)
+class FearGreed:
+    """Crypto Fear & Greed Index, 0 (extreme fear) .. 100 (extreme greed)."""
+    value: int
+    label: str                 # alternative.me's class, e.g. "Extreme Fear"
+    yesterday: Optional[int]
+    week_ago: Optional[int]
+
+
+def parse_fear_greed(raw: bytes) -> FearGreed:
+    """alternative.me /fng/ payload, newest day first."""
+    try:
+        payload = json.loads(raw)
+        if payload.get("metadata", {}).get("error"):
+            raise FetchError(f"alternative.me error: {payload['metadata']['error']}")
+        rows = payload["data"]
+        values = [int(row["value"]) for row in rows]
+        label = str(rows[0]["value_classification"]).strip()
+    except FetchError:
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError, KeyError, IndexError, TypeError,
+            ValueError) as exc:
+        raise FetchError(f"unexpected Fear & Greed payload: {type(exc).__name__}: {exc}") from None
+    if not label or not all(0 <= v <= 100 for v in values):
+        raise FetchError(f"Fear & Greed value out of range: {values[:8]}")
+    return FearGreed(values[0], label, values[1] if len(values) > 1 else None,
+                     values[7] if len(values) > 7 else None)
+
+
+def fetch_fear_greed() -> FearGreed:
+    req = urllib.request.Request(FEAR_GREED_URL, headers={"User-Agent": USER_AGENT})
+    return parse_fear_greed(http_request(req))
 
 
 # --------------------------------------------------------------------------- indicator
@@ -708,6 +777,7 @@ BARK_GROUP_RANGE = "rsi-range"          # one Bark group (iOS notification stack
 BARK_GROUP_LEVEL = "rsi-level"
 BARK_GROUP_DIVERGENCE = "rsi-divergence"
 BARK_GROUP_TREND = "rsi-trend"
+BARK_GROUP_FEAR_GREED = "fear-greed"
 BARK_GROUP_BATTERY = "mac-battery"
 BARK_GROUP_TEST = "rsi-test"
 BARK_LEVEL_CRITICAL = "critical"      # sounds even on silent / Focus (Bark asks once to allow Critical Alerts)
@@ -1117,6 +1187,22 @@ def build_trend_message(uptrend: Sequence[UptrendCoin], checked: int, failed: in
     return title, body, short
 
 
+FEAR_GREED_ICONS = {"extreme fear": "\U0001F631", "fear": "\U0001F61F", "neutral": "\U0001F610",
+                    "greed": "\U0001F642", "extreme greed": "\U0001F911"}  # scream / worried / neutral / smile / money
+
+
+def build_fear_greed_message(fg: FearGreed, now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    icon = FEAR_GREED_ICONS.get(fg.label.lower(), "\U0001F9ED")  # compass if the class is new
+    title = f"{icon} Fear & Greed {fg.value} \u00B7 {fg.label}"
+    past = [f"{name} {value}" for name, value in (("Yesterday", fg.yesterday), ("Last week", fg.week_ago))
+            if value is not None]
+    lines = [" \u2502 ".join(past)] if past else []
+    lines.append("Crypto market, alternative.me")
+    body = "\n".join(lines) + f"\n\n\U0001F552 {stamp}"
+    return title, body, f"Fear & Greed {fg.value} {fg.label}"
+
+
 def build_battery_message(threshold: int, percent: Optional[int], remaining: Optional[str],
                           now: Optional[datetime] = None) -> Tuple[str, str]:
     """Mac battery alert, sent by lidwatch.sh (server mode) when the battery drops to a threshold."""
@@ -1340,6 +1426,17 @@ def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[floa
     return uptrend, len(symbols_seen), failed
 
 
+def _due_slot(times: Sequence[Tuple[int, int]], last_slot: Optional[str], now: datetime) -> Optional[str]:
+    """The latest of `times` that has already passed today, as "YYYY-MM-DD HH:MM", unless it is `last_slot`
+    (already sent). It stays due until sent, so a run after a sleeping Mac catches up once, never twice."""
+    passed = sorted(t for t in times if t <= (now.hour, now.minute))
+    if not passed:
+        return None
+    hour, minute = passed[-1]
+    slot = f"{now.date().isoformat()} {hour:02d}:{minute:02d}"
+    return None if last_slot == slot else slot
+
+
 def due_trend_slot(settings: Settings, state: Dict[str, Any], now: datetime) -> Optional[str]:
     """The trend list is sent once per configured local time (daily_trend_times, e.g. 00:00 and 12:00).
     Returns the slot id ("YYYY-MM-DD HH:MM") that is due now, or None. Only the latest slot that has
@@ -1347,12 +1444,7 @@ def due_trend_slot(settings: Settings, state: Dict[str, Any], now: datetime) -> 
     exact minute catches up on the next run (a missed 00:00 never turns into two pushes)."""
     if not settings.daily_trend_enabled:
         return None
-    passed = sorted(t for t in settings.daily_trend_times if t <= (now.hour, now.minute))
-    if not passed:
-        return None
-    hour, minute = passed[-1]
-    slot = f"{now.date().isoformat()} {hour:02d}:{minute:02d}"
-    return None if state.get(DAILY_TREND_KEY, {}).get("last_slot") == slot else slot
+    return _due_slot(settings.daily_trend_times, state.get(DAILY_TREND_KEY, {}).get("last_slot"), now)
 
 
 def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
@@ -1370,6 +1462,52 @@ def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
         log.error("daily trend notification failed, will retry next run: %s", exc)
         return False
     log.info("daily trend sent: %s", short)
+    return True
+
+
+FEAR_GREED_KEY = "__fear_greed__"
+
+
+def pk_now() -> datetime:
+    """Current Pakistan time (naive), whatever the machine's time zone (a GitHub runner is UTC)."""
+    return datetime.now(PKT).replace(tzinfo=None)
+
+
+def fear_greed_day(settings: Settings, day: date) -> bool:
+    """True on start_date and every `every_days` days after it (no saved state needed)."""
+    offset = (day - settings.fear_greed_start).days
+    return offset >= 0 and offset % settings.fear_greed_every_days == 0
+
+
+def fear_greed_due_this_hour(settings: Settings, now: datetime) -> bool:
+    """For an hourly scheduler without state (GitHub Actions): due when today is a send day and one of
+    fear_greed_times is in this hour (minutes are ignored). `now` is Pakistan time."""
+    return (settings.fear_greed_enabled and fear_greed_day(settings, now.date())
+            and any(hour == now.hour for hour, _ in settings.fear_greed_times))
+
+
+def due_fear_greed_slot(settings: Settings, state: Dict[str, Any], now: datetime) -> Optional[str]:
+    """Mac (state.json): like due_trend_slot, on send days only. `now` is Pakistan time."""
+    if not settings.fear_greed_enabled or not fear_greed_day(settings, now.date()):
+        return None
+    return _due_slot(settings.fear_greed_times, state.get(FEAR_GREED_KEY, {}).get("last_slot"), now)
+
+
+def send_fear_greed(notifier: Notifier, now: datetime,
+                    fetch: Callable[[], FearGreed] = fetch_fear_greed) -> bool:
+    """Returns True if delivered."""
+    try:
+        fg = fetch()
+    except FetchError as exc:
+        log.error("Fear & Greed Index could not be fetched, will retry next run: %s", exc)
+        return False
+    title, body, short = build_fear_greed_message(fg, now)
+    try:
+        notifier.send(title, body, short, group=BARK_GROUP_FEAR_GREED)
+    except NotifyError as exc:
+        log.error("Fear & Greed notification failed, will retry next run: %s", exc)
+        return False
+    log.info("Fear & Greed sent: %s", short)
     return True
 
 
@@ -1406,14 +1544,32 @@ def setup_logging(to_file: bool) -> None:
         log.addHandler(file_handler)
 
 
+def _preview_fear_greed(settings: Settings) -> int:
+    """Dry run: log today's index and the schedule. Returns the number of failures (0 or 1)."""
+    times = ", ".join(f"{h:02d}:{m:02d}" for h, m in settings.fear_greed_times)
+    try:
+        fg = fetch_fear_greed()
+    except FetchError as exc:
+        log.error("Fear & Greed preview failed: %s", exc)
+        return 1
+    log.info("Fear & Greed preview (sent at %s PKT every %d day(s) from %s): %s", times,
+             settings.fear_greed_every_days, settings.fear_greed_start.isoformat(),
+             build_fear_greed_message(fg)[2])
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Binance RSI range alerts")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--dry-run", action="store_true", help="print RSI values; send and save nothing")
     group.add_argument("--test-notify", action="store_true", help="send a test notification")
     group.add_argument("--trend-now", action="store_true", help="send the uptrend list now (test)")
+    group.add_argument("--fear-greed-now", action="store_true", help="send the Fear & Greed Index push now")
+    group.add_argument("--fear-greed-due", action="store_true",
+                       help="send the Fear & Greed push if a fear_greed time is in this hour (hourly GitHub workflow)")
     parser.add_argument("--no-daily", action="store_true",
-                        help="skip the daily trend alert (when another scheduler sends it, e.g. GitHub Actions)")
+                        help="skip the scheduled pushes, trend list and Fear & Greed (when another scheduler "
+                             "sends them, e.g. GitHub Actions)")
     group.add_argument("--new-ntfy-topic", action="store_true", help="print a new random private ntfy topic")
     group.add_argument("--get-chat-id", action="store_true", help="list Telegram chat ids that messaged your bot")
     group.add_argument("--battery-alert", type=_threshold_arg, metavar="THRESHOLD",
@@ -1452,7 +1608,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 log.info("trend list preview (sent at %s): %d/%d uptrend: %s", times,
                          len(uptrend), checked, build_trend_message(uptrend, checked, failed)[2])
                 failures += failed
+            if settings.fear_greed_enabled:
+                failures += _preview_fear_greed(settings)
             return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
+        if args.fear_greed_due:
+            if not settings.fear_greed_enabled:
+                log.info("Fear & Greed push is off (alerts.fear_greed)")
+                return EXIT_OK
+            if not fear_greed_due_this_hour(settings, pk_now()):
+                log.info("Fear & Greed push not due this hour (Pakistan time %s)", pk_now().strftime("%Y-%m-%d %H:%M"))
+                return EXIT_OK
         notifier = Notifier.from_settings(settings, env)
     except ConfigError as exc:
         log.error("config error: %s", exc)
@@ -1472,6 +1637,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.trend_now:
         return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
+
+    if args.fear_greed_now or args.fear_greed_due:
+        return EXIT_OK if send_fear_greed(notifier, pk_now()) else EXIT_PARTIAL_FAILURE
 
     if args.battery_alert is not None:
         title, body = build_battery_message(args.battery_alert, args.battery_now, args.battery_left)
@@ -1498,6 +1666,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if slot:
         if send_daily_trend(settings, notifier, now):
             meta[DAILY_TREND_KEY] = {"last_slot": slot}
+        else:
+            failures += 1
+    pk = pk_now()
+    fg_slot = None if args.no_daily else due_fear_greed_slot(settings, meta, pk)
+    if fg_slot:
+        if send_fear_greed(notifier, pk):
+            meta[FEAR_GREED_KEY] = {"last_slot": fg_slot}
         else:
             failures += 1
     new_state.update(meta)

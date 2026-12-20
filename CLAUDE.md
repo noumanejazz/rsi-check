@@ -19,6 +19,11 @@ up to three iPhone notifications (via Bark):
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
 Pakistan time): by cron on GitHub Actions, by `trend.daily_list_times` on the macOS launchd deployment.
 
+Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
+(`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
+`fear_greed.times` (Pakistan time, `PKT` = fixed UTC+5) on send days: day offset from `fear_greed.start_date`
+divisible by `fear_greed.every_days` (1..7), so no state is needed for the day rule.
+
 On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
 when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
 
@@ -48,6 +53,7 @@ standard-runner minutes; private repos burn the free quota).
 |---|---|---|
 | `.github/workflows/rsi.yml` | `2-59/5 * * * *` (every 5 min at :02, :07, ... :57) | `python3 rsi_alert.py --no-daily` |
 | `.github/workflows/trend.yml` ("Twice-daily trend") | `3 7,19 * * *` (07:03 and 19:03 UTC = 12:03 and 00:03 PKT) | `python3 rsi_alert.py --trend-now` |
+| `.github/workflows/fear-greed.yml` ("Fear & Greed") | `4 * * * *` (hourly at :04) | `--fear-greed-due` (sends only if a `fear_greed.times` hour matches now in PKT on a send day; minutes ignored); manual run: `--fear-greed-now` |
 
 Both crons avoid the busy top-of-hour minutes (:00, :05, ...), where GitHub delays or drops scheduled runs.
 Changing a cron line and pushing re-registers the schedule.
@@ -59,6 +65,8 @@ Facts that shape the code:
 - Runs start on a fresh machine: `state.json` is not persisted. Therefore
   `alert_once_per_entry: true` does not work on GitHub, and the twice-daily trend is a separate workflow
   rather than the in-process `due_trend_slot()` logic (which needs `state.json` and is macOS-only).
+- `--no-daily` skips both scheduled pushes (trend list and Fear & Greed). Without it, a stateless GitHub run
+  would send the Fear & Greed push on every run after its time.
 - The RSI level and divergence alerts need no workflow of their own: they run inside `rsi.yml`'s `run_check()`.
 - The 🕒 time in each push comes from `datetime.now()`, which is UTC on a GitHub runner.
 - GitHub may start scheduled runs 5 to 15 minutes late. 5 minutes is the minimum cron interval.
@@ -131,7 +139,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (99 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (112 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -152,7 +160,8 @@ Top to bottom:
    `load_env()` (`.env` then real env vars win).
 2. **HTTP**: `http_request()` retries network errors, 418/429 (honours `Retry-After`) and 5xx with
    backoff; fails fast on other 4xx (400 bad symbol, 451 restricted).
-3. **Market data**: `parse_klines()` returns `Closes`, a `list` of close prices that also carries `.lows`
+3. **Market data**: `parse_fear_greed()` / `fetch_fear_greed()` return a `FearGreed` (value, label, yesterday,
+   week_ago). `parse_klines()` returns `Closes`, a `list` of close prices that also carries `.lows`
    and `.forming` (last candle still open). It drops the forming candle when `use_closed_candle`.
    `fetch_closes()` (endpoint fallback list per market, 1000 candles). Fake fetches in tests may return a
    plain list; the divergence code then uses the closes as lows.
@@ -172,7 +181,7 @@ Top to bottom:
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only; `group` from
    `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`, `rsi-divergence`,
-   `rsi-trend`, `mac-battery`, `rsi-test`; iOS stacks notifications per group),
+   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-test`; iOS stacks notifications per group),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`.
 6. **State**: `load_state()` (corrupt file is moved aside), `save_state()` (atomic `os.replace`).
@@ -183,7 +192,8 @@ Top to bottom:
    header once, lowest RSI first, blank line between coins. `build_level_message()` is the same shape for
    the level alert (all coins are 📈). `build_divergence_message()` adds the RSI-low and price-low lines and
    "Swing low N candles ago". `build_trend_message()` for the trend list: one
-   `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_battery_message()` for the
+   `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_fear_greed_message()`: title `😱 Fear & Greed 13 · Extreme Fear` (icon from alternative.me's class),
+   `Yesterday n │ Last week n`. `build_battery_message()` for the
    Mac battery alert (`🪫 Mac battery N%`).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
    `inside: false`), then the level push, then the divergence push
@@ -195,7 +205,9 @@ Top to bottom:
    `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
    uptrend coin for the RSI, a failed RSI does not count as a failed coin), `due_trend_slot()` (returns the
    latest passed slot `"YYYY-MM-DD HH:MM"` not yet recorded as `last_slot`, so a missed slot is sent once,
-   late, never twice), `send_daily_trend()`, `main()`.
+   late, never twice), `send_daily_trend()`. Fear & Greed: `pk_now()`,
+   `fear_greed_day()`, `fear_greed_due_this_hour()` (GitHub, stateless), `due_fear_greed_slot()` (Mac, state key
+   `__fear_greed__`, shares `_due_slot()` with the trend list), `send_fear_greed()`. `main()`.
 
 Exit codes: `0` ok, `1` partial failure (some coin or notification failed), `2` config error.
 A red GitHub Actions run means exit code 1 or 2.
@@ -223,6 +235,8 @@ commented in `config.json`.
 | `divergence.max_age` | `divergence_max_age` | whole candles 1..60, default 5 |
 | `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; `trend_ema` on the coin's own candles also gives the push's 1h trend |
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
+| `alerts.fear_greed` | `fear_greed_alert` (default false) | Fear & Greed push on/off |
+| `fear_greed.times` / `.every_days` / `.start_date` | `fear_greed_times` (default `["23:00"]`, PKT) / `fear_greed_every_days` (1..7, default 1) / `fear_greed_start_date` (`YYYY-MM-DD`, default 2026-01-01) | send days = start_date + k * every_days |
 | `other.alert_once_per_entry` | `alert_once_per_entry` | false = alert every run while the condition holds |
 | `other.use_closed_candle` | `use_closed_candle` | false = live candle, matches what TradingView shows now |
 
@@ -238,6 +252,7 @@ python3 -m unittest -v test_rsi_alert.py test_lidwatch.py   # run before every c
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now
+python3 rsi_alert.py --fear-greed-now      # send the Fear & Greed push now
 python3 rsi_alert.py --battery-alert 10    # one critical Mac battery push (optional --battery-now N --battery-left H:MM)
 python3 rsi_alert.py --no-daily            # normal run without the daily list (used by GitHub)
 ```

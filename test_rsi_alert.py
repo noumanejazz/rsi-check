@@ -99,6 +99,137 @@ class RsiPeriodTests(unittest.TestCase):
         self.assertEqual(set(seen), {18})
 
 
+def _fng_payload(values, label="Extreme Fear"):
+    return json.dumps({"name": "Fear and Greed Index", "metadata": {"error": None},
+                       "data": [{"value": str(v), "value_classification": label, "timestamp": "0"}
+                                for v in values]}).encode()
+
+
+FNG_PAYLOAD = _fng_payload([13, 12, 10, 8, 6, 5, 6, 9])
+
+
+class FearGreedTests(unittest.TestCase):
+    """Crypto Fear & Greed Index push: alternative.me, at fear_greed.times (Pakistan time) every N days."""
+
+    def load(self, section=None, enabled=True):
+        config = {"coins": ["BTCUSDT"], "interval": "1h", "rsi_low": 25, "rsi_high": 30,
+                  "alerts": {"fear_greed": enabled, "notify": {"bark": True}}}
+        if section is not None:
+            config["fear_greed"] = section
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            return ra.load_settings(path)
+
+    def settings(self, times=((23, 0),), every=1, start=(2026, 12, 20), enabled=True):
+        from datetime import date
+        return ra.Settings(watches=(watch(),), use_closed_candle=False, repeat_alerts=True, notify_bark=True,
+                           notify_ntfy=False, notify_telegram=False, notify_macos=False,
+                           fear_greed_enabled=enabled, fear_greed_times=tuple(times),
+                           fear_greed_every_days=every, fear_greed_start=date(*start))
+
+    def test_config_section(self):
+        from datetime import date
+        s = self.load({"times": ["23:00", "9:30", "23:00"], "every_days": 2, "start_date": "2026-12-20"})
+        self.assertTrue(s.fear_greed_enabled)
+        self.assertEqual(s.fear_greed_times, ((9, 30), (23, 0)))  # sorted, duplicates dropped
+        self.assertEqual((s.fear_greed_every_days, s.fear_greed_start), (2, date(2026, 12, 20)))
+        d = self.load(enabled=False)
+        self.assertEqual((d.fear_greed_enabled, d.fear_greed_times, d.fear_greed_every_days), (False, ((23, 0),), 1))
+        self.assertFalse(self.load(None, enabled=False).fear_greed_enabled)
+
+    def test_config_errors_name_the_setting(self):
+        bad = [({"times": []}, "fear_greed.times"), ({"times": "23:00"}, "fear_greed.times"),
+               ({"times": ["25:00"]}, "fear_greed.times"), ({"every_days": 0}, "fear_greed.every_days"),
+               ({"every_days": 8}, "fear_greed.every_days"), ({"every_days": True}, "fear_greed.every_days"),
+               ({"every_days": "2"}, "fear_greed.every_days"), ({"every_days": 1.5}, "fear_greed.every_days"),
+               ({"start_date": "20-12-2026"}, "fear_greed.start_date"),
+               ({"start_date": "2026-02-30"}, "fear_greed.start_date"), ({"hour": 23}, "fear_greed.hour")]
+        for section, name in bad:
+            with self.subTest(section=section):
+                with self.assertRaises(ra.ConfigError) as ctx:
+                    self.load(section)
+                self.assertIn(name, str(ctx.exception))
+
+    def test_send_days_count_from_start_date(self):
+        from datetime import date
+        every2 = self.settings(every=2)
+        self.assertEqual([ra.fear_greed_day(every2, date(2026, 12, d)) for d in range(19, 25)],
+                         [False, True, False, True, False, True])  # before the start: never
+        weekly = self.settings(every=7)
+        self.assertTrue(ra.fear_greed_day(weekly, date(2026, 12, 27)))
+        self.assertTrue(ra.fear_greed_day(weekly, date(2027, 1, 3)))  # across the month and year
+        self.assertFalse(ra.fear_greed_day(weekly, date(2026, 12, 26)))
+        self.assertTrue(all(ra.fear_greed_day(self.settings(), date(2026, 12, d)) for d in range(20, 32)))
+
+    def test_due_this_hour_for_github(self):
+        from datetime import datetime
+        s = self.settings(times=((9, 0), (23, 30)), every=2)
+        self.assertTrue(ra.fear_greed_due_this_hour(s, datetime(2026, 12, 20, 23, 4)))  # minutes ignored
+        self.assertTrue(ra.fear_greed_due_this_hour(s, datetime(2026, 12, 20, 23, 59)))
+        self.assertTrue(ra.fear_greed_due_this_hour(s, datetime(2026, 12, 22, 9, 15)))
+        self.assertFalse(ra.fear_greed_due_this_hour(s, datetime(2026, 12, 20, 22, 59)))
+        self.assertFalse(ra.fear_greed_due_this_hour(s, datetime(2026, 12, 21, 23, 4)))  # not a send day
+        self.assertFalse(ra.fear_greed_due_this_hour(self.settings(enabled=False), datetime(2026, 12, 20, 23, 4)))
+
+    def test_due_slot_on_the_mac(self):
+        from datetime import datetime
+        s = self.settings(times=((9, 0), (23, 0)), every=2)
+        self.assertIsNone(ra.due_fear_greed_slot(s, {}, datetime(2026, 12, 20, 8, 59)))
+        self.assertEqual(ra.due_fear_greed_slot(s, {}, datetime(2026, 12, 20, 9, 0)), "2026-12-20 09:00")
+        sent = {ra.FEAR_GREED_KEY: {"last_slot": "2026-12-20 09:00"}}
+        self.assertIsNone(ra.due_fear_greed_slot(s, sent, datetime(2026, 12, 20, 22, 0)))
+        # missed 09:00 and 23:00 (Mac asleep): only the latest is sent, once
+        self.assertEqual(ra.due_fear_greed_slot(s, {}, datetime(2026, 12, 20, 23, 50)), "2026-12-20 23:00")
+        self.assertIsNone(ra.due_fear_greed_slot(s, {}, datetime(2026, 12, 21, 23, 50)))  # not a send day
+        self.assertIsNone(ra.due_fear_greed_slot(self.settings(enabled=False), {}, datetime(2026, 12, 20, 23, 50)))
+
+    def test_parse(self):
+        fg = ra.parse_fear_greed(FNG_PAYLOAD)
+        self.assertEqual(fg, ra.FearGreed(13, "Extreme Fear", 12, 9))
+        self.assertEqual(ra.parse_fear_greed(_fng_payload([50], "Neutral")), ra.FearGreed(50, "Neutral", None, None))
+        error = json.dumps({"data": [], "metadata": {"error": "limit too high"}}).encode()
+        for payload in (b"not json", b"[]", b"{}", b'{"data": []}', error, _fng_payload([101]),
+                        _fng_payload(["x"]), _fng_payload([10], label="")):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ra.FetchError):
+                    ra.parse_fear_greed(payload)
+
+    def test_message(self):
+        from datetime import datetime
+        title, body, short = ra.build_fear_greed_message(ra.FearGreed(13, "Extreme Fear", 12, 9),
+                                                         datetime(2026, 12, 20, 23, 0))
+        self.assertEqual(title, "\U0001F631 Fear & Greed 13 · Extreme Fear")
+        self.assertIn("Yesterday 12 │ Last week 9", body)
+        self.assertIn("alternative.me", body)
+        self.assertIn("11:00 PM", body)
+        self.assertEqual(short, "Fear & Greed 13 Extreme Fear")
+        self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))
+        icons = {label: ra.build_fear_greed_message(ra.FearGreed(50, label, None, None))[0][0]
+                 for label in ("Fear", "Neutral", "Greed", "Extreme Greed", "Something New")}
+        self.assertEqual(len(set(icons.values())), 5)
+        _, body, _ = ra.build_fear_greed_message(ra.FearGreed(50, "Neutral", None, None))
+        self.assertNotIn("Yesterday", body)
+
+    def test_send(self):
+        from datetime import datetime
+        now = datetime(2026, 12, 20, 23, 0)
+        n = FakeNotifier()
+        self.assertTrue(ra.send_fear_greed(n, now, fetch=lambda: ra.parse_fear_greed(FNG_PAYLOAD)))
+        self.assertEqual(n.groups, ["fear-greed"])
+
+        def broken():
+            raise ra.FetchError("down")
+        self.assertFalse(ra.send_fear_greed(FakeNotifier(), now, fetch=broken))
+        self.assertFalse(ra.send_fear_greed(FakeNotifier(fail=True), now,
+                                            fetch=lambda: ra.parse_fear_greed(FNG_PAYLOAD)))
+
+    def test_pk_now_is_utc_plus_5(self):
+        from datetime import datetime, timedelta, timezone
+        utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.assertLess(abs(ra.pk_now() - (utc + timedelta(hours=5))), timedelta(seconds=5))
+
+
 class EvaluateTests(unittest.TestCase):
     def test_alerts_once_then_rearms(self):
         w = watch()
@@ -1028,6 +1159,8 @@ class MainFlowTests(unittest.TestCase):
         if url.endswith("/push"):
             self.pushes.append(json.loads(req.data))
             return b'{"code": 200, "message": "success"}'
+        if url == ra.FEAR_GREED_URL:
+            return FNG_PAYLOAD
         raise AssertionError(f"unexpected request: {url}")
 
     def run_main(self, y, mo, d, h, mi, *args, config=None):
@@ -1053,6 +1186,8 @@ class MainFlowTests(unittest.TestCase):
             t = p["title"]
             if "RSI Alert" in t:
                 out.append("range")
+            elif "Fear & Greed" in t:
+                out.append("fear")
             elif t.startswith("\U0001F3AF"):
                 out.append("level")
             else:
@@ -1096,6 +1231,56 @@ class MainFlowTests(unittest.TestCase):
             self.assertEqual(self.run_main(2026, 12, 19, h, mi), (0, ["range", "level"]))
         # next midnight: back to the first slot
         self.assertEqual(self.run_main(2026, 12, 20, 0, 2), (0, ["range", "level", "trend"]))
+
+    def fng_config(self, **section):
+        config = dict(self.config, fear_greed_alert=True, daily_trend_alert=False,
+                      fear_greed_times=["23:00"], fear_greed_every_days=2, fear_greed_start_date="2026-12-20")
+        config.update({f"fear_greed_{k}": v for k, v in section.items()})
+        return config
+
+    def test_fear_greed_on_the_mac_once_per_send_day(self):
+        c = self.fng_config()
+        self.assertEqual(self.run_main(2026, 12, 20, 22, 58, config=c), (0, ["range", "level"]))
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 3, config=c), (0, ["range", "level", "fear"]))
+        fear = self.pushes[-1]
+        self.assertEqual(fear["group"], "fear-greed")
+        self.assertIn("Fear & Greed 13", fear["title"])
+        self.assertEqual(self.state()["__fear_greed__"], {"last_slot": "2026-12-20 23:00"})
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 8, config=c), (0, ["range", "level"]))
+        self.assertEqual(self.run_main(2026, 12, 21, 23, 3, config=c), (0, ["range", "level"]))  # every 2 days
+        self.assertEqual(self.run_main(2026, 12, 22, 23, 3, config=c), (0, ["range", "level", "fear"]))
+
+    def test_no_daily_never_sends_fear_greed(self):
+        code, kinds = self.run_main(2026, 12, 20, 23, 3, "--no-daily", config=self.fng_config())
+        self.assertEqual((code, kinds), (0, ["range", "level"]))
+        self.assertNotIn("__fear_greed__", self.state())
+
+    def test_fear_greed_due_for_github_hourly(self):
+        c = self.fng_config()
+        # in the hour of a send day: only the Fear & Greed push, no RSI check, no state file
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 4, "--fear-greed-due", config=c), (0, ["fear"]))
+        self.assertEqual(self.run_main(2026, 12, 20, 22, 4, "--fear-greed-due", config=c), (0, []))
+        self.assertEqual(self.run_main(2026, 12, 21, 23, 4, "--fear-greed-due", config=c), (0, []))
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 4, "--fear-greed-due",
+                                       config=dict(c, fear_greed_alert=False)), (0, []))
+        self.assertFalse((self.tmp / "state.json").exists())
+        # the "Run workflow" button: sends now, whatever the time or the switch
+        self.assertEqual(self.run_main(2026, 12, 21, 3, 0, "--fear-greed-now",
+                                       config=dict(c, fear_greed_alert=False)), (0, ["fear"]))
+
+    def test_fear_greed_fetch_failure_is_retried_on_the_mac(self):
+        from unittest import mock
+        real = self.fake_http
+
+        def down(req, sleep=None):
+            if req.full_url == ra.FEAR_GREED_URL:
+                raise self.mod.FetchError("down")
+            return real(req, sleep)
+        c = self.fng_config()
+        with mock.patch.object(self.mod, "http_request", down):
+            self.assertEqual(self.run_main(2026, 12, 20, 23, 3, config=c), (1, ["range", "level"]))
+        self.assertNotIn("__fear_greed__", self.state())
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 8, config=c), (0, ["range", "level", "fear"]))
 
     def test_no_daily_flag_never_sends_the_trend_list(self):
         code, kinds = self.run_main(2026, 12, 19, 12, 3, "--no-daily")

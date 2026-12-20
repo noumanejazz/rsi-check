@@ -131,7 +131,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (98 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (99 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |

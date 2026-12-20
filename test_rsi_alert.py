@@ -51,10 +51,52 @@ class RsiTests(unittest.TestCase):
         self.assertEqual(series[-1], ra.wilder_rsi(STOCKCHARTS_CLOSES, 14))
 
     def test_edges(self):
-        self.assertEqual(ra.wilder_rsi([float(i) for i in range(30)]), 100.0)
-        self.assertEqual(ra.wilder_rsi([float(30 - i) for i in range(30)]), 0.0)
+        self.assertEqual(ra.wilder_rsi([float(i) for i in range(30)], 14), 100.0)
+        self.assertEqual(ra.wilder_rsi([float(30 - i) for i in range(30)], 14), 0.0)
         with self.assertRaises(ValueError):
             ra.wilder_rsi([1.0] * 14, 14)
+
+
+class RsiPeriodTests(unittest.TestCase):
+    """Every RSI the tool computes (range, level, leading 30m, divergence, trend list) uses rsi.period."""
+
+    def test_every_rsi_uses_the_configured_period(self):
+        config = {
+            "coins": ["BTCUSDT", "ETHUSDT"],
+            "alerts": {"range": True, "level": True, "divergence": True, "daily_trend_list": True,
+                       "notify": {"bark": True}},
+            "rsi": {"market": "spot", "interval": "1h", "period": 18},
+            "rsi_range": {"rsi_low": 0, "rsi_high": 100},  # every coin alerts, so the 30m RSI is fetched
+            "rsi_level": {"level": 50, "tolerance": 10, "min_gain_7d": -100},
+            "leading_rsi": {"interval": "30m"},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            s = ra.load_settings(path)
+        self.assertEqual({w.period for w in s.watches}, {18})
+
+        seen = []
+        real = ra.rsi_series
+
+        def spy(closes, period):
+            seen.append(period)
+            return real(closes, period)
+
+        walk = [100.0 + (i % 7) - (i % 3) * 0.5 for i in range(300)]
+        fetched = []
+
+        def fetch(w, _closed):
+            fetched.append(w.interval)
+            return [float(i) for i in range(300)] if w.interval == "4h" else walk
+
+        with mock.patch.object(ra, "rsi_series", spy):
+            ra.run_check(s, FakeNotifier(), {}, fetch=fetch, sleep=NO_SLEEP)
+            ra.collect_uptrend(s, fetch, NO_SLEEP)
+        self.assertIn("30m", fetched)  # the leading RSI was really computed
+        # range + level, leading 30m, divergence per coin, then the trend list RSI per coin
+        self.assertGreaterEqual(len(seen), 4 * len(s.watches))
+        self.assertEqual(set(seen), {18})
 
 
 class EvaluateTests(unittest.TestCase):

@@ -493,7 +493,7 @@ def _rsi_value(avg_gain: float, avg_loss: float) -> float:
     return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
 
 
-def rsi_series(closes: Sequence[float], period: int = 14) -> List[Optional[float]]:
+def rsi_series(closes: Sequence[float], period: int) -> List[Optional[float]]:
     """Wilder RSI (RMA seeded by SMA, like TradingView's ta.rsi) at every candle.
     The first `period` entries are None, like TradingView's na."""
     if period < 1:
@@ -518,7 +518,7 @@ def rsi_series(closes: Sequence[float], period: int = 14) -> List[Optional[float
     return series
 
 
-def wilder_rsi(closes: Sequence[float], period: int = 14) -> float:
+def wilder_rsi(closes: Sequence[float], period: int) -> float:
     """RSI with Wilder smoothing (RMA seeded by SMA), same as TradingView's ta.rsi. Latest value."""
     value = rsi_series(closes, period)[-1]
     assert value is not None  # rsi_series guarantees a value from index `period` on

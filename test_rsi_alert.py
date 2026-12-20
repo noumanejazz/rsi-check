@@ -408,6 +408,19 @@ class ConfigTests(unittest.TestCase):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "alert_once_per_entry": True})
         self.assertFalse(s.repeat_alerts)
 
+    def test_alerts_per_entry(self):
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
+        self.assertEqual((s.alerts_per_entry, s.max_alerts_per_entry), (3, 3))
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "other": {"alerts_per_entry": 0}})
+        self.assertEqual(s.max_alerts_per_entry, 0)
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"],
+                       "other": {"alerts_per_entry": 5, "alert_once_per_entry": True}})
+        self.assertEqual(s.max_alerts_per_entry, 1)
+        for bad in (-1, 101, 2.5, True, "3"):
+            with self.assertRaises(ra.ConfigError) as cm:
+                self.load({**self.BASE, "coins": ["BTCUSDT"], "other": {"alerts_per_entry": bad}})
+            self.assertIn("other.alerts_per_entry", str(cm.exception))
+
     def test_duplicates_ignored(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT", "btcusdt"]})
         self.assertEqual(len(s.watches), 1)
@@ -582,6 +595,59 @@ class RunCheckTests(unittest.TestCase):
         self.assertEqual(len(n.sent), 3)
         ra.run_check(s, n, state, fetch=lambda *_: RISING, sleep=NO_SLEEP)
         self.assertEqual(len(n.sent), 3)  # out of range, no alert
+
+    def test_three_pushes_per_entry_by_default(self):
+        w = watch(low=0, high=30)
+        s, n, state = self.settings(w), FakeNotifier(), {}
+        self.assertEqual(s.max_alerts_per_entry, 3)
+        for expected in (1, 2, 3, 3, 3):
+            state, _ = ra.run_check(s, n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+            self.assertEqual(len(n.sent), expected)
+        self.assertEqual(state[w.key]["alerts"], 3)
+        state, _ = ra.run_check(s, n, state, fetch=lambda *_: RISING, sleep=NO_SLEEP)  # leaves the range
+        self.assertEqual((state[w.key]["inside"], state[w.key]["alerts"]), (False, 0))
+        for expected in (4, 5, 6, 6):  # back in: three more
+            state, _ = ra.run_check(s, n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+            self.assertEqual(len(n.sent), expected)
+
+    def test_limit_is_per_coin(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=30), watch(symbol="BBBUSDT", low=0, high=30)
+        s = dataclasses.replace(self.settings(a, b), alerts_per_entry=2)
+        n, state = FakeNotifier(), {}
+        state, _ = ra.run_check(s, n, state, fetch=lambda w, _c: FALLING if w is a else RISING, sleep=NO_SLEEP)
+        for _ in range(2):
+            state, _ = ra.run_check(s, n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        self.assertEqual([("AAAUSDT" in t, "BBBUSDT" in t) for _, t, *_ in n.sent],
+                         [(True, False), (True, True), (False, True)])
+
+    def test_no_limit_pushes_every_run(self):
+        w = watch(low=0, high=30)
+        s, n, state = dataclasses.replace(self.settings(w), alerts_per_entry=0), FakeNotifier(), {}
+        for _ in range(6):
+            state, _ = ra.run_check(s, n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        self.assertEqual(len(n.sent), 6)
+
+    def test_once_mode_overrides_the_count(self):
+        s = dataclasses.replace(self.settings(watch(), repeat=False), alerts_per_entry=5)
+        self.assertEqual(s.max_alerts_per_entry, 1)
+
+    def test_state_from_before_the_counter_counts_as_one_push(self):
+        w = watch(low=0, high=30)
+        n, state = FakeNotifier(), {w.key: {"inside": True, "rsi": 20.0}}
+        for _ in range(4):
+            state, _ = ra.run_check(self.settings(w), n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        self.assertEqual(len(n.sent), 2)
+
+    def test_failed_push_is_not_counted(self):
+        w = watch(low=0, high=30)
+        s = self.settings(w)
+        state, _ = ra.run_check(s, FakeNotifier(), {}, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        state, fails = ra.run_check(s, FakeNotifier(fail=True), state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        self.assertEqual((fails, state[w.key]["inside"], state[w.key]["alerts"]), (1, True, 1))
+        n = FakeNotifier()
+        for _ in range(3):
+            state, _ = ra.run_check(s, n, state, fetch=lambda *_: FALLING, sleep=NO_SLEEP)
+        self.assertEqual(len(n.sent), 2)  # pushes 2 and 3
 
     def test_one_message_for_many_coins(self):
         ws = [watch(symbol=f"C{i}USDT", low=0, high=30) for i in range(40)]
@@ -1300,12 +1366,13 @@ class LevelAlertTests(unittest.TestCase):
         ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(self.kinds(n), ["level"])
 
-    def test_repeats_every_run_in_repeat_mode(self):
+    def test_repeats_three_runs_then_stops(self):
         w = watch(low=0, high=100)
         n, state = FakeNotifier(), {}
-        for _ in range(3):
+        for _ in range(5):
             state, _ = ra.run_check(self.settings(w), n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(self.kinds(n), ["range", "level"] * 3)
+        self.assertEqual(state[ra.level_state_key(w, self.settings(w))]["alerts"], 3)
 
     def test_once_mode_alerts_on_entry_and_rearms(self):
         w = watch(low=0, high=90)
@@ -1450,7 +1517,8 @@ class MainFlowTests(unittest.TestCase):
                        "trend_interval": "4h", "trend_ema": 200,
                        "daily_trend_alert": True, "daily_trend_times": ["00:00", "12:00"],
                        "level_alert": True, "rsi_level": LEVEL_RSI, "rsi_level_tolerance": 0.5,
-                       "alert_once_per_entry": False, "use_closed_candle": False,
+                       "alert_once_per_entry": False, "alerts_per_entry": 0,  # every run: these tests are
+                       "use_closed_candle": False,                             # about the schedule
                        "notify": {"bark": True, "ntfy": False, "telegram": False, "macos": False}}
         self.logging = logging
 
@@ -1904,10 +1972,10 @@ class DivergenceRunTests(unittest.TestCase):
         state, _ = ra.run_check(self.settings(w, enabled=False), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual((n.sent, list(state)), ([], [w.key]))
 
-    def test_repeats_every_run_in_repeat_mode(self):
+    def test_repeats_three_runs_then_stops(self):
         w = watch(low=0, high=10)
         n, state = FakeNotifier(), {}
-        for _ in range(3):
+        for _ in range(5):
             state, _ = ra.run_check(self.settings(w), n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(self.kinds(n), ["divergence"] * 3)
 

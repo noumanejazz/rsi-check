@@ -89,7 +89,7 @@ Short version:
   "divergence": { "max_age": 5 },
   "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
   "fear_greed": { "times": ["23:00"], "every_days": 1, "start_date": "2026-12-20" },
-  "other":      { "alert_once_per_entry": false, "use_closed_candle": false }
+  "other":      { "alerts_per_entry": 3, "alert_once_per_entry": false, "use_closed_candle": false }
 }
 ```
 
@@ -128,7 +128,8 @@ Short version:
 | `fear_greed.start_date` | `"YYYY-MM-DD"`, the first day it sends; `every_days` counts from here. With `2` and `"2026-12-20"`: Dec 20, 22, 24 ... |
 | | The push shows today's index with its class (😱 Extreme Fear, 😟 Fear, 😐 Neutral, 🙂 Greed, 🤑 Extreme Greed) and yesterday's and last week's value. It is alternative.me's index (mostly Bitcoin, updated once a day), not CoinMarketCap's, so the two numbers differ |
 | **other** | |
-| `other.alert_once_per_entry` | `false` (default): alert every check while the condition holds. `true`: one alert when it starts, then quiet until it ends and comes back |
+| `other.alerts_per_entry` | `3` (default): a coin is pushed on the first 3 checks while it stays in the range (or at the level, or in a divergence; each counted on its own), then it is quiet until it leaves and comes back, which starts a new 3. A failed push does not count. `0` = every check. Mac only: GitHub keeps no state, so there every check pushes |
+| `other.alert_once_per_entry` | `false` (default): use `alerts_per_entry`. `true`: one push when it starts, then quiet until it ends and comes back |
 | `other.use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 
 Booleans are `true` / `false` without quotes. A misspelled setting inside a section is reported as an error
@@ -188,8 +189,9 @@ Good to know about the interval:
 - **The real gap is run time + interval.** One run takes about 20 s for 31 coins. launchd never overlaps runs and
   waits the interval after a run ends, so `5s` is a new run about every 25 s.
   (The installer also lowers launchd's own 10 s minimum when you pick under 10 s, otherwise `5s` would run every 10 s.)
-- **Short intervals mean many pushes** while a coin stays in range, at the level or in a divergence. Set
-  `other.alert_once_per_entry` to `true` to be told once when it enters (this works on the Mac because `state.json` is kept).
+- **Pushes per coin are capped.** While a coin stays in range, at the level or in a divergence it is pushed on the first
+  `other.alerts_per_entry` checks (3), then quiet until it leaves and comes back. Set `other.alert_once_per_entry` to
+  `true` for just 1 (this works on the Mac because `state.json` is kept).
 - **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
   up to an hour late. Use `30m` or less to keep it on time.
 
@@ -386,10 +388,11 @@ Notes:
 - The Fear & Greed push follows `config.json` (`fear_greed.times`, `every_days`, `start_date`), no cron edit
   needed. Its hourly workflow does nothing on the other hours. If GitHub skips a run, that push is missed
   (nothing is saved between runs, so it can't catch up).
-- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Keep `other.alert_once_per_entry` `false` here.
+- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Every check pushes here while a coin matches (see below).
 - `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.
 - GitHub can start scheduled runs 5-15 min late when busy.
 - GitHub pauses schedules after 60 days without a commit in a public repo (it emails you first). Re-enable in the Actions tab or push any commit.
-- `other.alert_once_per_entry: true` does not work here (each run starts fresh). Keep it `false`.
+- `other.alerts_per_entry` and `other.alert_once_per_entry: true` do not work here (each run starts fresh, so every
+  check pushes while a coin matches). Keep `alert_once_per_entry` `false`.

@@ -62,6 +62,7 @@ HTTP_TIMEOUT_S = 15
 MAX_ATTEMPTS = 3
 MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
+MAX_ALERTS_PER_ENTRY = 100  # other.alerts_per_entry upper bound (0 = no limit)
 USER_AGENT = "rsi-alert/1.0"
 
 # Crypto Fear & Greed Index (alternative.me, free, no key). Newest first; 8 days = today, yesterday, a week ago.
@@ -139,6 +140,12 @@ class Settings:
     fear_greed_times: Tuple[Tuple[int, int], ...] = ((23, 0),)  # Pakistan time
     fear_greed_every_days: int = 1  # 1 = every day ... 7 = once a week
     fear_greed_start: date = date(2026, 1, 1)  # first day; every_days counts from here
+    alerts_per_entry: int = 3  # pushes per coin while a condition holds (0 = no limit); once mode = 1
+
+    @property
+    def max_alerts_per_entry(self) -> int:
+        """Pushes per coin and alert type until the condition ends: 1 in once mode, else alerts_per_entry."""
+        return self.alerts_per_entry if self.repeat_alerts else 1
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -283,7 +290,8 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
-    "other": {"alert_once_per_entry": "alert_once_per_entry", "use_closed_candle": "use_closed_candle"},
+    "other": {"alert_once_per_entry": "alert_once_per_entry", "alerts_per_entry": "alerts_per_entry",
+              "use_closed_candle": "use_closed_candle"},
 }
 
 
@@ -379,6 +387,10 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
     trend_ema = data.get("trend_ema", 200)
     if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or not 2 <= trend_ema <= KLINE_LIMIT // 2:
         raise ConfigError(f"{name('trend_ema')} must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
+    per_entry = data.get("alerts_per_entry", 3)
+    if isinstance(per_entry, bool) or not isinstance(per_entry, int) or not 0 <= per_entry <= MAX_ALERTS_PER_ENTRY:
+        raise ConfigError(f"{name('alerts_per_entry')} must be a whole number 0..{MAX_ALERTS_PER_ENTRY} "
+                          f"(0 = no limit, got {per_entry!r})")
     max_age = data.get("divergence_max_age", 5)
     if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= DIV_RANGE_MAX:
         raise ConfigError(f"{name('divergence_max_age')} must be a whole number of candles 1..{DIV_RANGE_MAX} "
@@ -411,6 +423,7 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
                           if "fear_greed_times" in data else ((23, 0),)),
         fear_greed_every_days=_get_every_days(data, name("fear_greed_every_days")),
         fear_greed_start=_get_date(data, "fear_greed_start_date", date(2026, 1, 1), name("fear_greed_start_date")),
+        alerts_per_entry=per_entry,
     )
 
 
@@ -672,6 +685,36 @@ def evaluate_band(rsi: float, low: float, high: float, was_inside: bool) -> Tupl
     """Returns (inside_now, entered). `entered` is True only on the run where RSI moves into [low, high]."""
     inside = low <= rsi <= high
     return inside, inside and not was_inside
+
+
+def alerts_sent(prev: Dict[str, Any]) -> int:
+    """Pushes already sent for the condition that held on the previous run (0 when it did not hold).
+    State written before the counter existed has none: a coin inside then was already alerted once."""
+    if not prev.get("inside", False):
+        return 0
+    sent = prev.get("alerts")
+    if isinstance(sent, bool) or not isinstance(sent, int) or sent < 0:
+        return 1
+    return sent
+
+
+def alert_due(active: bool, prev: Dict[str, Any], limit: int) -> bool:
+    """True when the condition holds and fewer than `limit` pushes went out for it (0 = no limit).
+    The count restarts once the condition ends, so leaving and coming back alerts again."""
+    return active and (limit == 0 or alerts_sent(prev) < limit)
+
+
+def condition_state(active: bool, prev: Dict[str, Any], alerted: bool, rsi: float, now_iso: str) -> Dict[str, Any]:
+    """State for one alert type of one coin: whether it holds and how many pushes were sent for it."""
+    sent = alerts_sent(prev) + (1 if alerted else 0) if active else 0
+    return {"inside": active, "alerts": sent, "rsi": round(rsi, 2), "checked_at": now_iso}
+
+
+def _unmark_alert(entry: Dict[str, Any]) -> None:
+    """A push failed: take back its count so the next run sends it again."""
+    entry["alerts"] = max(0, int(entry.get("alerts", 1)) - 1)
+    if entry["alerts"] == 0:
+        entry["inside"] = False  # also re-arms on older code reading this state
 
 
 def evaluate(rsi: float, watch: Watch, was_inside: bool) -> Tuple[bool, bool]:
@@ -1331,8 +1374,9 @@ def run_check(
       2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
          AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
       3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend).
-    repeat_alerts=True: alert on every run while the condition holds.
-    repeat_alerts=False: alert once when the condition becomes true.
+    A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
+    default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
+    the count restarts when the condition ends. A failed push is not counted.
     Returns (new_state, failure_count). notifier=None means dry run."""
     new_state: Dict[str, Dict[str, Any]] = {}
     hits: List[Hit] = []
@@ -1342,6 +1386,7 @@ def run_check(
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
     leading: Dict[Tuple[str, str, int], Optional[float]] = {}  # one leading-RSI fetch per coin per run
+    limit = settings.max_alerts_per_entry
 
     def trend_of(w: Watch) -> Optional[str]:
         key = (w.market, w.symbol)
@@ -1402,15 +1447,18 @@ def run_check(
                 new_state[div_key] = div_prev
             continue
 
-        inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
+        inside, _ = evaluate(rsi, watch, bool(prev.get("inside", False)))
         gain_7d = change_pct(closes, watch.interval, 7)
         log.info("%-28s RSI(%d)=%6.2f  7d %s  range %g-%g  %s", watch.label, watch.period, rsi,
                  "n/a" if gain_7d is None else f"{gain_7d:+.1f}%", watch.low, watch.high,
                  "INSIDE" if inside else "outside")
         inside = inside and settings.range_enabled  # range push off: never "inside", so it never alerts
-        if inside if settings.repeat_alerts else inside and entered:
+        due = alert_due(inside, prev, limit)
+        if due:
             hits.append((watch, rsi, closes[-1], context_of(watch, closes)))  # trend fetched only now
-        new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
+        elif inside:
+            log.info("%-28s in range, already pushed %d time(s)", watch.label, alerts_sent(prev))
+        new_state[watch.key] = condition_state(inside, prev, due, rsi, now_iso)
 
         if settings.level_enabled:
             active = False  # at the level AND every level rule holds
@@ -1419,10 +1467,10 @@ def run_check(
                 active = skip is None
                 log.info("%-28s at RSI level %g: %s", watch.label, settings.rsi_level,
                          "ALERT" if active else f"skip, {skip}")
-            was_active = bool(level_prev.get("inside", False))
-            if active if settings.repeat_alerts else active and not was_active:
+            due = alert_due(active, level_prev, limit)
+            if due:
                 level_hits.append((watch, rsi, closes[-1], context_of(watch, closes)))
-            new_state[level_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
+            new_state[level_key] = condition_state(active, level_prev, due, rsi, now_iso)
 
         if settings.divergence_enabled:
             div = divergence_of(closes, watch, settings)
@@ -1430,11 +1478,10 @@ def run_check(
                 log.info("%-28s bullish divergence: RSI low %.2f -> %.2f, price low %s -> %s, %d candles ago",
                          watch.label, div.prev_rsi, div.rsi, _fmt_price(div.prev_low), _fmt_price(div.low),
                          div.candles_ago)
-            active = div is not None
-            was_active = bool(div_prev.get("inside", False))
-            if div is not None and (settings.repeat_alerts or not was_active):
+            due = alert_due(div is not None, div_prev, limit)
+            if div is not None and due:
                 div_hits.append((watch, rsi, closes[-1], context_of(watch, closes), div))
-            new_state[div_key] = {"inside": active, "rsi": round(rsi, 2), "checked_at": now_iso}
+            new_state[div_key] = condition_state(div is not None, div_prev, due, rsi, now_iso)
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)
@@ -1444,8 +1491,8 @@ def run_check(
         except NotifyError as exc:
             log.error("notification failed, will retry next run: %s", exc)
             failures += 1
-            for watch, _, _, _ in hits:  # not marked as alerted, so the next run tries again
-                new_state[watch.key]["inside"] = False
+            for watch, _, _, _ in hits:  # not counted, so the next run tries again
+                _unmark_alert(new_state[watch.key])
     elif settings.range_enabled and not hits:
         log.info("no coins in range")
 
@@ -1458,7 +1505,7 @@ def run_check(
             log.error("level notification failed, will retry next run: %s", exc)
             failures += 1
             for watch, _, _, _ in level_hits:
-                new_state[level_state_key(watch, settings)]["inside"] = False
+                _unmark_alert(new_state[level_state_key(watch, settings)])
     elif settings.level_enabled and not level_hits:
         log.info("no coins at RSI level %g passing the level rules", settings.rsi_level)
 
@@ -1471,7 +1518,7 @@ def run_check(
             log.error("divergence notification failed, will retry next run: %s", exc)
             failures += 1
             for hit in div_hits:
-                new_state[divergence_state_key(hit[0])]["inside"] = False
+                _unmark_alert(new_state[divergence_state_key(hit[0])])
     elif settings.divergence_enabled and not div_hits:
         log.info("no coins with a fresh bullish divergence")
 

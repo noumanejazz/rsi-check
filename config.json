@@ -87,7 +87,10 @@
 
   // ─── Other ──────────────────────────────────────────────────────────────
   "other": {
-    "alert_once_per_entry": false,  // false = push every run while it holds (keep false on GitHub)
+    "alerts_per_entry": 3,          // pushes per coin while it stays in range / at level / in a divergence,
+                                    // then quiet until it leaves and comes back. 0 = every run (Mac only:
+                                    // GitHub keeps no state, so there it pushes every run anyway)
+    "alert_once_per_entry": false,  // true = only 1 push per entry (overrides alerts_per_entry)
     "use_closed_candle": false      // false = live candle, same as TradingView shows right now
   }
 }

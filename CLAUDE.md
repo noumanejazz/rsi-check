@@ -68,7 +68,7 @@ Facts that shape the code:
   `GITHUB_ACTIONS=true` `fetch_closes()` tries the public mirror `data-api.binance.vision` first.
   Futures (`fapi.binance.com`) has no mirror and will not work on GitHub.
 - Runs start on a fresh machine: `state.json` is not persisted. Therefore
-  `alert_once_per_entry: true` does not work on GitHub, and the twice-daily trend is a separate workflow
+  `alerts_per_entry` and `alert_once_per_entry: true` do not work on GitHub (every run pushes), and the twice-daily trend is a separate workflow
   rather than the in-process `due_trend_slot()` logic (which needs `state.json` and is macOS-only).
 - `--no-daily` skips both scheduled pushes (trend list and Fear & Greed). Without it, a stateless GitHub run
   would send the Fear & Greed push on every run after its time.
@@ -157,7 +157,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (135 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (142 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (54 tests, incl. menubar.sh, trigger.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -225,7 +225,10 @@ Top to bottom:
    fetched at most once per coin per run and only for coins that need them (an alerted coin, or one at the level);
    `level_skip()` checks the level rules cheapest first (7d, then leading RSI, then 4h trend) and logs which one
    failed; the level RSI is the range alert's RSI, so no extra klines call; level state keys are
-   `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
+   `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"; every range,
+   level and divergence state entry also has `alerts`, the pushes sent since the condition began: `alert_due()` sends
+   while it is below `max_alerts_per_entry`, `condition_state()` resets it to 0 when the condition ends, `_unmark_alert()`
+   takes a failed push back, and an entry without it that is `inside` counts as 1 (`alerts_sent()`)), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
    uptrend coin for the RSI, a failed RSI does not count as a failed coin), `due_trend_slot()` (returns the
    latest passed slot `"YYYY-MM-DD HH:MM"` not yet recorded as `last_slot`, so a missed slot is sent once,
    late, never twice), `send_daily_trend()`. Fear & Greed: `pk_now()`,
@@ -267,7 +270,8 @@ commented in `config.json`.
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
 | `alerts.fear_greed` | `fear_greed_alert` (default false) | Fear & Greed push on/off |
 | `fear_greed.times` / `.every_days` / `.start_date` | `fear_greed_times` (default `["23:00"]`, PKT) / `fear_greed_every_days` (1..7, default 1) / `fear_greed_start_date` (`YYYY-MM-DD`, default 2026-01-01) | send days = start_date + k * every_days |
-| `other.alert_once_per_entry` | `alert_once_per_entry` | false = alert every run while the condition holds |
+| `other.alerts_per_entry` | `alerts_per_entry` (0..100, default 3) | pushes per coin and alert type while the condition holds, then quiet until it ends; 0 = every run |
+| `other.alert_once_per_entry` | `alert_once_per_entry` | true = 1 push per entry (`Settings.max_alerts_per_entry` = 1), overrides `alerts_per_entry` |
 | `other.use_closed_candle` | `use_closed_candle` | false = live candle, matches what TradingView shows now |
 
 Owner's TradingView RSI setup for reference: RSI length 18, source close, chart timeframe 1h,

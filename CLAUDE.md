@@ -10,7 +10,8 @@ up to three iPhone notifications (via Bark):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
 2. **RSI level** (optional, `alerts.level`): one push listing every coin whose RSI is within
-   `rsi_level ± rsi_level_tolerance` AND whose trend is up. Downtrend or unknown-trend coins are skipped.
+   `rsi_level ± rsi_level_tolerance` AND whose 7-day gain is above `rsi_level.min_gain_7d` (strict) AND whose
+   leading RSI (`leading_rsi.interval`, 30m) is above that RSI (strict) AND whose trend is up. Any unknown → skipped.
 3. **Bullish divergence** (optional, `alerts.divergence`): one push listing every coin whose newest RSI swing
    low is higher than the previous one while the candle low is lower, like TradingView's built-in
    "RSI Divergence Indicator" with default settings. Any trend (icon shown).
@@ -130,7 +131,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (94 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (98 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -156,11 +157,12 @@ Top to bottom:
    `fetch_closes()` (endpoint fallback list per market, 1000 candles). Fake fetches in tests may return a
    plain list; the divergence code then uses the closes as lows.
 4. **Indicators**: `rsi_series()` (Wilder RSI at every candle, `None` for the first `period`) and
-   `wilder_rsi()` (its last value), `ema()`, `trend_from_closes()`, `get_trend_info()` (fetches the coin
-   on `trend_interval` once and returns `TrendInfo`: trend, % distance from the EMA, RSI on that timeframe
-   with the coin's period; `None` on any failure so the RSI alert still goes out with ❔), `get_trend()` (just
-   the trend, used by the daily list), `change_24h_pct()` (from the coin's own closes, `None` above 1d),
-   `get_rsi()` (RSI on the coin's own interval/period, `None` on failure; used by the daily list).
+   `wilder_rsi()` (its last value), `ema()`, `trend_from_closes()`, `own_trend()` (trend on the coin's own
+   closes with `trend_ema`, no extra call, `None` if too few candles), `get_trend()` (fetches the coin on
+   `trend_interval`; `None` on any failure so the alert still goes out with ❔), `change_pct(closes, interval,
+   days)` (from the coin's own closes, `None` above 1d or too little history),
+   `get_rsi()` (RSI on the watch's interval/period, `None` on failure; used by the daily list and, on
+   `leading_rsi_interval`, for the leading RSI).
    `bullish_divergence()`: TradingView "RSI Divergence Indicator" rules (`DIV_PIVOT_LEFT/RIGHT` 5,
    `DIV_RANGE_MIN/MAX` 5..60 for `barssince(plFound[1])`), swing lows on closed candles only, reported for
    `divergence_max_age` candles after confirmation, dropped when any later candle (forming one too) has a
@@ -175,9 +177,9 @@ Top to bottom:
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`.
 6. **State**: `load_state()` (corrupt file is moved aside), `save_state()` (atomic `os.replace`).
    Keys starting with `__` are metadata (e.g. `__daily_trend__`) and survive pruning.
-7. **Messages**: every alerted coin is rendered by `_coin_lines()` from a `Context` (trend icon,
-   `RSI x │ 4h y   💵 price`, then `EMA200 4h +a%   24h b%`; parts that are unknown are left out, a failed
-   4h fetch shows `4h n/a`). `build_message()` groups coins by (market, interval, range, period), shows the shared
+7. **Messages**: every alerted coin is rendered by `_coin_lines()` from a `Context` (4h trend icon,
+   `RSI x │ 30m y   💵 price`, then `1h 📉 │ 4h 📈 │ 7d +a%`; parts set to `None` in the `Context` are left out,
+   a failed leading-RSI fetch shows `30m n/a`, an unknown trend `❔`). `build_message()` groups coins by (market, interval, range, period), shows the shared
    header once, lowest RSI first, blank line between coins. `build_level_message()` is the same shape for
    the level alert (all coins are 📈). `build_divergence_message()` adds the RSI-low and price-low lines and
    "Swing low N candles ago". `build_trend_message()` for the trend list: one
@@ -186,11 +188,11 @@ Top to bottom:
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
    `inside: false`), then the level push, then the divergence push
    (state key `div:<watch.key>`; per-coin failures are isolated; on a
-   failed notify, alerted coins are not marked so the next run retries; trend info is fetched at most once per
-   coin per run and only for coins that need it (an alerted coin, or one at the level), and that one 4h
-   fetch also gives the push's 4h RSI and EMA distance; the level RSI is the range alert's RSI, so no extra klines
-   call; level state keys are `level:<watch.key>:<level>+-<tol>` and the level state stores
-   "at level AND uptrend"), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
+   failed notify, alerted coins are not marked so the next run retries; the 4h trend and the leading RSI are each
+   fetched at most once per coin per run and only for coins that need them (an alerted coin, or one at the level);
+   `level_skip()` checks the level rules cheapest first (7d, then leading RSI, then 4h trend) and logs which one
+   failed; the level RSI is the range alert's RSI, so no extra klines call; level state keys are
+   `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
    uptrend coin for the RSI, a failed RSI does not count as a failed coin), `due_trend_slot()` (returns the
    latest passed slot `"YYYY-MM-DD HH:MM"` not yet recorded as `last_slot`, so a missed slot is sent once,
    late, never twice), `send_daily_trend()`, `main()`.
@@ -216,8 +218,10 @@ commented in `config.json`.
 | `rsi_range.rsi_low` / `.rsi_high` | `rsi_low` / `rsi_high` | inclusive range |
 | `coin_overrides` | `coin_overrides` | symbol -> any of `market/interval/rsi_low/rsi_high/period`; unknown keys are an error |
 | `rsi_level.level` / `.tolerance` | `rsi_level` (0..100) / `rsi_level_tolerance` (>0, <=10, default 0.5) | inclusive band, coin's own interval/period, uptrend only |
+| `rsi_level.min_gain_7d` | `rsi_level_min_gain_7d` (-100..1000, default 10) | level push needs 7-day change strictly above this |
+| `leading_rsi.interval` | `leading_rsi_interval` (default `30m`) | second RSI in every push; level push needs it strictly above the coin's RSI |
 | `divergence.max_age` | `divergence_max_age` | whole candles 1..60, default 5 |
-| `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; also the push's 4h RSI and EMA distance |
+| `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; `trend_ema` on the coin's own candles also gives the push's 1h trend |
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
 | `other.alert_once_per_entry` | `alert_once_per_entry` | false = alert every run while the condition holds |
 | `other.use_closed_candle` | `use_closed_candle` | false = live candle, matches what TradingView shows now |

@@ -124,6 +124,8 @@ class Settings:
     divergence_enabled: bool = False
     divergence_max_age: int = 5  # candles a confirmed divergence keeps alerting
     range_enabled: bool = True
+    leading_rsi_interval: str = "30m"  # second, faster RSI shown in every push
+    rsi_level_min_gain_7d: float = 10.0  # level push needs a 7-day price change above this (%)
 
 
 def _parse_watch(raw: Dict[str, Any], where: str) -> Watch:
@@ -202,6 +204,13 @@ def _get_number(data: Dict[str, Any], key: str, default: float, low: float, high
     return float(value)
 
 
+def _get_interval(data: Dict[str, Any], key: str, default: str, label: str) -> str:
+    interval = str(data.get(key, default)).strip()
+    if interval not in VALID_INTERVALS:
+        raise ConfigError(f"{label} must be one of {sorted(VALID_INTERVALS)} (got {interval!r})")
+    return interval
+
+
 def strip_json_comments(text: str) -> str:
     """Removes // comments (to the end of the line) outside strings, so config.json can be commented
     (VS Code calls this "JSON with Comments"). Newlines are kept, so JSON error line numbers still match."""
@@ -237,7 +246,8 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
                "daily_trend_list": "daily_trend_alert", "notify": "notify"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
-    "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance"},
+    "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
+    "leading_rsi": {"interval": "leading_rsi_interval"},
     "divergence": {"max_age": "divergence_max_age"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "other": {"alert_once_per_entry": "alert_once_per_entry", "use_closed_candle": "use_closed_candle"},
@@ -331,10 +341,8 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
     if not isinstance(notify, dict):
         raise ConfigError(f"{name('notify')} must be an object")
 
-    trend_interval = str(data.get("trend_interval", "4h")).strip()
-    if trend_interval not in VALID_INTERVALS:
-        raise ConfigError(f"{name('trend_interval')} must be one of {sorted(VALID_INTERVALS)} "
-                          f"(got {trend_interval!r})")
+    trend_interval = _get_interval(data, "trend_interval", "4h", name("trend_interval"))
+    leading_interval = _get_interval(data, "leading_rsi_interval", "30m", name("leading_rsi_interval"))
     trend_ema = data.get("trend_ema", 200)
     if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or not 2 <= trend_ema <= KLINE_LIMIT // 2:
         raise ConfigError(f"{name('trend_ema')} must be an integer 2..{KLINE_LIMIT // 2} (got {trend_ema!r})")
@@ -362,6 +370,9 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         divergence_enabled=_get_bool(data, "divergence_alert", False, name("divergence_alert")),
         divergence_max_age=max_age,
         range_enabled=_get_bool(data, "range_alert", True, name("range_alert")),
+        leading_rsi_interval=leading_interval,
+        rsi_level_min_gain_7d=_get_number(data, "rsi_level_min_gain_7d", 10.0, -100, 1000,
+                                          label=name("rsi_level_min_gain_7d")),
     )
 
 
@@ -534,55 +545,39 @@ def trend_from_closes(closes: Sequence[float], length: int) -> str:
     return UPTREND if closes[-1] > ema(closes, length) else DOWNTREND
 
 
-@dataclass(frozen=True)
-class TrendInfo:
-    """One fetch of the trend timeframe (trend_interval, 4h by default) gives all three."""
-    trend: str            # UPTREND or DOWNTREND: price vs EMA trend_ema
-    ema_gap_pct: float    # price distance from that EMA in %, + above / - below
-    rsi: Optional[float]  # RSI on the trend timeframe, same period as the coin; None if too few candles
-
-
-def get_trend_info(
-    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
-) -> Optional[TrendInfo]:
-    """Trend, EMA distance and RSI on the trend timeframe. None if the trend can't be determined
-    (logged, never fatal)."""
-    trend_watch = replace(watch, interval=settings.trend_interval)
+def own_trend(closes: Sequence[float], settings: Settings) -> Optional[str]:
+    """Price vs EMA trend_ema on the coin's own candles (its own interval, e.g. 1h). No extra call.
+    None when there are too few candles for the EMA."""
     try:
-        closes = fetch(trend_watch, settings.use_closed_candle)
-        average = ema(closes, settings.trend_ema)
-    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
-        log.warning("%s trend unavailable: %s", watch.symbol, exc)
-        return None
-    try:
-        rsi: Optional[float] = wilder_rsi(closes, watch.period)
+        return trend_from_closes(closes, settings.trend_ema)
     except ValueError:
-        rsi = None
-    price = closes[-1]
-    return TrendInfo(trend=UPTREND if price > average else DOWNTREND,
-                     ema_gap_pct=(price / average - 1.0) * 100.0 if average else 0.0, rsi=rsi)
+        return None
 
 
 def get_trend(
     watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
 ) -> Optional[str]:
     """Price vs EMA on the trend timeframe. None if it can't be determined (logged, never fatal)."""
-    info = get_trend_info(watch, settings, fetch)
-    return info.trend if info else None
+    trend_watch = replace(watch, interval=settings.trend_interval)
+    try:
+        return trend_from_closes(fetch(trend_watch, settings.use_closed_candle), settings.trend_ema)
+    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
+        log.warning("%s trend unavailable: %s", watch.symbol, exc)
+        return None
 
 
 _INTERVAL_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240,
                      "6h": 360, "8h": 480, "12h": 720, "1d": 1440}  # 3d, 1w, 1M: longer than a day
 
 
-def change_24h_pct(closes: Sequence[float], interval: str) -> Optional[float]:
-    """Price change over the last 24 hours in %, from the candles already fetched: the last close
-    (the live price when the forming candle is included) vs the close 24 hours of candles earlier.
+def change_pct(closes: Sequence[float], interval: str, days: int = 7) -> Optional[float]:
+    """Price change over the last `days` days in %, from the candles already fetched: the last close
+    (the live price when the forming candle is included) vs the close `days` days of candles earlier.
     None for intervals longer than a day or too little history."""
     minutes = _INTERVAL_MINUTES.get(interval)
     if minutes is None:
         return None
-    back = 1440 // minutes
+    back = days * 1440 // minutes
     if len(closes) <= back or not closes[-1 - back]:
         return None
     return (closes[-1] / closes[-1 - back] - 1.0) * 100.0
@@ -969,31 +964,34 @@ def _group_header(w: Watch) -> str:
 
 @dataclass(frozen=True)
 class Context:
-    """Extra lines for one coin in a push. Everything comes from candles the run already fetched."""
-    trend: Optional[str] = None             # UPTREND / DOWNTREND / None (unknown, shown as ❔)
-    htf: Optional[str] = None               # trend timeframe, e.g. "4h"; None = no second-timeframe info
-    htf_rsi: Optional[float] = None         # RSI on that timeframe
-    ema_length: int = 200
-    ema_gap_pct: Optional[float] = None     # price vs that EMA in %
-    change_24h_pct: Optional[float] = None  # price change over 24 hours in %
+    """Extra details for one coin in a push. Parts left as None are not shown."""
+    trend: Optional[str] = None             # UPTREND / DOWNTREND on trend_interval (the coin's icon), None = ❔
+    trend_interval: Optional[str] = None    # e.g. "4h"; None = no trend line
+    own_interval: Optional[str] = None      # the coin's own interval, e.g. "1h"
+    own_trend: Optional[str] = None         # trend on that interval (price vs the same EMA length)
+    leading_interval: Optional[str] = None  # e.g. "30m"; None = leading RSI not shown
+    leading_rsi: Optional[float] = None     # RSI on that interval (n/a when the fetch failed)
+    change_7d_pct: Optional[float] = None   # price change over 7 days in %
 
 
 def _coin_lines(w: Watch, rsi: float, price: float, ctx: Context) -> List[str]:
     """   📈 SOLUSDT
-             RSI 24.10 │ 4h 38.20   💵 $120.50
-             EMA200 4h +3.2%   24h -5.1%"""
+             RSI 24.10 │ 30m 21.70   💵 $120.50
+             1h 📉 │ 4h 📈 │ 7d -5.1%"""
     rsi_text = f"RSI {rsi:.2f}"
-    if ctx.htf:
-        rsi_text += f" \u2502 {ctx.htf} {_fmt_rsi(ctx.htf_rsi)}"
+    if ctx.leading_interval:
+        rsi_text += f" \u2502 {ctx.leading_interval} {_fmt_rsi(ctx.leading_rsi)}"
     lines = [f"{TREND_ICONS[ctx.trend]} {w.symbol}",
              f"     {rsi_text}   \U0001F4B5 {_fmt_price(price, w.symbol)}"]
     extra = []
-    if ctx.htf and ctx.ema_gap_pct is not None:
-        extra.append(f"EMA{ctx.ema_length} {ctx.htf} {ctx.ema_gap_pct:+.1f}%")
-    if ctx.change_24h_pct is not None:
-        extra.append(f"24h {ctx.change_24h_pct:+.1f}%")
+    if ctx.own_interval:
+        extra.append(f"{ctx.own_interval} {TREND_ICONS[ctx.own_trend]}")
+    if ctx.trend_interval:
+        extra.append(f"{ctx.trend_interval} {TREND_ICONS[ctx.trend]}")
+    if ctx.change_7d_pct is not None:
+        extra.append(f"7d {ctx.change_7d_pct:+.1f}%")
     if extra:
-        lines.append("     " + "   ".join(extra))
+        lines.append("     " + " \u2502 ".join(extra))
     return lines
 
 
@@ -1032,7 +1030,8 @@ LevelHit = Tuple[Watch, float, float, Context]  # watch, rsi, price, context (tr
 
 def build_level_message(hits: Sequence[LevelHit], settings: Settings,
                         now: Optional[datetime] = None) -> Tuple[str, str, str]:
-    """Returns (title, full_text, short_text) for coins sitting at the RSI level while in an uptrend."""
+    """Returns (title, full_text, short_text) for coins at the RSI level that pass every level rule
+    (uptrend, leading RSI above the RSI, 7-day gain)."""
     hits = sorted(hits, key=lambda h: h[1])  # lowest RSI first
     count = len(hits)
     level = f"{settings.rsi_level:g}"
@@ -1055,7 +1054,8 @@ def build_level_message(hits: Sequence[LevelHit], settings: Settings,
         blocks.append("\n".join(lines))
 
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
-    trend_line = f"{TREND_ICONS[UPTREND]} Uptrend · {settings.trend_interval} EMA {settings.trend_ema}"
+    trend_line = (f"{TREND_ICONS[UPTREND]} {settings.trend_interval} uptrend · "
+                  f"{settings.leading_rsi_interval} above RSI · 7d > {settings.rsi_level_min_gain_7d:+g}%")
     body = trend_line + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
     short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _ in hits)
     return title, body, short
@@ -1162,7 +1162,8 @@ def run_check(
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
     """Checks every coin, then sends up to THREE notifications (never one per coin):
       1. the RSI range alert: every coin whose RSI is inside its range;
-      2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend;
+      2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
+         AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
       3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend).
     repeat_alerts=True: alert on every run while the condition holds.
     repeat_alerts=False: alert once when the condition becomes true.
@@ -1173,24 +1174,45 @@ def run_check(
     div_hits: List[DivergenceHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    trends: Dict[Tuple[str, str, int], Optional[TrendInfo]] = {}  # one trend fetch per coin per run
-
-    def info_of(w: Watch) -> Optional[TrendInfo]:
-        key = (w.market, w.symbol, w.period)
-        if key not in trends:
-            trends[key] = get_trend_info(w, settings, fetch)
-        return trends[key]
+    trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
+    leading: Dict[Tuple[str, str, int], Optional[float]] = {}  # one leading-RSI fetch per coin per run
 
     def trend_of(w: Watch) -> Optional[str]:
-        info = info_of(w)
-        return info.trend if info else None
+        key = (w.market, w.symbol)
+        if key not in trends:
+            trends[key] = get_trend(w, settings, fetch)
+        return trends[key]
+
+    def leading_rsi_of(w: Watch) -> Optional[float]:
+        key = (w.market, w.symbol, w.period)
+        if key not in leading:
+            leading[key] = get_rsi(replace(w, interval=settings.leading_rsi_interval), settings, fetch)
+        return leading[key]
 
     def context_of(w: Watch, closes: Sequence[float]) -> Context:
-        info = info_of(w)  # only called for coins that alert
-        return Context(trend=info.trend if info else None, htf=settings.trend_interval,
-                       htf_rsi=info.rsi if info else None, ema_length=settings.trend_ema,
-                       ema_gap_pct=info.ema_gap_pct if info else None,
-                       change_24h_pct=change_24h_pct(closes, w.interval))
+        """Only called for coins that alert, so the extra fetches are made only for them."""
+        return Context(trend=trend_of(w), trend_interval=settings.trend_interval,
+                       own_interval=w.interval, own_trend=own_trend(closes, settings),
+                       leading_interval=settings.leading_rsi_interval, leading_rsi=leading_rsi_of(w),
+                       change_7d_pct=change_pct(closes, w.interval, 7))
+
+    def level_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
+        """For a coin at the RSI level: None when every level rule holds, else why it is skipped.
+        Free checks first, then one fetch each."""
+        gain = change_pct(closes, w.interval, 7)
+        if gain is None:
+            return "7d change unknown"
+        if not gain > settings.rsi_level_min_gain_7d:
+            return f"7d {gain:+.1f}% not above {settings.rsi_level_min_gain_7d:+g}%"
+        lead = leading_rsi_of(w)
+        if lead is None:
+            return f"{settings.leading_rsi_interval} RSI unknown"
+        if not lead > rsi:
+            return f"{settings.leading_rsi_interval} RSI {lead:.2f} not above {rsi:.2f}"
+        trend = trend_of(w)
+        if trend != UPTREND:
+            return f"{settings.trend_interval} trend {'unknown' if trend is None else 'down'}"
+        return None
 
     for i, watch in enumerate(settings.watches):
         if i:
@@ -1215,24 +1237,22 @@ def run_check(
             continue
 
         inside, entered = evaluate(rsi, watch, bool(prev.get("inside", False)))
-        log.info("%-28s RSI(%d)=%6.2f  range %g-%g  %s", watch.label, watch.period, rsi,
-                 watch.low, watch.high, "INSIDE" if inside else "outside")
+        gain_7d = change_pct(closes, watch.interval, 7)
+        log.info("%-28s RSI(%d)=%6.2f  7d %s  range %g-%g  %s", watch.label, watch.period, rsi,
+                 "n/a" if gain_7d is None else f"{gain_7d:+.1f}%", watch.low, watch.high,
+                 "INSIDE" if inside else "outside")
         inside = inside and settings.range_enabled  # range push off: never "inside", so it never alerts
         if inside if settings.repeat_alerts else inside and entered:
             hits.append((watch, rsi, closes[-1], context_of(watch, closes)))  # trend fetched only now
         new_state[watch.key] = {"inside": inside, "rsi": round(rsi, 2), "checked_at": now_iso}
 
         if settings.level_enabled:
-            active = False  # at the level AND in an uptrend
+            active = False  # at the level AND every level rule holds
             if at_level(rsi, settings):
-                trend = trend_of(watch)
-                if trend is None:
-                    log.warning("%s at RSI level %g but trend unknown; level alert skipped",
-                                watch.symbol, settings.rsi_level)
-                active = trend == UPTREND
-                log.info("%-28s at RSI level %g: trend %s -> %s", watch.label, settings.rsi_level,
-                         {UPTREND: "up", DOWNTREND: "down"}.get(trend, "unknown"),
-                         "ALERT" if active else "skip")
+                skip = level_skip(watch, rsi, closes)
+                active = skip is None
+                log.info("%-28s at RSI level %g: %s", watch.label, settings.rsi_level,
+                         "ALERT" if active else f"skip, {skip}")
             was_active = bool(level_prev.get("inside", False))
             if active if settings.repeat_alerts else active and not was_active:
                 level_hits.append((watch, rsi, closes[-1], context_of(watch, closes)))
@@ -1274,7 +1294,7 @@ def run_check(
             for watch, _, _, _ in level_hits:
                 new_state[level_state_key(watch, settings)]["inside"] = False
     elif settings.level_enabled and not level_hits:
-        log.info("no coins at RSI level %g in an uptrend", settings.rsi_level)
+        log.info("no coins at RSI level %g passing the level rules", settings.rsi_level)
 
     if div_hits and notifier is not None:
         title, text, short = build_divergence_message(div_hits)

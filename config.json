@@ -27,7 +27,7 @@
   "rsi": {
     "market": "spot",          // spot (futures is not used)
     "interval": "1h",          // chart timeframe
-    "period": 18               // RSI length
+    "period": 14               // RSI length
   },
 
   // ─── RSI range ──────────────────────────────────────────────────────────
@@ -42,10 +42,19 @@
   "coin_overrides": {},
 
   // ─── RSI level ──────────────────────────────────────────────────────────
-  // Push when RSI is at level ± tolerance AND the coin is in an uptrend.
+  // Push when RSI is at level ± tolerance AND the coin is in an uptrend (trend.interval)
+  // AND the leading RSI is above the RSI AND the 7-day gain is above min_gain_7d.
   "rsi_level": {
     "level": 55,
-    "tolerance": 0.8           // 55 ± 0.8 = RSI 54.2 to 55.8
+    "tolerance": 0.8,          // 55 ± 0.8 = RSI 54.2 to 55.8
+    "min_gain_7d": 10          // price up more than 10 % over the last 7 days
+  },
+
+  // ─── Leading RSI ────────────────────────────────────────────────────────
+  // Second, faster RSI shown next to the main one in every push ("RSI 55.10 │ 30m 57.40").
+  // The level push also needs it above the main RSI. Same RSI length as the coin.
+  "leading_rsi": {
+    "interval": "30m"
   },
 
   // ─── Bullish divergence ─────────────────────────────────────────────────
@@ -56,8 +65,8 @@
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────
-  // 📈 / 📉 = price above / below this EMA on this timeframe. Also gives the
-  // "4h" RSI and EMA distance shown in every push.
+  // 📈 / 📉 = price above / below this EMA on this timeframe ("4h 📈" in every push).
+  // The same EMA length on the coin's own interval gives the "1h" trend.
   "trend": {
     "interval": "4h",
     "ema": 200,

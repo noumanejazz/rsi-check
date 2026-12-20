@@ -6,8 +6,9 @@ combined message, never one per coin:
 
 1. **RSI range**: every check where any coin is inside your RSI range, one push listing all of them. It keeps
    alerting each check for as long as RSI stays in range.
-2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 30)
-   **and** whose trend is up. Coins in a downtrend are skipped.
+2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 55)
+   **and** whose trend is up **and** whose leading RSI (30m) is above that RSI **and** whose price rose more than
+   10 % in 7 days. Coins that miss any of these are skipped.
 3. **Bullish divergence** (optional): a third push for coins where price made a lower low but RSI made a higher
    low, a sign the selling is weakening (a possible buy, not a guarantee). Any trend; each coin shows 📈 / 📉.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
@@ -47,16 +48,18 @@ Each kind of push has its own Bark group, so iOS stacks them separately and Bark
 
 ```
 📈 SOLUSDT
-     RSI 24.10 │ 4h 38.20   💵 $120.50
-     EMA200 4h +3.2%   24h -5.1%
+     RSI 24.10 │ 30m 21.70   💵 $120.50
+     1h 📉 │ 4h 📈 │ 7d -5.1%
 ```
 
-- `RSI 24.10`: RSI on the coin's own `interval` (1h). `│ 4h 38.20`: the same RSI length on `trend.interval`.
-- `EMA200 4h +3.2%`: price distance from the `trend.ema` EMA on `trend.interval`. This is what sets 📈 / 📉:
-  `+0.4%` means the uptrend is close to breaking, `+8%` means it is solid.
-- `24h -5.1%`: price change over the last 24 hours.
-- All of it comes from candles the check already downloads (the 4h ones are the trend check's), so it costs
-  no extra Binance calls. If the 4h download fails, the push still goes out with ❔ and `4h n/a`.
+- `RSI 24.10`: RSI on the coin's own `interval` (1h). `│ 30m 21.70`: the leading RSI, the same RSI length on
+  `leading_rsi.interval` (30m).
+- `1h 📉`: trend on the coin's own interval (price vs the `trend.ema` EMA on 1h). Shown only, never a condition.
+- `4h 📈`: trend on `trend.interval` (price vs the `trend.ema` EMA on 4h). This also sets the icon before the coin.
+- `7d -5.1%`: price change over the last 7 days, from the coin's own candles.
+- 1h trend and 7d come from candles the check already downloads. The 4h trend and the leading RSI cost one
+  Binance call each, made only for coins that are in a push or at the RSI level. If one fails, the push still
+  goes out with ❔ or `30m n/a`.
 - Range, level and divergence pushes all use this layout. The twice-daily uptrend list stays one line per coin.
 
 ## 3. Set your coins and range in `config.json`
@@ -76,7 +79,8 @@ Short version:
   "rsi":        { "market": "spot", "interval": "1h", "period": 14 },
   "rsi_range":  { "rsi_low": 0, "rsi_high": 30 },
   "coin_overrides": {},
-  "rsi_level":  { "level": 30, "tolerance": 0.5 },
+  "rsi_level":  { "level": 55, "tolerance": 0.5, "min_gain_7d": 10 },
+  "leading_rsi": { "interval": "30m" },
   "divergence": { "max_age": 5 },
   "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
   "other":      { "alert_once_per_entry": false, "use_closed_candle": false }
@@ -101,11 +105,15 @@ Short version:
 | `coin_overrides` | Off when `{}`. Gives specific coins different settings (see below) |
 | **rsi_level** | |
 | `rsi_level.level` | The RSI value to watch, 0-100, for example `30`. Uses each coin's own `interval` and `period` (1h today), so it is the same RSI as the range alert |
-| `rsi_level.tolerance` | How close counts as "at the value", default `0.5`. `30` with `0.5` means RSI from 29.5 to 30.5. The coin must also be in an uptrend (price above the `trend.ema` EMA on `trend.interval`); downtrend coins never alert |
+| `rsi_level.tolerance` | How close counts as "at the value", default `0.5`. `55` with `0.5` means RSI from 54.5 to 55.5 |
+| `rsi_level.min_gain_7d` | The price must have risen **more than** this % over the last 7 days, default `10` |
+| | The level push also needs: the leading RSI (`leading_rsi.interval`) above the coin's RSI (1h at 55.5 → 30m must be above 55.5), and an uptrend on `trend.interval` (price above the `trend.ema` EMA). The 1h trend is shown but not checked |
+| **leading_rsi** | |
+| `leading_rsi.interval` | Timeframe of the second, faster RSI shown next to the main RSI in every push (`30m` default, any interval listed under `rsi.interval`). Same RSI length as the coin |
 | **divergence** | |
 | `divergence.max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
 | **trend** | |
-| `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend |
+| `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
 | **other** | |
 | `other.alert_once_per_entry` | `false` (default): alert every check while the condition holds. `true`: one alert when it starts, then quiet until it ends and comes back |
@@ -122,8 +130,8 @@ naming it (for example `trend.emma: unknown setting`). The old flat layout (`"in
 📊 Spot  ·  ⏱ 1h  ·  RSI length 18
 
 📉 SOLUSDT
-     RSI 34.20 │ 4h 28.40   💵 $120.50
-     EMA200 4h -6.3%   24h -8.0%
+     RSI 34.20 │ 30m 28.40   💵 $120.50
+     1h 📉 │ 4h 📉 │ 7d -8.0%
      RSI low 24.10 → 29.83
      Price low $121.40 → $118.90
      Swing low 7 candles ago
@@ -135,7 +143,7 @@ naming it (for example `trend.emma: unknown setting`). The old flat layout (`"in
   That is the same delay as TradingView's indicator.
 - It repeats every check for `divergence.max_age` candles, then stops. It stops sooner if any later candle
   (the live one too) trades below the divergence low, because then that low was not the bottom.
-- Only closed candles form swing lows, whatever `other.use_closed_candle` says. The `RSI`, 💵, EMA and 24h values are the current ones.
+- Only closed candles form swing lows, whatever `other.use_closed_candle` says. The `RSI`, 💵, trend and 7d values are the current ones.
 - It uses the candles the range check already downloads, so it costs no extra Binance calls.
 
 ### coin_overrides

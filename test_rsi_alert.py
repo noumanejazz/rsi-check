@@ -135,9 +135,10 @@ class ConfigTests(unittest.TestCase):
         "rsi": {"market": "spot", "interval": "1h", "period": 18},
         "rsi_range": {"rsi_low": 22, "rsi_high": 31},
         "coin_overrides": {"ETHUSDT": {"rsi_high": 25}},
-        "rsi_level": {"level": 55, "tolerance": 0.8},
+        "rsi_level": {"level": 55, "tolerance": 0.8, "min_gain_7d": 12.5},
         "divergence": {"max_age": 7},
         "trend": {"interval": "1d", "ema": 50, "daily_list_times": ["17:00", "21:20"]},
+        "leading_rsi": {"interval": "15m"},
         "other": {"alert_once_per_entry": True, "use_closed_candle": True},
     }
 
@@ -149,6 +150,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((s.range_enabled, s.level_enabled, s.divergence_enabled, s.daily_trend_enabled),
                          (False, True, True, True))
         self.assertEqual((s.rsi_level, s.rsi_level_tolerance, s.divergence_max_age), (55, 0.8, 7))
+        self.assertEqual((s.leading_rsi_interval, s.rsi_level_min_gain_7d), ("15m", 12.5))
         self.assertEqual((s.trend_interval, s.trend_ema, s.daily_trend_times), ("1d", 50, ((17, 0), (21, 20))))
         self.assertEqual((s.repeat_alerts, s.use_closed_candle, s.notify_bark), (False, True, True))
 
@@ -158,7 +160,8 @@ class ConfigTests(unittest.TestCase):
                 "market": "spot", "interval": "1h", "period": 18, "rsi_low": 22, "rsi_high": 31,
                 "coin_overrides": {"ETHUSDT": {"rsi_high": 25}}, "rsi_level": 55, "rsi_level_tolerance": 0.8,
                 "divergence_max_age": 7, "trend_interval": "1d", "trend_ema": 50,
-                "daily_trend_times": ["17:00", "21:20"], "alert_once_per_entry": True, "use_closed_candle": True}
+                "daily_trend_times": ["17:00", "21:20"], "alert_once_per_entry": True, "use_closed_candle": True,
+                "leading_rsi_interval": "15m", "rsi_level_min_gain_7d": 12.5}
         self.assertEqual(self.load(flat), self.load(self.SECTIONED))
 
     def test_section_errors_name_the_section(self):
@@ -170,6 +173,10 @@ class ConfigTests(unittest.TestCase):
             ({"other": {"use_closed_candle": "false"}}, "other.use_closed_candle must be true or false"),
             ({"rsi_level": {"level": 150}}, "rsi_level.level must satisfy"),
             ({"divergence": {"max_age": 0}}, "divergence.max_age must be"),
+            ({"leading_rsi": {"interval": "45m"}}, "leading_rsi.interval must be one of"),
+            ({"leading_rsi": {"period": 14}}, "leading_rsi.period: unknown setting"),
+            ({"rsi_level": {"min_gain_7d": "10"}}, "rsi_level.min_gain_7d must be a number"),
+            ({"rsi_level": {"min_gain_7d": -101}}, "rsi_level.min_gain_7d must satisfy"),
             ({"trend": {"daily_list_times": []}}, "trend.daily_list_times must be a non-empty list"),
         ]
         for extra, message in cases:
@@ -213,6 +220,7 @@ class ConfigTests(unittest.TestCase):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "level_alert": True, "rsi_level": 27.5,
                        "rsi_level_tolerance": 1})
         self.assertEqual((s.level_enabled, s.rsi_level, s.rsi_level_tolerance), (True, 27.5, 1.0))
+        self.assertEqual((d.leading_rsi_interval, d.rsi_level_min_gain_7d), ("30m", 10.0))  # defaults
 
     def test_coin_overrides(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT", "ethusdt"],
@@ -438,11 +446,13 @@ class RunCheckTests(unittest.TestCase):
 class MessageTests(unittest.TestCase):
     def test_format(self):
         from datetime import datetime
-        ctx = ra.Context(trend=ra.UPTREND, htf="4h", htf_rsi=38.2, ema_gap_pct=3.21, change_24h_pct=-5.08)
+        ctx = ra.Context(trend=ra.UPTREND, trend_interval="4h", own_interval="1h", own_trend=ra.DOWNTREND,
+                         leading_interval="30m", leading_rsi=25.123, change_7d_pct=-5.08)
         hits = [(watch(symbol="BTCUSDT", low=20, high=31), 27.41, 45547.82, ctx),
                 (watch(symbol="POLUSDT", low=20, high=31), 22.08, 0.05966, ra.Context(trend=ra.DOWNTREND)),
                 (watch(symbol="ETHUSDT", interval="4h", low=20, high=25), 24.0, 1495.88,
-                 ra.Context(htf="4h", change_24h_pct=0.04))]  # trend fetch failed
+                 ra.Context(trend_interval="4h", own_interval="4h", leading_interval="30m",
+                            change_7d_pct=12.34))]  # 4h trend, own trend and 30m RSI unknown
         title, body, short = ra.build_message(hits, now=datetime(2026, 12, 19, 14, 36))
         self.assertIn("3 coins", title)
         self.assertIn("$45,547.82", body)
@@ -457,13 +467,17 @@ class MessageTests(unittest.TestCase):
         self.assertIn("\U0001F4C9 POLUSDT", body)
         self.assertIn("\u2754 ETHUSDT", body)
         # second timeframe and price context
-        self.assertIn("     RSI 27.41 \u2502 4h 38.20   \U0001F4B5 $45,547.82\n     EMA200 4h +3.2%   24h -5.1%", body)
-        self.assertIn("     RSI 24.00 \u2502 4h n/a   \U0001F4B5 $1,495.88\n     24h +0.0%", body)
+        self.assertIn("     RSI 27.41 \u2502 30m 25.12   \U0001F4B5 $45,547.82\n"
+                      "     1h \U0001F4C9 \u2502 4h \U0001F4C8 \u2502 7d -5.1%", body)
+        self.assertIn("     RSI 24.00 \u2502 30m n/a   \U0001F4B5 $1,495.88\n"
+                      "     4h \u2754 \u2502 4h \u2754 \u2502 7d +12.3%", body)
+        self.assertNotIn("EMA", body)
+        self.assertNotIn("24h", body)
         self.assertIn("     RSI 22.08   \U0001F4B5 $0.05966\n\n", body)  # no context known: no extra line
 
     def test_coin_lines_fit_a_phone_at_their_longest(self):
-        ctx = ra.Context(trend=ra.UPTREND, htf="12h", htf_rsi=100.0, ema_length=200, ema_gap_pct=-100.0,
-                         change_24h_pct=1234.5)
+        ctx = ra.Context(trend=ra.UPTREND, trend_interval="12h", own_interval="12h", own_trend=None,
+                         leading_interval="15m", leading_rsi=100.0, change_7d_pct=-1234.5)
         lines = ra._coin_lines(watch(symbol="1000SATSUSDT"), 100.0, 123456.78, ctx)
         self.assertEqual(len(lines), 3)
         self.assertTrue(all(len(line) <= 45 for line in lines), lines)
@@ -520,29 +534,21 @@ class TrendTests(unittest.TestCase):
         self.assertEqual(seen, ["4h"])
         self.assertIsNone(ra.get_trend(watch(), s, lambda *_: [1.0] * 50))  # too few candles
 
-    def test_trend_info_gives_ema_distance_and_rsi_from_one_fetch(self):
-        calls = []
-
-        def fetch(w, _closed):
-            calls.append(w.interval)
-            return WALK
+    def test_own_trend_uses_the_coins_candles_and_the_trend_ema(self):
         s = ra.Settings(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True,
-                        notify_ntfy=False, notify_telegram=False, notify_macos=False)
-        info = ra.get_trend_info(watch(period=18), s, fetch)
-        average = ra.ema(WALK, 200)
-        self.assertEqual(calls, ["4h"])
-        self.assertAlmostEqual(info.ema_gap_pct, (WALK[-1] / average - 1) * 100)
-        self.assertEqual(info.trend, ra.UPTREND if WALK[-1] > average else ra.DOWNTREND)
-        self.assertEqual(info.rsi, ra.wilder_rsi(WALK, 18))  # the coin's own RSI length
-        self.assertIsNone(ra.get_trend_info(watch(), s, lambda *_: [1.0] * 50))
+                        notify_ntfy=False, notify_telegram=False, notify_macos=False, trend_ema=50)
+        self.assertEqual(ra.own_trend([float(i) for i in range(60)], s), ra.UPTREND)
+        self.assertEqual(ra.own_trend([float(60 - i) for i in range(60)], s), ra.DOWNTREND)
+        self.assertIsNone(ra.own_trend([1.0] * 49, s))  # fewer candles than the EMA length
 
-    def test_change_24h(self):
-        hourly = [100.0] * 10 + [80.0] + [90.0] * 23 + [100.0]  # 24 candles ago: 80
-        self.assertAlmostEqual(ra.change_24h_pct(hourly, "1h"), 25.0)
-        self.assertAlmostEqual(ra.change_24h_pct([50.0] + [0.0] * 5 + [55.0], "4h"), 10.0)  # 6 x 4h
-        self.assertAlmostEqual(ra.change_24h_pct([40.0, 30.0], "1d"), -25.0)
-        self.assertIsNone(ra.change_24h_pct(hourly[-24:], "1h"))  # not enough history
-        self.assertIsNone(ra.change_24h_pct([1.0] * 10, "1w"))   # longer than a day
+    def test_change_pct(self):
+        hourly = [100.0] * 10 + [80.0] + [90.0] * 167 + [100.0]  # 7 days (168 candles) ago: 80
+        self.assertAlmostEqual(ra.change_pct(hourly, "1h", 7), 25.0)
+        self.assertAlmostEqual(ra.change_pct(hourly[-25:], "1h", 1), 100 / 90 * 100 - 100)  # 24h
+        self.assertAlmostEqual(ra.change_pct([50.0] + [0.0] * 41 + [55.0], "4h", 7), 10.0)  # 42 x 4h
+        self.assertAlmostEqual(ra.change_pct([40.0] + [1.0] * 6 + [30.0], "1d", 7), -25.0)
+        self.assertIsNone(ra.change_pct(hourly[-168:], "1h", 7))  # not enough history
+        self.assertIsNone(ra.change_pct([1.0] * 100, "1w", 7))   # longer than a day
 
     def settings(self, enabled=True, at=((0, 0), (12, 0))):
         return ra.Settings(watches=(watch(symbol="BTCUSDT"), watch(symbol="ETHUSDT")), use_closed_candle=False,
@@ -667,20 +673,34 @@ def _walk(seed, n=300):
 
 WALK = _walk(3)                        # a 1h series whose RSI is somewhere in the middle
 WALK_RSI = ra.wilder_rsi(WALK, 14)
+
+
+def _with_7d_gain(closes, pct):
+    """Same 1h series, but the close 7 days (168 candles) back makes the 7-day change exactly `pct`."""
+    out = list(closes)
+    out[-169] = out[-1] / (1 + pct / 100)
+    return out
+
+
+LEVEL_WALK = _with_7d_gain(WALK, 20.0)  # 1h series for the level alert: 7-day change +20 %
+LEVEL_RSI = ra.wilder_rsi(LEVEL_WALK, 14)
+LEAD_UP = RISING                         # leading (30m) series with RSI 100: always above the 1h RSI
 UP_4H = [float(i) for i in range(300)]          # price above EMA 200 -> uptrend
 DOWN_4H = [float(300 - i) for i in range(300)]  # price below EMA 200 -> downtrend
 
 
 class LevelAlertTests(unittest.TestCase):
-    """RSI level alert: RSI within level +/- tolerance AND uptrend on trend_interval."""
+    """RSI level alert: RSI within level +/- tolerance AND uptrend on trend_interval AND leading (30m) RSI
+    above the RSI AND 7-day gain above rsi_level_min_gain_7d."""
 
-    def settings(self, *watches, repeat=True, level=None, tol=0.5, enabled=True):
+    def settings(self, *watches, repeat=True, level=None, tol=0.5, enabled=True, min_gain=10.0, lead="30m"):
         return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=repeat, notify_bark=True,
                            notify_ntfy=False, notify_telegram=False, notify_macos=False, level_enabled=enabled,
-                           rsi_level=WALK_RSI if level is None else level, rsi_level_tolerance=tol)
+                           rsi_level=LEVEL_RSI if level is None else level, rsi_level_tolerance=tol,
+                           rsi_level_min_gain_7d=min_gain, leading_rsi_interval=lead)
 
     @staticmethod
-    def fetcher(trend=UP_4H, rsi_closes=WALK, trend_calls=None):
+    def fetcher(trend=UP_4H, rsi_closes=LEVEL_WALK, trend_calls=None, lead=LEAD_UP, lead_calls=None):
         def fetch(w, _closed):
             if w.interval == "4h":  # trend_interval
                 if trend_calls is not None:
@@ -688,6 +708,12 @@ class LevelAlertTests(unittest.TestCase):
                 if isinstance(trend, Exception):
                     raise trend
                 return trend
+            if w.interval != "1h":  # leading RSI interval
+                if lead_calls is not None:
+                    lead_calls.append((w.symbol, w.interval))
+                if isinstance(lead, Exception):
+                    raise lead
+                return lead
             return rsi_closes
         return fetch
 
@@ -706,7 +732,46 @@ class LevelAlertTests(unittest.TestCase):
         self.assertIn("Uptrend", title)
         self.assertIn("1 coin", title)
         self.assertIn("BTCUSDT", body)
+        self.assertIn(f"RSI {LEVEL_RSI:.2f} \u2502 30m 100.00", body)
+        self.assertIn("4h \U0001F4C8 \u2502 7d +20.0%", body)
         self.assertTrue(state[ra.level_state_key(w, self.settings(w))]["inside"])
+
+    def assert_level_skipped(self, settings=None, **fetch_kw):
+        w = watch(low=0, high=10)  # range never matches, so only the level alert is in play
+        s = settings(w) if settings else self.settings(w)
+        n = FakeNotifier()
+        state, fails = ra.run_check(s, n, {}, fetch=self.fetcher(**fetch_kw), sleep=NO_SLEEP)
+        self.assertEqual((fails, n.sent), (0, []))
+        self.assertFalse(state[ra.level_state_key(w, s)]["inside"])
+
+    def test_7d_gain_must_be_above_the_minimum(self):
+        exact = ra.change_pct(LEVEL_WALK, "1h", 7)  # about +20 %
+        self.assert_level_skipped(settings=lambda w: self.settings(w, min_gain=exact))  # equal is not above
+        self.assert_level_skipped(rsi_closes=_with_7d_gain(WALK, 9.9))
+        self.assert_level_skipped(settings=lambda w: self.settings(w, min_gain=20.5))  # +20 % < 20.5 %
+        self.assert_level_skipped(rsi_closes=LEVEL_WALK[-150:])  # too little history for 7 days
+
+    def test_leading_rsi_must_be_above_the_rsi(self):
+        self.assert_level_skipped(lead=LEVEL_WALK)  # same series: equal RSI is not above
+        self.assert_level_skipped(lead=FALLING)     # RSI 0
+        self.assert_level_skipped(lead=ra.FetchError("down"))  # unknown: skipped, not a failure
+
+    def test_leading_rsi_uses_the_configured_interval_and_is_fetched_once(self):
+        w = watch(low=0, high=100)  # range and level both alert
+        calls = []
+        n = FakeNotifier()
+        ra.run_check(self.settings(w, lead="15m"), n, {}, fetch=self.fetcher(lead_calls=calls), sleep=NO_SLEEP)
+        self.assertEqual(self.kinds(n), ["range", "level"])
+        self.assertEqual(calls, [("BTCUSDT", "15m")])
+        self.assertTrue(all("\u2502 15m 100.00" in body for _, body in n.sent))
+        self.assertIn("15m above RSI", n.sent[1][1])
+
+    def test_failed_checks_stop_before_the_next_fetch(self):
+        calls, trend_calls = [], []
+        self.assert_level_skipped(rsi_closes=_with_7d_gain(WALK, 5.0), lead_calls=calls, trend_calls=trend_calls)
+        self.assertEqual((calls, trend_calls), ([], []))  # 7d failed: no 30m or 4h fetch
+        self.assert_level_skipped(lead=FALLING, lead_calls=calls, trend_calls=trend_calls)
+        self.assertEqual((len(calls), trend_calls), (1, []))  # 30m failed: no 4h fetch
 
     def test_downtrend_is_ignored(self):
         w = watch(low=0, high=100)
@@ -726,7 +791,7 @@ class LevelAlertTests(unittest.TestCase):
     def test_rsi_outside_the_band_sends_no_level_push(self):
         w = watch(low=0, high=100)
         n = FakeNotifier()
-        ra.run_check(self.settings(w, level=WALK_RSI + 5), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        ra.run_check(self.settings(w, level=LEVEL_RSI + 5), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(self.kinds(n), ["range"])
 
     def test_band_edges_are_inclusive(self):
@@ -745,7 +810,7 @@ class LevelAlertTests(unittest.TestCase):
         self.assertEqual(list(state), [w.key])
 
     def test_level_alert_alone_when_range_does_not_match(self):
-        w = watch(low=0, high=10)  # WALK is not this low
+        w = watch(low=0, high=10)  # LEVEL_WALK is not this low
         n = FakeNotifier()
         ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
         self.assertEqual(self.kinds(n), ["level"])
@@ -798,10 +863,10 @@ class LevelAlertTests(unittest.TestCase):
 
     def test_trend_is_only_fetched_for_coins_that_need_it(self):
         far = watch(symbol="AAAUSDT", low=0, high=10)
-        calls = []
-        ra.run_check(self.settings(far, level=WALK_RSI + 20), FakeNotifier(), {},
-                     fetch=self.fetcher(trend_calls=calls), sleep=NO_SLEEP)
-        self.assertEqual(calls, [])
+        calls, lead_calls = [], []
+        ra.run_check(self.settings(far, level=LEVEL_RSI + 20), FakeNotifier(), {},
+                     fetch=self.fetcher(trend_calls=calls, lead_calls=lead_calls), sleep=NO_SLEEP)
+        self.assertEqual((calls, lead_calls), ([], []))
 
     def test_dry_run_sends_nothing_and_does_not_crash(self):
         w = watch(low=0, high=100)
@@ -829,7 +894,8 @@ class LevelAlertTests(unittest.TestCase):
     def test_message_format(self):
         from datetime import datetime
         s = self.settings(level=30)
-        ctx = ra.Context(trend=ra.UPTREND, htf="4h", htf_rsi=55.0, ema_gap_pct=0.4, change_24h_pct=1.2)
+        ctx = ra.Context(trend=ra.UPTREND, trend_interval="4h", own_interval="1h", own_trend=ra.DOWNTREND,
+                         leading_interval="30m", leading_rsi=31.0, change_7d_pct=12.4)
         hits = [(watch(symbol="BTCUSDT"), 29.87, 45547.82, ctx),
                 (watch(symbol="POLUSDT"), 29.5, 0.05966, ctx),
                 (watch(symbol="ETHUSDT", interval="4h"), 30.4, 1495.88, ctx)]
@@ -838,15 +904,15 @@ class LevelAlertTests(unittest.TestCase):
         self.assertIn("3 coins", title)
         self.assertIn("Uptrend", title)
         self.assertEqual(body.count("RSI 30 ±0.5"), 2)  # one header per (market, interval) group
-        self.assertIn("4h EMA 200", body)
+        self.assertIn("\U0001F4C8 4h uptrend · 30m above RSI · 7d > +10%", body)
         self.assertIn("$45,547.82", body)
         self.assertIn("$0.05966", body)
         self.assertIn("2:36 PM", body)
         self.assertLess(body.index("POLUSDT"), body.index("BTCUSDT"))  # lowest RSI first
         self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
-        self.assertNotIn("\U0001F4C9", body)  # never a downtrend icon
-        self.assertIn("RSI 29.87 \u2502 4h 55.00", body)
-        self.assertIn("EMA200 4h +0.4%   24h +1.2%", body)
+        self.assertNotIn("\U0001F4C9 BTCUSDT", body)  # the coin icon is never a downtrend
+        self.assertIn("RSI 29.87 \u2502 30m 31.00", body)
+        self.assertIn("1h \U0001F4C9 \u2502 4h \U0001F4C8 \u2502 7d +12.4%", body)  # 1h trend shown only
         self.assertEqual(short, "POLUSDT 29.5, BTCUSDT 29.9, ETHUSDT 30.4")
         t, _, _ = ra.build_level_message(hits[:1], s)
         self.assertIn("1 coin", t)
@@ -898,7 +964,7 @@ class MainFlowTests(unittest.TestCase):
                        "coins": ["BTCUSDT", "ETHUSDT"],
                        "trend_interval": "4h", "trend_ema": 200,
                        "daily_trend_alert": True, "daily_trend_times": ["00:00", "12:00"],
-                       "level_alert": True, "rsi_level": WALK_RSI, "rsi_level_tolerance": 0.5,
+                       "level_alert": True, "rsi_level": LEVEL_RSI, "rsi_level_tolerance": 0.5,
                        "alert_once_per_entry": False, "use_closed_candle": False,
                        "notify": {"bark": True, "ntfy": False, "telegram": False, "macos": False}}
         self.logging = logging
@@ -911,8 +977,10 @@ class MainFlowTests(unittest.TestCase):
             symbol, interval = q["symbol"][0], q["interval"][0]
             if interval == "4h":
                 closes = UP_4H if symbol == "BTCUSDT" else DOWN_4H  # ETH is in a downtrend
+            elif interval == "30m":
+                closes = LEAD_UP
             else:
-                closes = WALK
+                closes = LEVEL_WALK
             return json.dumps([[i, "0", "0", "0", str(c), "0", 1, 0, 0, 0, 0, 0]
                                for i, c in enumerate(closes)]).encode()
         if url.endswith("/push"):
@@ -970,11 +1038,11 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual([(p["title"][:2], p["group"]) for p in self.pushes],
                          [(rng["title"][:2], "rsi-range"), (level["title"][:2], "rsi-level"),
                           (trend["title"][:2], "rsi-trend")])
-        # 4h RSI, EMA distance and 24h change come from the 4h and 1h candles already fetched
-        up_gap = (UP_4H[-1] / self.mod.ema(UP_4H, 200) - 1) * 100
-        change = (WALK[-1] / WALK[-25] - 1) * 100
-        self.assertIn(f"\u2502 4h {self.mod.wilder_rsi(UP_4H, 14):.2f}", level["body"])
-        self.assertIn(f"EMA200 4h {up_gap:+.1f}%   24h {change:+.1f}%", level["body"])
+        # 30m RSI from the 30m candles; 1h trend and 7-day change from the 1h candles already fetched
+        own = self.mod.TREND_ICONS[self.mod.trend_from_closes(LEVEL_WALK, 200)]
+        self.assertIn(f"RSI {LEVEL_RSI:.2f} \u2502 30m 100.00", level["body"])
+        self.assertIn(f"1h {own} \u2502 4h \U0001F4C8 \u2502 7d +20.0%", level["body"])
+        self.assertIn(f"1h {own} \u2502 4h \U0001F4C9 \u2502 7d +20.0%", rng["body"])  # ETH
 
         # the rest of the morning: only range + level, every run
         for h, mi in ((0, 8), (3, 30), (11, 55)):
@@ -1172,7 +1240,8 @@ class DivergenceTests(unittest.TestCase):
         from datetime import datetime
         d = ra.Divergence(prev_rsi=24.1, rsi=29.83, prev_low=121.4, low=118.9, candles_ago=7)
         tiny = ra.Divergence(prev_rsi=20.0, rsi=22.5, prev_low=0.00001234, low=0.0000111, candles_ago=6)
-        down = ra.Context(trend=ra.DOWNTREND, htf="4h", htf_rsi=28.4, ema_gap_pct=-6.3, change_24h_pct=-8.0)
+        down = ra.Context(trend=ra.DOWNTREND, trend_interval="4h", own_interval="1h", own_trend=ra.DOWNTREND,
+                          leading_interval="30m", leading_rsi=28.4, change_7d_pct=-8.0)
         hits = [(watch(symbol="SOLUSDT"), 34.2, 120.5, down, d),
                 (watch(symbol="PEPEUSDT"), 31.0, 0.0000115, ra.Context(trend=ra.UPTREND), tiny),
                 (watch(symbol="BTCUSDT", interval="4h"), 40.0, 99000.0, ra.Context(), d)]
@@ -1184,8 +1253,8 @@ class DivergenceTests(unittest.TestCase):
         self.assertIn("RSI low 24.10 \u2192 29.83", body)
         self.assertIn("Price low $121.40 \u2192 $118.90", body)
         self.assertIn("Swing low 7 candles ago", body)
-        self.assertIn("RSI 34.20 \u2502 4h 28.40   \U0001F4B5 $120.50\n     EMA200 4h -6.3%   24h -8.0%\n"
-                      "     RSI low", body)
+        self.assertIn("RSI 34.20 \u2502 30m 28.40   \U0001F4B5 $120.50\n"
+                      "     1h \U0001F4C9 \u2502 4h \U0001F4C9 \u2502 7d -8.0%\n     RSI low", body)
         self.assertEqual(body.count("RSI length 14"), 2)  # one header per (market, interval) group
         self.assertIn("3:07 PM", body)
         self.assertLess(body.index("PEPEUSDT"), body.index("SOLUSDT"))  # lowest RSI first

@@ -13,6 +13,9 @@ Usage:
     python3 rsi_alert.py --no-daily      # RSI check only (GitHub Actions sends the scheduled pushes separately)
     python3 rsi_alert.py --fear-greed-now   # send the Fear & Greed Index push right now
     python3 rsi_alert.py --fear-greed-due   # send it if one of fear_greed.times is in this hour (GitHub, hourly)
+    python3 rsi_alert.py --snapshot-now  # Fear & Greed + every coin's 30m/1h/4h RSI, trend, changes now
+    python3 rsi_alert.py --listen        # wait for "notify" from the iPhone (ntfy topic; trigger.sh runs it)
+    python3 rsi_alert.py --trigger-url   # print the ntfy URL the iPhone Shortcut posts "notify" to
     python3 rsi_alert.py --new-ntfy-topic  # generate a private ntfy topic name
     python3 rsi_alert.py --get-chat-id   # print Telegram chat ids that messaged your bot
 """
@@ -36,7 +39,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -423,7 +426,8 @@ def load_env(path: Path = ENV_PATH) -> Dict[str, str]:
                 raise ConfigError(f"{path.name} line {lineno}: expected KEY=VALUE")
             key, _, value = line.partition("=")
             values[key.strip()] = value.strip().strip('"').strip("'")
-    for key in ("BARK_KEY", "BARK_SERVER", "NTFY_SERVER", "NTFY_TOPIC", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+    for key in ("BARK_KEY", "BARK_SERVER", "NTFY_SERVER", "NTFY_TOPIC", "NTFY_TRIGGER_TOPIC",
+                "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
         if os.environ.get(key):
             values[key] = os.environ[key]
     return values
@@ -779,6 +783,7 @@ BARK_GROUP_DIVERGENCE = "rsi-divergence"
 BARK_GROUP_TREND = "rsi-trend"
 BARK_GROUP_FEAR_GREED = "fear-greed"
 BARK_GROUP_BATTERY = "mac-battery"
+BARK_GROUP_SNAPSHOT = "rsi-snapshot"
 BARK_GROUP_TEST = "rsi-test"
 BARK_LEVEL_CRITICAL = "critical"      # sounds even on silent / Focus (Bark asks once to allow Critical Alerts)
 BARK_CRITICAL_VOLUME = 5              # 0..10
@@ -812,6 +817,24 @@ def _chunk_lines(text: str, limit: int) -> List[str]:
             current = line
         else:
             current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _chunk_blocks(text: str, limit: int) -> List[str]:
+    """Like _chunk_lines, but splits only between blank-line separated blocks (a coin never straddles two
+    pushes); a block longer than `limit` is split by lines."""
+    chunks: List[str] = []
+    current = ""
+    for block in text.split("\n\n"):
+        parts = [block] if len(block) <= limit else _chunk_lines(block, limit)
+        for part in parts:
+            if current and len(current) + 2 + len(part) > limit:
+                chunks.append(current)
+                current = part
+            else:
+                current = f"{current}\n\n{part}" if current else part
     if current:
         chunks.append(current)
     return chunks
@@ -877,8 +900,10 @@ class Notifier:
         delivered, errors = 0, []
         if self.bark:
             try:
-                for chunk in _chunk_lines(text, BARK_MAX_CHARS):
-                    self._send_bark(title, chunk, level, group)
+                chunks = _chunk_blocks(text, BARK_MAX_CHARS)
+                for i, chunk in enumerate(chunks, 1):
+                    part = f"{title} ({i}/{len(chunks)})" if len(chunks) > 1 else title
+                    self._send_bark(part, chunk, level, group)
                 delivered += 1
             except NotifyError as exc:
                 errors.append(f"bark: {exc}")
@@ -1187,6 +1212,61 @@ def build_trend_message(uptrend: Sequence[UptrendCoin], checked: int, failed: in
     return title, body, short
 
 
+Frame = Tuple[str, Optional[float], Optional[str]]   # (interval, RSI, trend); None = n/a / ❔
+
+
+@dataclass(frozen=True)
+class SnapshotRow:
+    """One coin in the on-demand snapshot."""
+    symbol: str
+    price: Optional[float]                            # last close on the coin's own interval
+    frames: Tuple[Frame, ...]                         # e.g. 30m, 1h, 4h, fastest first
+    changes: Tuple[Tuple[str, Optional[float]], ...]  # (window, % price change), e.g. ("1h", 0.4)
+    divergence: bool = False                          # bullish divergence on the coin's own interval
+    sort_rsi: Optional[float] = None                  # RSI on the coin's own interval (sort key)
+
+
+DIVERGENCE_ICON = "\U0001F7E2"  # green circle
+
+
+def _fmt_change(pct: Optional[float]) -> str:
+    if pct is None:
+        return "n/a"
+    return f"{pct:+.1f}%" if abs(pct) < 10 else f"{pct:+.0f}%"
+
+
+def build_snapshot_message(rows: Sequence[SnapshotRow], checked: int, failed: int,
+                           fear_greed: Optional[FearGreed] = None,
+                           now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """😟 Market is in Fear (25), then one block per coin, lowest RSI (own interval) first:
+         🟢 BTCUSDT - $87,650.12              (🟢 only with a bullish divergence)
+         30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉
+         1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%"""
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    rows = sorted(rows, key=lambda r: (r.sort_rsi is None, r.sort_rsi or 0.0, r.symbol))
+    title = f"\U0001F4CA Spot snapshot \u00B7 {checked} coins"
+    head: List[str] = []
+    if fear_greed is not None:
+        icon = FEAR_GREED_ICONS.get(fear_greed.label.lower(), "\U0001F9ED")
+        head.append(f"{icon} Market is in {fear_greed.label} ({fear_greed.value})")
+    if any(r.divergence for r in rows):
+        head.append(f"{DIVERGENCE_ICON} = bullish divergence")
+    blocks = ["\n".join(head)] if head else []
+    for r in rows:
+        name = f"{DIVERGENCE_ICON} {r.symbol}" if r.divergence else r.symbol
+        price = f" - {_fmt_price(r.price, r.symbol)}" if r.price is not None else ""
+        rsi = " \u2502 ".join(f"{iv} {_fmt_rsi(v)}{TREND_ICONS[t]}" for iv, v, t in r.frames)
+        change = " \u2502 ".join(f"{label} {_fmt_change(pct)}" for label, pct in r.changes)
+        blocks.append("\n".join(line for line in (name + price, rsi, change) if line))
+    if not rows:
+        blocks.append("No coin could be checked (Binance unreachable?).")
+    elif failed:
+        blocks.append(f"\u2754 {failed} coin(s) could not be checked")
+    blocks.append(f"\U0001F552 {stamp}")
+    short = ", ".join(f"{r.symbol} {_fmt_rsi(r.sort_rsi, 1)}" for r in rows) or "none"
+    return title, "\n\n".join(blocks), short
+
+
 FEAR_GREED_ICONS = {"extreme fear": "\U0001F631", "fear": "\U0001F61F", "neutral": "\U0001F610",
                     "greed": "\U0001F642", "extreme greed": "\U0001F911"}  # scream / worried / neutral / smile / money
 
@@ -1465,6 +1545,154 @@ def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
     return True
 
 
+SNAPSHOT_CHANGE_WINDOWS = (("1h", 60), ("4h", 240), ("1d", 1440), ("7d", 10080))  # label, minutes
+TICKER_ENDPOINTS = (
+    "https://api.binance.com/api/v3/ticker",          # rolling-window price change (spot)
+    "https://data-api.binance.vision/api/v3/ticker",  # public-data mirror, fallback
+)
+INTERVAL_ORDER = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M")
+
+
+def parse_rolling_changes(raw: bytes) -> Dict[str, float]:
+    """Binance /api/v3/ticker (type MINI) -> {symbol: % change from openPrice to lastPrice}."""
+    try:
+        rows = json.loads(raw)
+        out = {}
+        for row in rows:
+            open_price, last = float(row["openPrice"]), float(row["lastPrice"])
+            if open_price > 0:
+                out[str(row["symbol"])] = (last / open_price - 1.0) * 100.0
+        return out
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise FetchError(f"unexpected ticker payload: {type(exc).__name__}: {exc}") from None
+
+
+def fetch_rolling_changes(symbols: Sequence[str], window: str) -> Dict[str, float]:
+    """Price change over the last `window` (1h, 4h, 1d, 7d) for many spot symbols in one call, the same
+    rolling figure the Binance app shows. One unknown symbol makes Binance reject the whole call."""
+    params = urllib.parse.urlencode({"symbols": json.dumps(list(symbols), separators=(",", ":")),
+                                     "windowSize": window, "type": "MINI"})
+    errors = []
+    for base in TICKER_ENDPOINTS:
+        req = urllib.request.Request(f"{base}?{params}", headers={"User-Agent": USER_AGENT})
+        try:
+            return parse_rolling_changes(http_request(req))
+        except FetchError as exc:
+            errors.append(f"{urllib.parse.urlparse(base).netloc}: {exc}")
+    raise FetchError("; ".join(errors))
+
+
+def change_minutes(closes: Sequence[float], interval: str, minutes: int) -> Optional[float]:
+    """Fallback price change from candles: last close vs the close `minutes` of candles earlier.
+    None when the interval is longer than the window or there is too little history."""
+    step = _INTERVAL_MINUTES.get(interval)
+    if step is None or minutes < step:
+        return None
+    back = minutes // step
+    if len(closes) <= back or not closes[-1 - back]:
+        return None
+    return (closes[-1] / closes[-1 - back] - 1.0) * 100.0
+
+
+def snapshot_intervals(watch: Watch, settings: Settings) -> List[str]:
+    """leading_rsi_interval, the coin's own interval and trend_interval (30m, 1h, 4h), fastest first."""
+    wanted = {settings.leading_rsi_interval, watch.interval, settings.trend_interval}
+    return sorted(wanted, key=INTERVAL_ORDER.index)
+
+
+def _snapshot_changes(symbols: Sequence[str], fetch_changes: Callable[[Sequence[str], str], Dict[str, float]],
+                      sleep: Callable[[float], None]) -> Dict[str, Dict[str, float]]:
+    """{window: {symbol: %}}; a failed window is left out (the coins then use their candles)."""
+    out: Dict[str, Dict[str, float]] = {}
+    if not symbols:
+        return out
+    for i, (label, _) in enumerate(SNAPSHOT_CHANGE_WINDOWS):
+        if i:
+            sleep(REQUEST_GAP_S)
+        try:
+            out[label] = fetch_changes(symbols, label)
+        except FetchError as exc:
+            log.warning("%s price change from the ticker unavailable, using candles: %s", label, exc)
+    return out
+
+
+def _safe_rsi(closes: Sequence[float], period: int) -> Optional[float]:
+    try:
+        return wilder_rsi(closes, period)
+    except (ValueError, IndexError, AssertionError):  # too few candles
+        return None
+
+
+def collect_snapshot(settings: Settings, fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+                     sleep: Callable[[float], None] = time.sleep,
+                     fetch_changes: Callable[[Sequence[str], str], Dict[str, float]] = fetch_rolling_changes,
+                     ) -> Tuple[List[SnapshotRow], int, int]:
+    """Every coin's RSI + trend on each snapshot interval (one klines call each), price, price changes
+    (one ticker call per window for all spot coins) and bullish divergence (from the own-interval candles).
+    Returns (rows, checked_count, failed_count). A coin is failed (left out) only when no RSI could be computed."""
+    watches: List[Watch] = []
+    for watch in settings.watches:
+        if watch.symbol not in {w.symbol for w in watches}:
+            watches.append(watch)
+    changes = _snapshot_changes([w.symbol for w in watches if w.market == "spot"], fetch_changes, sleep)
+    rows: List[SnapshotRow] = []
+    failed = 0
+    for watch in watches:
+        frames: List[Frame] = []
+        own: Optional[Sequence[float]] = None
+        for iv in snapshot_intervals(watch, settings):
+            sleep(REQUEST_GAP_S)
+            try:
+                closes = fetch(replace(watch, interval=iv), settings.use_closed_candle)
+            except FetchError as exc:
+                log.warning("%s %s candles unavailable: %s", watch.symbol, iv, exc)
+                frames.append((iv, None, None))
+                continue
+            if iv == watch.interval:
+                own = closes
+            frames.append((iv, _safe_rsi(closes, watch.period), own_trend(closes, settings)))
+        if all(rsi is None for _, rsi, _ in frames):
+            failed += 1
+            continue
+        coin_changes = []
+        for label, minutes in SNAPSHOT_CHANGE_WINDOWS:
+            pct = changes.get(label, {}).get(watch.symbol) if watch.market == "spot" else None
+            if pct is None and own:
+                pct = change_minutes(own, watch.interval, minutes)
+            coin_changes.append((label, pct))
+        rows.append(SnapshotRow(
+            symbol=watch.symbol,
+            price=own[-1] if own else None,
+            frames=tuple(frames),
+            changes=tuple(coin_changes),
+            divergence=bool(own) and divergence_of(own, watch, settings) is not None,
+            sort_rsi=next((rsi for iv, rsi, _ in frames if iv == watch.interval), None)))
+    return rows, len(watches), failed
+
+
+def send_snapshot(settings: Settings, notifier: Notifier, now: datetime,
+                  fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+                  sleep: Callable[[float], None] = time.sleep,
+                  fetch_changes: Callable[[Sequence[str], str], Dict[str, float]] = fetch_rolling_changes,
+                  fetch_fg: Callable[[], FearGreed] = fetch_fear_greed) -> bool:
+    """On-demand push with the market mood and every coin. Sent even when every coin failed, so a request
+    from the phone always gets an answer. Returns True if delivered and at least one coin was checked."""
+    try:
+        fg: Optional[FearGreed] = fetch_fg()
+    except FetchError as exc:
+        log.warning("Fear & Greed unavailable for the snapshot: %s", exc)
+        fg = None
+    rows, checked, failed = collect_snapshot(settings, fetch, sleep, fetch_changes)
+    title, body, short = build_snapshot_message(rows, checked, failed, fg, now)
+    try:
+        notifier.send(title, body, short, group=BARK_GROUP_SNAPSHOT)
+    except NotifyError as exc:
+        log.error("snapshot notification failed: %s", exc)
+        return False
+    log.info("snapshot sent (%d of %d coins): %s", len(rows), checked, short)
+    return bool(rows)
+
+
 FEAR_GREED_KEY = "__fear_greed__"
 
 
@@ -1511,6 +1739,118 @@ def send_fear_greed(notifier: Notifier, now: datetime,
     return True
 
 
+# --------------------------------------------------------------------------- iPhone trigger (Mac only)
+# The iPhone POSTs a word ("notify") to a secret ntfy topic; `--listen` (LaunchAgent, see trigger.sh)
+# streams that topic and answers with a Bark push. ntfy only relays the word; replies go through Bark.
+
+TRIGGER_COMMANDS = {"notify": "snapshot"}  # word sent from the phone (any case) -> action
+TRIGGER_READ_TIMEOUT_S = 70   # ntfy sends a keepalive every 45 s; silence longer than this = dead stream
+TRIGGER_MAX_AGE_S = 120       # older messages (e.g. sent while the Mac slept) are ignored
+TRIGGER_MIN_GAP_S = 30        # at most one action per 30 s; extra requests in between are ignored
+TRIGGER_BACKOFF_MIN_S = 5
+TRIGGER_BACKOFF_MAX_S = 60
+TRIGGER_LOG_PATH = BASE_DIR / "trigger.log"
+
+
+def trigger_topic(env: Dict[str, str]) -> Tuple[str, str]:
+    """(server, topic) the listener subscribes to, from NTFY_TRIGGER_TOPIC / NTFY_SERVER in .env."""
+    topic = env.get("NTFY_TRIGGER_TOPIC") or ""
+    server = (env.get("NTFY_SERVER") or DEFAULT_NTFY_SERVER).rstrip("/")
+    if not topic:
+        raise ConfigError("NTFY_TRIGGER_TOPIC is missing in .env "
+                          "(run: python3 rsi_alert.py --new-ntfy-topic and use the name it prints)")
+    if not NTFY_TOPIC_RE.fullmatch(topic):
+        raise ConfigError("NTFY_TRIGGER_TOPIC may only contain letters, digits, - and _ (max 64 chars)")
+    if topic == env.get("NTFY_TOPIC"):
+        raise ConfigError("NTFY_TRIGGER_TOPIC must differ from NTFY_TOPIC (a reply must never trigger again)")
+    if not server.startswith("https://"):
+        raise ConfigError("NTFY_SERVER must start with https://")
+    if len(topic) < 16:
+        log.warning("NTFY_TRIGGER_TOPIC is short; anyone who guesses it can make the Mac send you pushes")
+    return server, topic
+
+
+@dataclass(frozen=True)
+class TriggerMsg:
+    id: str
+    time: float   # unix seconds, set by the ntfy server
+    text: str
+
+
+def parse_trigger_line(line: bytes) -> Optional[TriggerMsg]:
+    """One line of ntfy's JSON stream. Only "message" events count (not open / keepalive)."""
+    try:
+        event = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("event") != "message":
+        return None
+    msg_id, sent, text = event.get("id"), event.get("time"), event.get("message")
+    if not isinstance(msg_id, str) or not isinstance(sent, (int, float)) or isinstance(sent, bool):
+        return None
+    return TriggerMsg(msg_id, float(sent), text if isinstance(text, str) else "")
+
+
+def trigger_command(text: str) -> Optional[str]:
+    return TRIGGER_COMMANDS.get(text.strip().lower())
+
+
+def _ntfy_stream(url: str) -> Iterator[bytes]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=TRIGGER_READ_TIMEOUT_S) as resp:
+        for line in resp:
+            yield line
+
+
+def listen(server: str, topic: str, on_command: Callable[[str], None],
+           open_stream: Callable[[str], Iterable[bytes]] = _ntfy_stream,
+           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time) -> None:
+    """Runs forever: streams the trigger topic and calls on_command(action) for each recognised word.
+    Reconnects with backoff, resuming after the last message seen so none is lost or handled twice."""
+    since = str(int(clock()))   # only messages from now on
+    backoff = TRIGGER_BACKOFF_MIN_S
+    last_action: Optional[float] = None
+    while True:
+        url = f"{server}/{topic}/json?since={urllib.parse.quote(since)}"
+        try:
+            log.info("listening for iPhone requests")
+            for line in open_stream(url):
+                backoff = TRIGGER_BACKOFF_MIN_S   # the server answered: the connection is good
+                msg = parse_trigger_line(line)
+                if msg is None:
+                    continue
+                since = msg.id
+                action = trigger_command(msg.text)
+                age = clock() - msg.time
+                if action is None:
+                    log.info("ignored request %r (known: %s)", msg.text[:40], ", ".join(TRIGGER_COMMANDS))
+                elif age > TRIGGER_MAX_AGE_S:
+                    log.info("ignored %r sent %d s ago (older than %d s)", msg.text.strip(), age, TRIGGER_MAX_AGE_S)
+                elif last_action is not None and clock() - last_action < TRIGGER_MIN_GAP_S:
+                    log.info("ignored %r: the last one was under %d s ago", msg.text.strip(), TRIGGER_MIN_GAP_S)
+                else:
+                    last_action = clock()
+                    log.info("iPhone request %r -> %s", msg.text.strip(), action)
+                    try:
+                        on_command(action)
+                    except Exception:  # one failed request must never stop the listener
+                        log.exception("request %r failed", msg.text.strip())
+            reason = "stream closed by the server"
+        except (OSError, http.client.HTTPException, ValueError) as exc:  # URLError, timeouts, resets
+            reason = _redact(f"{type(exc).__name__}: {exc}", topic)
+        log.warning("trigger stream lost (%s); reconnecting in %d s", reason, backoff)
+        sleep(backoff)
+        backoff = min(backoff * 2, TRIGGER_BACKOFF_MAX_S)
+
+
+def run_trigger_action(action: str) -> None:
+    """Reloads config.json and .env for every request, so edits apply without restarting the listener."""
+    settings = load_settings()
+    notifier = Notifier.from_settings(settings, load_env())
+    if action == "snapshot":
+        send_snapshot(settings, notifier, datetime.now())
+
+
 def print_chat_ids(token: str) -> None:
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getUpdates",
                                  headers={"User-Agent": USER_AGENT})
@@ -1532,14 +1872,14 @@ def print_chat_ids(token: str) -> None:
         print(f"TELEGRAM_CHAT_ID={chat_id}    ({name})")
 
 
-def setup_logging(to_file: bool) -> None:
+def setup_logging(to_file: bool, path: Path = LOG_PATH) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     log.setLevel(logging.INFO)
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(fmt)
     log.addHandler(console)
     if to_file:
-        file_handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
         file_handler.setFormatter(fmt)
         log.addHandler(file_handler)
 
@@ -1570,6 +1910,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-daily", action="store_true",
                         help="skip the scheduled pushes, trend list and Fear & Greed (when another scheduler "
                              "sends them, e.g. GitHub Actions)")
+    group.add_argument("--snapshot-now", action="store_true",
+                       help="send Fear & Greed and every coin's 30m/1h/4h RSI + trend, price changes and "
+                            "bullish divergence now")
+    group.add_argument("--listen", action="store_true",
+                       help="wait for \"notify\" on the NTFY_TRIGGER_TOPIC ntfy topic and answer with the snapshot "
+                            "(runs forever; trigger.sh installs it as a LaunchAgent)")
+    group.add_argument("--trigger-url", action="store_true",
+                       help="print the ntfy URL the iPhone Shortcut posts \"notify\" to")
     group.add_argument("--new-ntfy-topic", action="store_true", help="print a new random private ntfy topic")
     group.add_argument("--get-chat-id", action="store_true", help="list Telegram chat ids that messaged your bot")
     group.add_argument("--battery-alert", type=_threshold_arg, metavar="THRESHOLD",
@@ -1583,6 +1931,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.new_ntfy_topic:
         print(f"NTFY_TOPIC=rsi-{secrets.token_hex(12)}")
         return EXIT_OK
+
+    if args.trigger_url:
+        setup_logging(to_file=False)
+        try:
+            server, topic = trigger_topic(load_env())
+        except ConfigError as exc:
+            log.error("config error: %s", exc)
+            return EXIT_CONFIG_ERROR
+        print(f"{server}/{topic}")
+        return EXIT_OK
+
+    if args.listen:
+        setup_logging(to_file=True, path=TRIGGER_LOG_PATH)  # own file: this process never exits
+        try:
+            server, topic = trigger_topic(load_env())
+            Notifier.from_settings(load_settings(), load_env())  # fail at start, not at the first request
+        except ConfigError as exc:
+            log.error("config error: %s", exc)
+            return EXIT_CONFIG_ERROR
+        listen(server, topic, run_trigger_action)
+        return EXIT_OK  # not reached
 
     setup_logging(to_file=not (args.dry_run or args.get_chat_id))
 
@@ -1637,6 +2006,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.trend_now:
         return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
+
+    if args.snapshot_now:
+        return EXIT_OK if send_snapshot(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
 
     if args.fear_greed_now or args.fear_greed_due:
         return EXIT_OK if send_fear_greed(notifier, pk_now()) else EXIT_PARTIAL_FAILURE

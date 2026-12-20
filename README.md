@@ -14,6 +14,9 @@ combined message, never one per coin (plus an optional market-wide Fear & Greed 
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
    choose, every day or every 2 to 7 days.
+6. **Spot snapshot on demand** (optional, Mac only): send "notify" from your iPhone (one tap or "Hey Siri") and get
+   the Fear & Greed mood plus every coin's price, 30m/1h/4h RSI with trends, 1h/4h/1d/7d change and a 🟢 on coins with
+   a bullish divergence. See [iPhone trigger](#iphone-trigger-snapshot-on-demand).
 
 No paid services, no pip installs.
 
@@ -211,6 +214,62 @@ It needs `swiftc` from the Xcode Command Line Tools (`xcode-select --install`). 
 - Quit hides it until the next login. `./menubar.sh off` removes it for good (the alerts keep their state),
   `./menubar.sh status` shows it. Log: `menubar.log`. After moving the repo folder, run `./menubar.sh on` again.
 
+### iPhone trigger: snapshot on demand
+
+Tap a Shortcut (or say "Hey Siri, RSI") at any time and get the market mood and **every** coin:
+
+```
+📊 Spot snapshot · 31 coins (1/2)
+😱 Market is in Extreme Fear (13)
+🟢 = bullish divergence
+
+🟢 DEXEUSDT - $0.885
+30m 40.39📉 │ 1h 39.24📈 │ 4h 50.55📉
+1h +0.6% │ 4h -0.7% │ 1d -2.5% │ 7d +1.6%
+
+TRXUSDT - $0.2814
+30m 37.29📈 │ 1h 40.97📈 │ 4h 52.84📉
+1h +0.0% │ 4h -0.7% │ 1d -0.7% │ 7d +2.2%
+...                (lowest 1h RSI first)
+```
+
+- 🟢 before a coin: a bullish divergence on 1h right now, the same rule as the divergence push (a possible buy
+  signal, not a guarantee). No 🟢 = none.
+- RSI and the 📈 / 📉 trend (price above / below EMA `trend.ema`) on 30m (`leading_rsi.interval`), the coin's own
+  interval and `trend.interval`.
+- Price changes are Binance's rolling 1h / 4h / 24h / 7d figures (as in the Binance app); if that call fails they are
+  worked out from the 1h candles. 10 % and more are shown without decimals.
+- 31 coins are too long for one Bark push, so it comes as two (`1/2`, `2/2`), split between coins.
+
+How it works: the Shortcut sends the word `notify` to a secret topic on [ntfy.sh](https://ntfy.sh) (free, no
+account). A small listener on the Mac (`rsi_alert.py --listen`, LaunchAgent `com.chnoumanejaz.rsitrigger`) waits on
+that topic and answers with a Bark push. ntfy only carries the word; the answer comes through Bark as usual. It works
+from anywhere (mobile data too), opens no port on the Mac, and needs the Mac awake and online.
+
+1. Make a secret topic and put it in `.env`:
+   ```bash
+   python3 rsi_alert.py --new-ntfy-topic       # prints NTFY_TOPIC=rsi-...; copy the rsi-... part
+   ```
+   ```
+   NTFY_TRIGGER_TOPIC=rsi-paste-it-here
+   ```
+   Keep it different from `NTFY_TOPIC`. The topic is the only key: anyone who knows it can make your Mac send
+   **you** a snapshot, nothing more.
+2. Start the listener (sends one snapshot as a test, then runs now and at every login):
+   ```bash
+   ./trigger.sh on
+   ```
+   It prints your Shortcut URL: `https://ntfy.sh/<your topic>/publish?message=notify`
+   (show it again any time with `python3 rsi_alert.py --trigger-url`).
+3. On the iPhone: Shortcuts app → **+** → add the action **Get Contents of URL**, paste that URL, leave the method on
+   GET, name the Shortcut **RSI**. Run it from the Home Screen, a widget, Back Tap, the Action button or "Hey Siri, RSI".
+
+The push arrives in about a minute (three Binance requests per coin). Only `notify` (any case) does something; other
+words are ignored and logged. Requests older than 2 minutes (sent while the Mac slept) and repeats within 30 s are
+ignored. Edits to `config.json` apply to the next request, no restart needed. Log: `trigger.log`.
+`./trigger.sh status` shows it, `./trigger.sh off` removes it. It is independent of `install.sh` / `uninstall.sh`
+(like the menu bar icon), so stopping the alerts does not stop the trigger.
+
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
 
 - Keep it on the charger with the lid open (or closed only with an external display attached).
@@ -279,9 +338,11 @@ Good to know:
 | Stop | `./uninstall.sh` (also turns off lid-closed server mode) |
 | Lid-closed server mode | `./server-mode.sh on\|off\|status` |
 | Menu bar icon | `./menubar.sh on\|off\|status` (then click instead of typing) |
+| iPhone trigger | `./trigger.sh on\|off\|status` (snapshot on demand from the phone) |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 | Send the Fear & Greed push now | `python3 rsi_alert.py --fear-greed-now` |
+| Send the spot snapshot now | `python3 rsi_alert.py --snapshot-now` |
 
 ## Troubleshooting
 

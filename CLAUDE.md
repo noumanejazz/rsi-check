@@ -24,6 +24,11 @@ Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed In
 `fear_greed.times` (Pakistan time, `PKT` = fixed UTC+5) on send days: day offset from `fear_greed.start_date`
 divisible by `fear_greed.every_days` (1..7), so no state is needed for the day rule.
 
+Optional **iPhone trigger** (macOS launchd deployment only): an iPhone Shortcut sends `notify` to a secret ntfy.sh topic
+(`NTFY_TRIGGER_TOPIC` in `.env`) and the Mac answers with a **Spot snapshot**: Fear & Greed on top, then per coin
+🟢 (only with a regular bullish divergence on its own interval, owner's choice: not hidden divergence) + symbol + price,
+RSI + trend on 30m / 1h / 4h, and 1h / 4h / 1d / 7d price change. Owner's choices: the Mac does it, **not GitHub Actions**.
+
 On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
 when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
 
@@ -94,6 +99,19 @@ read from `launchctl print` every 10 s, so Terminal changes show up. Server mode
 bundle's `Resources/askpass`, which runs `RSIMenu --askpass` (NSAlert with a secure field); `server-mode.sh` wraps
 `sudo` to add `-A` only when `SUDO_ASKPASS` is set and stdin is not a TTY. No TCC or Automation prompts are involved.
 
+**iPhone trigger (macOS launchd deployment, opt-in).** `./trigger.sh on|off|status` installs the LaunchAgent
+`com.chnoumanejaz.rsitrigger` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, stdout `/dev/null`, stderr
+`trigger.err.log`) running `rsi_alert.py --listen`. `on` first validates the topic with `--trigger-url` and sends one
+`--snapshot-now` as a test, then prints the Shortcut URL `https://ntfy.sh/<topic>/publish?message=notify` (ntfy's
+publish-by-GET, so the Shortcut is one "Get Contents of URL" with the default GET). The listener streams
+`<server>/<topic>/json?since=<start time | last message id>` (read timeout 70 s; ntfy keepalive is 45 s), reconnects
+with backoff 5 s doubling to 60 s (reset once the server answers), ignores messages older than 120 s and repeats within
+30 s of the last action, reloads `config.json` and `.env` per request, and logs to its own `trigger.log` (a second
+long-lived process must not share `rsi_alert.log`'s rotating handler). Like the menu bar icon it is independent of
+`install.sh` / `uninstall.sh`, so stop/start from the menu bar keeps it. `NTFY_TRIGGER_TOPIC` must differ from
+`NTFY_TOPIC`. A snapshot takes about 70 s for 31 coins (93 klines calls + 4 ticker calls + 1 Fear & Greed call, with
+`REQUEST_GAP_S`) and arrives as two Bark pushes `(1/2)`, `(2/2)` because it is over `BARK_MAX_CHARS`.
+
 **Lid-closed server mode (MacBook only, opt-in, macOS launchd deployment only).** `install.sh` offers it (default No)
 only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
 - `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
@@ -139,14 +157,15 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (112 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (48 tests, incl. menubar.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_rsi_alert.py` | unittest suite (135 tests, no network) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (54 tests, incl. menubar.sh, trigger.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
 | `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
 | `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
 | `menubar.sh` / `menubar/RSIMenu.swift` | Menu bar icon `on\|off\|status`: builds the Swift app, LaunchAgent at login |
+| `trigger.sh` | iPhone trigger `on\|off\|status`: LaunchAgent running `rsi_alert.py --listen` |
 | `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset, Low Power Mode sudoers rule, lid watcher agent) |
 | `lidwatch.sh` | Lid watcher loop run by `com.chnoumanejaz.lidwatch` |
 | `README.md` | User-facing setup guide |
@@ -181,9 +200,10 @@ Top to bottom:
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only; `group` from
    `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`, `rsi-divergence`,
-   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-test`; iOS stacks notifications per group),
+   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-test`; iOS stacks notifications per group),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
-   redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`.
+   redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`; for Bark by `_chunk_blocks()`
+   (only between blank-line separated blocks, so a coin never straddles two pushes) with ` (i/n)` added to the title.
 6. **State**: `load_state()` (corrupt file is moved aside), `save_state()` (atomic `os.replace`).
    Keys starting with `__` are metadata (e.g. `__daily_trend__`) and survive pruning.
 7. **Messages**: every alerted coin is rendered by `_coin_lines()` from a `Context` (4h trend icon,
@@ -194,7 +214,10 @@ Top to bottom:
    "Swing low N candles ago". `build_trend_message()` for the trend list: one
    `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_fear_greed_message()`: title `😱 Fear & Greed 13 · Extreme Fear` (icon from alternative.me's class),
    `Yesterday n │ Last week n`. `build_battery_message()` for the
-   Mac battery alert (`🪫 Mac battery N%`).
+   Mac battery alert (`🪫 Mac battery N%`). `build_snapshot_message()` for the on-demand snapshot: title
+   `📊 Spot snapshot · N coins`, a header block `😟 Market is in Fear (25)` (+ `🟢 = bullish divergence` when any coin has
+   one), then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `🟢 SYM - $price`,
+   `30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉`, `1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%` (`_fmt_change`: no decimals from 10 %).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
    `inside: false`), then the level push, then the divergence push
    (state key `div:<watch.key>`; per-coin failures are isolated; on a
@@ -207,7 +230,14 @@ Top to bottom:
    latest passed slot `"YYYY-MM-DD HH:MM"` not yet recorded as `last_slot`, so a missed slot is sent once,
    late, never twice), `send_daily_trend()`. Fear & Greed: `pk_now()`,
    `fear_greed_day()`, `fear_greed_due_this_hour()` (GitHub, stateless), `due_fear_greed_slot()` (Mac, state key
-   `__fear_greed__`, shares `_due_slot()` with the trend list), `send_fear_greed()`. `main()`.
+   `__fear_greed__`, shares `_due_slot()` with the trend list), `send_fear_greed()`. Snapshot: `collect_snapshot()`
+   (one klines call per `snapshot_intervals()` = {`leading_rsi_interval`, own, `trend_interval`} per unique coin, each
+   giving RSI + trend; price, `divergence_of()` and the fallback `change_minutes()` from the own-interval candles; the
+   changes come from `fetch_rolling_changes()`: Binance `/api/v3/ticker?symbols=[...]&windowSize=1h|4h|1d|7d&type=MINI`,
+   one call per window for all spot coins (one bad symbol fails the whole call, then candles are used); a coin fails only
+   when every RSI is missing), `send_snapshot()` (also fetches Fear & Greed, left out on failure; sends even when every
+   coin failed, so the phone always gets an answer). iPhone trigger: `trigger_topic()`, `parse_trigger_line()`, `trigger_command()`
+   (`TRIGGER_COMMANDS`), `listen()` (injected `open_stream` / `sleep` / `clock`), `run_trigger_action()`. `main()`.
 
 Exit codes: `0` ok, `1` partial failure (some coin or notification failed), `2` config error.
 A red GitHub Actions run means exit code 1 or 2.
@@ -253,6 +283,9 @@ python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, se
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now
 python3 rsi_alert.py --fear-greed-now      # send the Fear & Greed push now
+python3 rsi_alert.py --snapshot-now        # send the Spot snapshot now (Fear & Greed + every coin)
+python3 rsi_alert.py --trigger-url         # the ntfy URL behind the iPhone Shortcut (needs NTFY_TRIGGER_TOPIC)
+./trigger.sh status                        # iPhone trigger listener state (read-only)
 python3 rsi_alert.py --battery-alert 10    # one critical Mac battery push (optional --battery-now N --battery-left H:MM)
 python3 rsi_alert.py --no-daily            # normal run without the daily list (used by GitHub)
 ```

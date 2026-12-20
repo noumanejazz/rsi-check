@@ -1,4 +1,4 @@
-"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh and uninstall.sh.
+"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh, trigger.sh and uninstall.sh.
 
 The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep/visudo/install
 commands placed first on PATH, so nothing touches the real system, sudoers, launchd or the network.
@@ -21,6 +21,7 @@ LIDWATCH = os.path.join(HERE, "lidwatch.sh")
 SERVER_MODE = os.path.join(HERE, "server-mode.sh")
 MENUBAR = os.path.join(HERE, "menubar.sh")
 UNINSTALL = os.path.join(HERE, "uninstall.sh")
+TRIGGER = os.path.join(HERE, "trigger.sh")
 MENUBAR_SWIFT = os.path.join(HERE, "menubar", "RSIMenu.swift")
 
 PMSET_G = """\
@@ -107,6 +108,15 @@ STUBS = {
     """),
     "visudo": "",
     "fakepython": "",   # LIDWATCH_PYTHON: records the rsi_alert.py --battery-alert call
+    # TRIGGER_PYTHON: real python3 for -c / plistlib heredocs; fakes rsi_alert.py --trigger-url / --snapshot-now.
+    "fakepy3": textwrap.dedent("""\
+        case "$1" in -c|-) exec python3 "$@" ;; esac
+        case "$*" in
+          *--trigger-url*)  [[ -f "$STUB/no_topic" ]] && { echo "config error: NTFY_TRIGGER_TOPIC is missing"; exit 2; }
+                            echo "https://ntfy.sh/rsi-test-topic" ;;
+          *--snapshot-now*) [[ -f "$STUB/snapshot_fails" ]] && exit 1; echo "snapshot sent" ;;
+        esac
+    """),
     # install -m 0440 -o root -g wheel SRC DST -> plain copy (no root in tests).
     "install": textwrap.dedent("""\
         src="${@:$#-1:1}"; dst="${@:$#:1}"
@@ -603,6 +613,80 @@ class UninstallTests(ShellHarness):
         self.assertIn("sudo -A rm -f " + self.sudoers, self.calls("sudo"))
         self.assertFalse(os.path.exists(self.backup))
         self.assertEqual(self.read("sd").strip(), "0")
+
+
+class TriggerTests(ShellHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tr_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.rsitrigger.plist")
+        self.python = os.path.join(self.bin, "fakepy3")
+
+    def trigger(self, *args: str) -> subprocess.CompletedProcess:
+        return self.run_script([TRIGGER] + list(args), {"TRIGGER_PLIST": self.tr_plist, "TRIGGER_PYTHON": self.python})
+
+    def test_on_tests_a_snapshot_and_starts_the_listener(self):
+        result = self.trigger("on")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        script = os.path.join(HERE, "rsi_alert.py")
+        self.assertEqual(self.calls("fakepy3 " + script), [f"fakepy3 {script} --trigger-url",
+                                                           f"fakepy3 {script} --snapshot-now"])
+        with open(self.tr_plist, "rb") as f:
+            job = plistlib.load(f)
+        self.assertEqual(job["Label"], "com.chnoumanejaz.rsitrigger")
+        self.assertEqual(job["ProgramArguments"], [self.python, script, "--listen"])
+        self.assertEqual(job["WorkingDirectory"], HERE)
+        self.assertTrue(job["RunAtLoad"])
+        self.assertIs(job["KeepAlive"], True)
+        self.assertEqual(job["ThrottleInterval"], 10)
+        self.assertEqual(job["StandardOutPath"], "/dev/null")
+        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertIn("https://ntfy.sh/rsi-test-topic/publish?message=notify", result.stdout)
+        self.assertIn("iPhone trigger is ON", result.stdout)
+
+    def test_on_twice_restarts_the_listener(self):
+        self.assertEqual(self.trigger("on").returncode, 0)
+        self.assertEqual(self.trigger("on").returncode, 0)
+        self.assertEqual(len(self.calls("launchctl bootout")), 1)
+        self.assertEqual(len(self.calls("launchctl bootstrap")), 2)
+
+    def test_on_stops_without_a_topic_or_when_the_test_push_fails(self):
+        self.write("no_topic", "")
+        result = self.trigger("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("set NTFY_TRIGGER_TOPIC in .env first", result.stdout)
+        self.assertEqual(self.calls("fakepy3 " + os.path.join(HERE, "rsi_alert.py") + " --snapshot-now"), [])
+        os.remove(os.path.join(self.stub, "no_topic"))
+        self.write("snapshot_fails", "")
+        result = self.trigger("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test snapshot failed", result.stdout)
+        self.assertFalse(os.path.exists(self.tr_plist))
+        self.assertEqual(self.calls("launchctl bootstrap"), [])
+
+    def test_off_removes_it_and_is_idempotent(self):
+        self.assertEqual(self.trigger("on").returncode, 0)
+        result = self.trigger("off")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("iPhone trigger is OFF", result.stdout)
+        self.assertFalse(os.path.exists(self.tr_plist))
+        self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
+        result = self.trigger("off")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("already off", result.stdout)
+
+    def test_status(self):
+        out = self.trigger("status").stdout
+        self.assertIn("Listener:  not installed", out)
+        self.assertIn("NTFY_TRIGGER_TOPIC is set", out)
+        self.assertNotIn("rsi-test-topic", out)   # the topic is a secret: never printed by status
+        self.assertEqual(self.trigger("on").returncode, 0)
+        self.write("no_topic", "")
+        out = self.trigger("status").stdout
+        self.assertIn("Listener:  running", out)
+        self.assertIn("missing or invalid", out)
+
+    def test_usage_error(self):
+        self.assertEqual(self.trigger("bogus").returncode, 2)
 
 
 class MenuBarTests(ShellHarness):

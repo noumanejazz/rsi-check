@@ -515,6 +515,16 @@ class BarkTests(unittest.TestCase):
         body = json.loads(self.calls[0].data)
         self.assertEqual((body["level"], body["volume"]), ("critical", 5))
 
+    def test_long_body_is_split_between_blocks_with_numbered_titles(self):
+        n = ra.Notifier(telegram=False, macos=False, bark=True, bark_key=self.KEY)
+        blocks = [f"COIN{i}\n" + "x" * 40 for i in range(80)]
+        n.send("\U0001F4CA Spot snapshot", "\n\n".join(blocks))
+        bodies = [json.loads(r.data) for r in self.calls]
+        self.assertEqual([b["title"] for b in bodies],
+                         [f"\U0001F4CA Spot snapshot ({i}/{len(bodies)})" for i in range(1, len(bodies) + 1)])
+        self.assertGreater(len(bodies), 1)
+        self.assertEqual("\n\n".join(b["body"] for b in bodies), "\n\n".join(blocks))
+
     def test_rejected_push_raises_without_leaking_key(self):
         ra.http_request = lambda req, sleep=None: (
             '{"code":400,"message":"failed to get device token for ' + self.KEY + '"}').encode()
@@ -809,6 +819,308 @@ class TrendTests(unittest.TestCase):
         self.assertFalse(ra.send_daily_trend(self.settings(), FakeNotifier(), now, broken, NO_SLEEP))
         ok = lambda *_: [float(i) for i in range(300)]
         self.assertFalse(ra.send_daily_trend(self.settings(), FakeNotifier(fail=True), now, ok, NO_SLEEP))
+
+
+SNAP_UP = [float(i + 1) for i in range(300)]       # RSI 100, above EMA 200
+
+
+def _no_changes(symbols, window):
+    raise ra.FetchError("ticker down")
+
+
+class SnapshotTests(unittest.TestCase):
+    def settings(self, *symbols, ema=200):
+        watches = tuple(watch(symbol=s) for s in (symbols or ("BTCUSDT", "ETHUSDT")))
+        return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=True, notify_bark=True,
+                           notify_ntfy=False, notify_telegram=False, notify_macos=False, trend_ema=ema)
+
+    def now(self):
+        from datetime import datetime
+        return datetime(2026, 12, 20, 15, 42)
+
+    def test_rsi_and_trend_on_30m_1h_4h_match_the_indicators(self):
+        series = {"30m": _walk(1, 400), "1h": _walk(3, 400), "4h": _walk(4, 400)}
+        seen, ticker = [], []
+
+        def fetch(w, _closed):
+            seen.append((w.symbol, w.interval))
+            return series[w.interval]
+
+        def changes(symbols, window):
+            ticker.append((tuple(symbols), window))
+            return {"BTCUSDT": {"1h": 0.5, "4h": -1.25, "1d": 3.0, "7d": -12.0}[window]}
+        s = self.settings("BTCUSDT", "ETHUSDT", "BTCUSDT")   # duplicate symbol is checked once
+        rows, checked, failed = ra.collect_snapshot(s, fetch, NO_SLEEP, changes)
+        self.assertEqual((checked, failed), (2, 0))
+        self.assertEqual(seen, [("BTCUSDT", iv) for iv in ("30m", "1h", "4h")]
+                         + [("ETHUSDT", iv) for iv in ("30m", "1h", "4h")])
+        self.assertEqual(ticker, [(("BTCUSDT", "ETHUSDT"), w) for w in ("1h", "4h", "1d", "7d")])  # 4 calls total
+        btc = rows[0]
+        for (iv, rsi, trend), want in zip(btc.frames, ("30m", "1h", "4h")):
+            self.assertEqual(iv, want)
+            self.assertAlmostEqual(rsi, ra.wilder_rsi(series[want], 14))
+            self.assertEqual(trend, ra.trend_from_closes(series[want], 200))
+        self.assertEqual(btc.price, series["1h"][-1])
+        self.assertAlmostEqual(btc.sort_rsi, ra.wilder_rsi(series["1h"], 14))
+        self.assertEqual(btc.changes, (("1h", 0.5), ("4h", -1.25), ("1d", 3.0), ("7d", -12.0)))
+        # ETH is missing from the ticker answer: its changes come from its 1h candles
+        eth = rows[1]
+        self.assertAlmostEqual(dict(eth.changes)["4h"], (series["1h"][-1] / series["1h"][-5] - 1) * 100)
+        self.assertAlmostEqual(dict(eth.changes)["7d"], (series["1h"][-1] / series["1h"][-169] - 1) * 100)
+
+    def test_candle_change_fallback(self):
+        hourly = [100.0] * 200 + [80.0] + [90.0] * 23 + [100.0]
+        self.assertAlmostEqual(ra.change_minutes(hourly, "1h", 60), 100 / 90 * 100 - 100)
+        self.assertAlmostEqual(ra.change_minutes(hourly, "1h", 1440), 25.0)
+        self.assertIsNone(ra.change_minutes(hourly, "4h", 60))       # window shorter than a candle
+        self.assertIsNone(ra.change_minutes(hourly[:10], "1h", 1440))  # too little history
+        self.assertIsNone(ra.change_minutes(hourly, "1w", 10080))
+
+    def test_rolling_ticker_parsing(self):
+        raw = json.dumps([{"symbol": "BTCUSDT", "openPrice": "100.0", "lastPrice": "103.0"},
+                          {"symbol": "ZERO", "openPrice": "0", "lastPrice": "1"}]).encode()
+        self.assertEqual(set(ra.parse_rolling_changes(raw)), {"BTCUSDT"})
+        self.assertAlmostEqual(ra.parse_rolling_changes(raw)["BTCUSDT"], 3.0)
+        for bad in (b'{"code":-1121,"msg":"Invalid symbol."}', b"nope", b'[{"symbol": "X"}]'):
+            with self.assertRaises(ra.FetchError):
+                ra.parse_rolling_changes(bad)
+
+    def test_rolling_ticker_request(self):
+        urls = []
+
+        def fake(req, sleep=None):
+            urls.append(req.full_url)
+            return b'[{"symbol": "BTCUSDT", "openPrice": "50", "lastPrice": "51"}]'
+        with mock.patch.object(ra, "http_request", fake):
+            self.assertAlmostEqual(ra.fetch_rolling_changes(["BTCUSDT", "ETHUSDT"], "7d")["BTCUSDT"], 2.0)
+        self.assertEqual(urls, ["https://api.binance.com/api/v3/ticker?symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D"
+                                "&windowSize=7d&type=MINI"])
+
+    def test_intervals_follow_the_settings_without_duplicates(self):
+        s = self.settings()
+        self.assertEqual(ra.snapshot_intervals(watch(interval="4h"), s), ["30m", "4h"])
+        self.assertEqual(ra.snapshot_intervals(watch(interval="15m"), s), ["15m", "30m", "4h"])
+        s = dataclasses.replace(s, leading_rsi_interval="5m", trend_interval="1d")
+        self.assertEqual(ra.snapshot_intervals(watch(), s), ["5m", "1h", "1d"])
+
+    def test_coin_override_period_is_used(self):
+        s = dataclasses.replace(self.settings(), watches=(watch(symbol="SOLUSDT", period=18),))
+        rows, _, _ = ra.collect_snapshot(s, lambda *_: _walk(5, 400), NO_SLEEP, _no_changes)
+        self.assertAlmostEqual(rows[0].frames[1][1], ra.wilder_rsi(_walk(5, 400), 18))
+
+    def test_failed_interval_shows_na_and_all_failed_counts_as_failed(self):
+        def fetch(w, _closed):
+            if w.symbol == "ETHUSDT" or w.interval == "4h":
+                raise ra.FetchError("down")
+            return SNAP_UP
+        rows, checked, failed = ra.collect_snapshot(self.settings(), fetch, NO_SLEEP, _no_changes)
+        self.assertEqual((checked, failed, len(rows)), (2, 1, 1))
+        self.assertEqual(rows[0].frames[2], ("4h", None, None))
+        body = ra.build_snapshot_message(rows, checked, failed, None, self.now())[1]
+        self.assertIn("30m 100.00\U0001F4C8 │ 1h 100.00\U0001F4C8 │ 4h n/a❔", body)
+        self.assertIn("❔ 1 coin(s) could not be checked", body)
+
+    def test_own_interval_failure_keeps_the_coin_without_price(self):
+        def fetch(w, _closed):
+            if w.interval == "1h":
+                raise ra.FetchError("down")
+            return SNAP_UP
+        rows, _, failed = ra.collect_snapshot(self.settings("BTCUSDT"), fetch, NO_SLEEP, _no_changes)
+        self.assertEqual(failed, 0)
+        self.assertEqual((rows[0].price, rows[0].sort_rsi, rows[0].divergence), (None, None, False))
+        self.assertEqual(rows[0].changes, (("1h", None), ("4h", None), ("1d", None), ("7d", None)))
+        lines = ra.build_snapshot_message(rows, 1, 0)[1].split("\n\n")[0].splitlines()
+        self.assertEqual(lines[0], "BTCUSDT")
+        self.assertEqual(lines[2], "1h n/a │ 4h n/a │ 1d n/a │ 7d n/a")
+
+    def test_bullish_divergence_is_flagged_from_the_1h_candles(self):
+        div = ra.Closes(DIV_CLOSES, DIV_LOWS)
+        self.assertIsNotNone(ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, 5))
+
+        def fetch(w, _closed):
+            if w.interval == "1h":
+                return div if w.symbol == "BTCUSDT" else ra.Closes(SNAP_UP, SNAP_UP)   # no swing lows
+            return SNAP_UP
+        rows, _, _ = ra.collect_snapshot(self.settings(), fetch, NO_SLEEP, _no_changes)
+        self.assertEqual({r.symbol: r.divergence for r in rows}, {"BTCUSDT": True, "ETHUSDT": False})
+
+    def test_message_layout(self):
+        R = ra.SnapshotRow
+        frames = lambda a, b, c: (("30m", a, ra.UPTREND), ("1h", b, ra.DOWNTREND), ("4h", c, None))
+        changes = (("1h", 0.42), ("4h", -1.25), ("1d", 12.4), ("7d", None))
+        rows = [R("ETHUSDT", 1565.74, frames(50.0, 45.02, 38.9), changes, sort_rsi=45.02),
+                R("NEWUSDT", None, frames(None, None, 50.0), changes),
+                R("BTCUSDT", 87650.123, frames(30.0, 28.4, 41.2), changes, divergence=True, sort_rsi=28.4)]
+        fg = ra.FearGreed(25, "Fear", 30, 40)
+        title, body, short = ra.build_snapshot_message(rows, 3, 0, fg, self.now())
+        self.assertEqual(title, "\U0001F4CA Spot snapshot · 3 coins")
+        self.assertEqual(body.split("\n\n"), [
+            "\U0001F61F Market is in Fear (25)\n\U0001F7E2 = bullish divergence",
+            "\U0001F7E2 BTCUSDT - $87,650.12\n"
+            "30m 30.00\U0001F4C8 │ 1h 28.40\U0001F4C9 │ 4h 41.20❔\n"
+            "1h +0.4% │ 4h -1.2% │ 1d +12% │ 7d n/a",
+            "ETHUSDT - $1,565.74\n"
+            "30m 50.00\U0001F4C8 │ 1h 45.02\U0001F4C9 │ 4h 38.90❔\n"
+            "1h +0.4% │ 4h -1.2% │ 1d +12% │ 7d n/a",
+            "NEWUSDT\n"
+            "30m n/a\U0001F4C8 │ 1h n/a\U0001F4C9 │ 4h 50.00❔\n"
+            "1h +0.4% │ 4h -1.2% │ 1d +12% │ 7d n/a",
+            "\U0001F552 3:42 PM"])
+        self.assertEqual(short, "BTCUSDT 28.4, ETHUSDT 45.0, NEWUSDT n/a")
+        # no Fear & Greed and no divergence: no header block at all
+        plain = [dataclasses.replace(r, divergence=False) for r in rows]
+        self.assertTrue(ra.build_snapshot_message(plain, 3, 0, None, self.now())[1].startswith("BTCUSDT - "))
+
+    def test_every_line_fits_a_phone(self):
+        R = ra.SnapshotRow
+        real = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "SUIUSDT", "ADAUSDT", "LINKUSDT", "BNBUSDT", "XRPUSDT",
+                "TRXUSDT", "HYPEUSDT", "XLMUSDT", "LTCUSDT", "AVAXUSDT", "HBARUSDT", "TAOUSDT", "ENAUSDT",
+                "ONDOUSDT", "ICPUSDT", "WLDUSDT", "ARBUSDT", "POLUSDT", "RENDERUSDT", "INJUSDT", "VETUSDT",
+                "SKYUSDT", "JSTUSDT", "DEXEUSDT", "DOTUSDT", "NEARUSDT", "ZECUSDT", "QNTUSDT"]
+        worst = (("30m", 100.0, None), ("1h", 100.0, None), ("4h", 100.0, None))
+        changes = (("1h", -9.99), ("4h", -9.99), ("1d", -999.0), ("7d", 1234.0))
+        rows = [R(sym, 123456.78, worst, changes, divergence=True, sort_rsi=1.0) for sym in real]
+        title, body, _ = ra.build_snapshot_message(rows, len(real), 0, ra.FearGreed(13, "Extreme Fear", 1, 1))
+        for line in body.splitlines():
+            self.assertLessEqual(len(line), 45, line)
+        # too long for one Bark push: split between coins, never inside one
+        chunks = ra._chunk_blocks(body, ra.BARK_MAX_CHARS)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), ra.BARK_MAX_CHARS)
+            for block in chunk.split("\n\n"):
+                self.assertTrue(block.startswith(("\U0001F7E2 ", "\U0001F631", "\U0001F552")), block)
+        self.assertEqual("\n\n".join(chunks), body)
+
+    def test_send_snapshot(self):
+        n = FakeNotifier()
+        fg = lambda: ra.FearGreed(72, "Greed", 70, 60)
+        self.assertTrue(ra.send_snapshot(self.settings(), n, self.now(), lambda *_: SNAP_UP, NO_SLEEP,
+                                         _no_changes, fg))
+        self.assertEqual(n.groups, ["rsi-snapshot"])
+        self.assertIn("2 coins", n.sent[0][0])
+        self.assertTrue(n.sent[0][1].startswith("\U0001F642 Market is in Greed (72)"))
+
+    def test_send_snapshot_failures(self):
+        def broken(*_):
+            raise ra.FetchError("down")
+        n = FakeNotifier()   # every coin failed and no Fear & Greed: still answers the phone, reports failure
+        self.assertFalse(ra.send_snapshot(self.settings(), n, self.now(), broken, NO_SLEEP, broken, broken))
+        self.assertTrue(n.sent[0][1].startswith("No coin could be checked"))
+        self.assertFalse(ra.send_snapshot(self.settings(), FakeNotifier(fail=True), self.now(),
+                                          lambda *_: SNAP_UP, NO_SLEEP, _no_changes, broken))
+
+
+def _ntfy_line(msg_id, sent, text="notify", event="message"):
+    return (json.dumps({"id": msg_id, "time": sent, "event": event, "topic": "t", "message": text}) + "\n").encode()
+
+
+class _Stop(Exception):
+    pass
+
+
+class TriggerTests(unittest.TestCase):
+    def test_topic_validation(self):
+        topic = "rsi-0123456789abcdef"
+        self.assertEqual(ra.trigger_topic({"NTFY_TRIGGER_TOPIC": topic}), ("https://ntfy.sh", topic))
+        self.assertEqual(ra.trigger_topic({"NTFY_TRIGGER_TOPIC": topic, "NTFY_SERVER": "https://n.example/"}),
+                         ("https://n.example", topic))
+        for env in ({}, {"NTFY_TRIGGER_TOPIC": "bad/topic"},
+                    {"NTFY_TRIGGER_TOPIC": topic, "NTFY_TOPIC": topic},
+                    {"NTFY_TRIGGER_TOPIC": topic, "NTFY_SERVER": "http://ntfy.sh"}):
+            with self.assertRaises(ra.ConfigError, msg=env):
+                ra.trigger_topic(env)
+
+    def test_parse_line_and_command(self):
+        msg = ra.parse_trigger_line(_ntfy_line("abc", 1700000000, " Notify \n"))
+        self.assertEqual(msg, ra.TriggerMsg("abc", 1700000000.0, " Notify \n"))
+        self.assertEqual(ra.trigger_command(msg.text), "snapshot")
+        self.assertIsNone(ra.trigger_command("hello"))
+        for line in (_ntfy_line("a", 1, event="open"), _ntfy_line("a", 1, event="keepalive"),
+                     b"not json\n", b"[]\n", b'{"event": "message", "id": 5, "time": 1}\n',
+                     b'{"event": "message", "id": "x", "time": true}\n'):
+            self.assertIsNone(ra.parse_trigger_line(line), line)
+
+    def run_listen(self, streams, start=1000.0):
+        """streams: per connection, a list of lines, or an exception to raise. Clock advances 1 s per line."""
+        clock = [start]
+        urls, sleeps, actions = [], [], []
+        pending = list(streams)
+
+        def open_stream(url):
+            urls.append(url)
+            if not pending:
+                raise _Stop()
+            item = pending.pop(0)
+            if isinstance(item, Exception):
+                raise item
+
+            def gen():
+                for line in item:
+                    clock[0] += 1
+                    yield line
+            return gen()
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+
+        with self.assertRaises(_Stop), self.assertLogs("rsi_alert", "INFO"):
+            ra.listen("https://ntfy.sh", "topic", actions.append, open_stream, sleep, lambda: clock[0])
+        return urls, sleeps, actions
+
+    def test_notify_runs_once_other_words_and_keepalives_do_not(self):
+        urls, _, actions = self.run_listen([[
+            _ntfy_line("o", 1000, event="open"), _ntfy_line("k", 1001, event="keepalive"),
+            _ntfy_line("m1", 1001, "hello"), _ntfy_line("m2", 1002, "NOTIFY")]])
+        self.assertEqual(actions, ["snapshot"])
+        self.assertEqual(urls[0], "https://ntfy.sh/topic/json?since=1000")   # only new messages
+        self.assertEqual(urls[1], "https://ntfy.sh/topic/json?since=m2")     # resumes after the last one
+
+    def test_stale_and_too_frequent_requests_are_ignored(self):
+        _, _, actions = self.run_listen([[
+            _ntfy_line("old", 1000 - 500),            # sent while the Mac slept
+            _ntfy_line("a", 1002), _ntfy_line("b", 1003),   # second one within 30 s
+        ]])
+        self.assertEqual(actions, ["snapshot"])
+        _, _, actions = self.run_listen([[_ntfy_line("a", 1001)], [_ntfy_line("b", 1060)]], start=1000.0)
+        self.assertEqual(actions, ["snapshot"])   # b comes 1 s after a (also across a reconnect): ignored
+        keepalives = [_ntfy_line("k", 0, event="keepalive")] * 40   # 40 s pass
+        _, _, actions = self.run_listen([[_ntfy_line("a", 1001), _ntfy_line("b", 1002)] + keepalives
+                                         + [_ntfy_line("c", 1043)]])
+        self.assertEqual(actions, ["snapshot", "snapshot"])   # a and c; b was inside the 30 s gap
+
+    def test_failed_action_does_not_stop_the_listener(self):
+        calls = []
+
+        def boom(action):
+            calls.append(action)
+            raise RuntimeError("bark down")
+        clock = [1000.0]
+        lines = [_ntfy_line("a", 1000), _ntfy_line("k", 0, event="keepalive")]
+        pending = [lines]
+
+        def open_stream(url):
+            if not pending:
+                raise _Stop()
+            return iter(pending.pop(0))
+        with self.assertRaises(_Stop), self.assertLogs("rsi_alert", "INFO") as logs:
+            ra.listen("https://ntfy.sh", "topic", boom, open_stream, lambda s: None, lambda: clock[0])
+        self.assertEqual(calls, ["snapshot"])
+        self.assertTrue(any("failed" in line for line in logs.output))
+
+    def test_reconnect_backoff_grows_and_resets_and_hides_the_topic(self):
+        err = OSError("timed out for topic")
+        _, sleeps, _ = self.run_listen([err, err, err, err, err, [_ntfy_line("o", 0, event="open")], err])
+        self.assertEqual(sleeps, [5, 10, 20, 40, 60, 5, 10])
+        with self.assertRaises(_Stop), self.assertLogs("rsi_alert", "INFO") as logs:
+            pending = [err]
+
+            def open_stream(url):
+                if not pending:
+                    raise _Stop()
+                raise pending.pop()
+            ra.listen("https://ntfy.sh", "topic", lambda a: None, open_stream, lambda s: None, lambda: 1.0)
+        self.assertTrue(any("timed out for ***" in line for line in logs.output))
 
 
 class ChunkTests(unittest.TestCase):
@@ -1159,6 +1471,9 @@ class MainFlowTests(unittest.TestCase):
         if url.endswith("/push"):
             self.pushes.append(json.loads(req.data))
             return b'{"code": 200, "message": "success"}'
+        if "/api/v3/ticker?" in url:
+            return json.dumps([{"symbol": "BTCUSDT", "openPrice": "100", "lastPrice": "101"},
+                               {"symbol": "ETHUSDT", "openPrice": "100", "lastPrice": "98"}]).encode()
         if url == ra.FEAR_GREED_URL:
             return FNG_PAYLOAD
         raise AssertionError(f"unexpected request: {url}")
@@ -1327,6 +1642,44 @@ class MainFlowTests(unittest.TestCase):
     def test_trend_now_sends_the_list(self):
         code, kinds = self.run_main(2026, 12, 19, 5, 0, "--trend-now")
         self.assertEqual((code, kinds), (0, ["trend"]))
+
+    def test_snapshot_now_sends_every_coin_and_saves_nothing(self):
+        code, _ = self.run_main(2026, 12, 19, 5, 0, "--snapshot-now")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.pushes), 1)
+        push = self.pushes[0]
+        self.assertEqual(push["group"], "rsi-snapshot")
+        self.assertEqual(push["title"], "\U0001F4CA Spot snapshot \u00B7 2 coins")
+        self.assertTrue(push["body"].startswith("\U0001F631 Market is in Extreme Fear (13)"))
+        self.assertIn("1h +1.0% \u2502 4h +1.0% \u2502 1d +1.0% \u2502 7d +1.0%", push["body"])   # BTC, from the ticker
+        self.assertIn("1h -2.0% \u2502 4h -2.0%", push["body"])                                       # ETH
+        self.assertFalse((self.tmp / "state.json").exists())
+
+    def test_trigger_url_and_listen_need_the_topic(self):
+        import os
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"NTFY_TRIGGER_TOPIC": "rsi-0123456789abcdef"}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(self.mod.main(["--trigger-url"]), 0)
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], "https://ntfy.sh/rsi-0123456789abcdef")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(["--trigger-url"]), 2)
+            self.assertEqual(self.mod.main(["--listen"]), 2)   # exits at once instead of running forever
+
+    def test_listen_starts_the_listener_with_the_topic(self):
+        import os
+        (self.tmp / "config.json").write_text(json.dumps(self.config))
+        seen = []
+        with mock.patch.dict(os.environ, {"NTFY_TRIGGER_TOPIC": "rsi-0123456789abcdef"}), \
+                mock.patch.object(self.mod, "listen", lambda *a: seen.append(a[:3])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(["--listen"]), 0)
+        self.assertEqual(seen, [("https://ntfy.sh", "rsi-0123456789abcdef", self.mod.run_trigger_action)])
+        self.assertTrue(any(getattr(h, "baseFilename", "").endswith("trigger.log") for h in self.mod.log.handlers))
+        self.pushes.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mod.run_trigger_action("snapshot")   # what each "notify" runs: fresh config, one push
+        self.assertEqual([p["group"] for p in self.pushes], ["rsi-snapshot"])
 
     def test_old_state_format_does_not_break_the_new_code(self):
         # state.json written by the previous version: last_sent date, no level keys

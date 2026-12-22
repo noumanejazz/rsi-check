@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gzip
 import http.client
 import json
 import logging
@@ -63,6 +64,7 @@ MAX_ATTEMPTS = 3
 MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
 MAX_ALERTS_PER_ENTRY = 100  # other.alerts_per_entry upper bound (0 = no limit)
+TOP_COINS_MAX = 300         # top_coins.total upper bound; also how many ranked pairs are kept
 USER_AGENT = "rsi-alert/1.0"
 
 # Crypto Fear & Greed Index (alternative.me, free, no key). Newest first; 8 days = today, yesterday, a week ago.
@@ -141,6 +143,11 @@ class Settings:
     fear_greed_every_days: int = 1  # 1 = every day ... 7 = once a week
     fear_greed_start: date = date(2026, 1, 1)  # first day; every_days counts from here
     alerts_per_entry: int = 3  # pushes per coin while a condition holds (0 = no limit); once mode = 1
+    top_coins_enabled: bool = False  # add the most traded Binance USDT pairs up to top_coins_total
+    top_coins_total: int = 100       # coins checked in all, the configured ones included
+    top_coins_exclude: frozenset = frozenset()  # symbols never auto-added
+    top_coin_template: Optional[Watch] = None   # rsi defaults for an auto-added coin (symbol replaced)
+    top_coin_overrides: Tuple[Watch, ...] = ()  # coin_overrides for coins that are not in `coins`
 
     @property
     def max_alerts_per_entry(self) -> int:
@@ -290,6 +297,7 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
+    "top_coins": {"enabled": "top_coins_enabled", "total": "top_coins_total", "exclude": "top_coins_exclude"},
     "other": {"alert_once_per_entry": "alert_once_per_entry", "alerts_per_entry": "alerts_per_entry",
               "use_closed_candle": "use_closed_candle"},
 }
@@ -375,8 +383,28 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         merged = {**defaults, **overrides.get(symbol, {}), "symbol": symbol}
         watches.append(_parse_watch(merged, f"coins[{i}] {symbol}"))
 
-    for symbol in sorted(set(overrides) - seen_symbols):
-        log.warning("coin_overrides.%s ignored: %s is not in coins", symbol, symbol)
+    top_enabled = _get_bool(data, "top_coins_enabled", False, name("top_coins_enabled"))
+    top_total = data.get("top_coins_total", 100)
+    if isinstance(top_total, bool) or not isinstance(top_total, int) or not 1 <= top_total <= TOP_COINS_MAX:
+        raise ConfigError(f"{name('top_coins_total')} must be a whole number 1..{TOP_COINS_MAX} (got {top_total!r})")
+    raw_exclude = data.get("top_coins_exclude", [])
+    if not isinstance(raw_exclude, list) or not all(isinstance(x, str) and x.strip().isalnum() for x in raw_exclude):
+        raise ConfigError(f'{name("top_coins_exclude")} must be a list of symbols, e.g. ["PEPEUSDT"] '
+                          f"(got {raw_exclude!r})")
+    template: Optional[Watch] = None
+    top_overrides: List[Watch] = []
+    extra = sorted(set(overrides) - seen_symbols)
+    if top_enabled:
+        template = _parse_watch({**defaults, "symbol": "TOPCOIN"}, "rsi defaults for top_coins")
+        if template.market != "spot":
+            raise ConfigError(f'{name("top_coins_enabled")} needs rsi.market "spot" (Binance spot volume ranking)')
+        top_overrides = [_parse_watch({**defaults, **overrides[sym], "symbol": sym}, f"coin_overrides.{sym}")
+                         for sym in extra]
+    for symbol in extra:
+        if top_enabled:
+            log.info("coin_overrides.%s applies only while top_coins adds %s", symbol, symbol)
+        else:
+            log.warning("coin_overrides.%s ignored: %s is not in coins", symbol, symbol)
 
     notify = data.get("notify", {})
     if not isinstance(notify, dict):
@@ -424,6 +452,11 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         fear_greed_every_days=_get_every_days(data, name("fear_greed_every_days")),
         fear_greed_start=_get_date(data, "fear_greed_start_date", date(2026, 1, 1), name("fear_greed_start_date")),
         alerts_per_entry=per_entry,
+        top_coins_enabled=top_enabled,
+        top_coins_total=top_total,
+        top_coins_exclude=frozenset(x.strip().upper() for x in raw_exclude),
+        top_coin_template=template,
+        top_coin_overrides=tuple(top_overrides),
     )
 
 
@@ -532,6 +565,147 @@ def fetch_closes(watch: Watch, closed_only: bool) -> Closes:
         except FetchError as exc:
             errors.append(f"{urllib.parse.urlparse(base).netloc}: {exc}")
     raise FetchError("; ".join(errors))
+
+
+EXCHANGE_INFO_ENDPOINTS = (
+    "https://api.binance.com/api/v3/exchangeInfo",
+    "https://data-api.binance.vision/api/v3/exchangeInfo",  # public-data mirror, fallback
+)
+TICKER_24H_ENDPOINTS = (
+    "https://api.binance.com/api/v3/ticker/24hr",
+    "https://data-api.binance.vision/api/v3/ticker/24hr",
+)
+TOP_COINS_KEY = "__top_coins__"   # state.json: {"symbols": [...], "fetched_at": unix seconds}
+TOP_COINS_REFRESH_S = 3600        # the Mac re-ranks once an hour; GitHub (no state) on every run
+# Never auto-added: they are not crypto worth an RSI alert (stablecoins are caught by "USD" in the name too).
+NOT_CRYPTO_BASES = frozenset({
+    "U", "DAI", "FRAX", "EUR", "EURI", "AEUR",   # stablecoins and fiat without "USD" in the name
+    "XAUT", "PAXG",                              # gold
+    "WBTC", "WBETH", "BETH", "BNSOL",            # wrapped / staked copies of BTC, ETH, SOL
+})
+# Binance's tokenized stocks and ETFs (NVDAB, TSLAB, QQQB ...) all end in "B" and share this trading group;
+# no crypto pair is in it (checked 2026-12-23). top_coins.exclude catches anything that still slips through.
+STOCK_TOKEN_GROUP = "TRD_GRP_261"
+_TOP_SYMBOL_RE = re.compile(r"[A-Z0-9]+USDT")
+
+
+def _binance_json(endpoints: Sequence[str], query: str) -> Any:
+    """GET a Binance JSON endpoint (gzip asked for: exchangeInfo is 6 MB plain, ~120 KB gzipped)."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        endpoints = tuple(endpoints)[::-1]  # US runners get HTTP 451 from api.binance.com
+    errors = []
+    for base in endpoints:
+        req = urllib.request.Request(f"{base}?{query}",
+                                     headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
+        host = urllib.parse.urlparse(base).netloc
+        try:
+            raw = http_request(req)
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return json.loads(raw)
+        except FetchError as exc:
+            errors.append(f"{host}: {exc}")
+        except (OSError, EOFError, ValueError) as exc:  # broken gzip or JSON
+            errors.append(f"{host}: bad response: {exc}")
+    raise FetchError("; ".join(errors))
+
+
+def parse_top_coins(info: Any, tickers: Any) -> List[str]:
+    """Binance spot USDT pairs trading now, most 24h quote volume first, without stablecoins, fiat, gold,
+    wrapped or staked copies and tokenized stocks. Raises FetchError on an unexpected shape."""
+    if not isinstance(info, dict) or not isinstance(info.get("symbols"), list) or not isinstance(tickers, list):
+        raise FetchError("unexpected exchangeInfo / ticker response")
+    allowed = set()
+    for pair in info["symbols"]:
+        if not isinstance(pair, dict):
+            continue
+        symbol, base = pair.get("symbol"), pair.get("baseAsset")
+        if (pair.get("status") != "TRADING" or pair.get("quoteAsset") != "USDT" or not isinstance(symbol, str)
+                or not isinstance(base, str) or symbol != base + "USDT" or not _TOP_SYMBOL_RE.fullmatch(symbol)
+                or pair.get("isSpotTradingAllowed") is False):
+            continue
+        if "USD" in base or base in NOT_CRYPTO_BASES:
+            continue
+        groups = {g for perm in pair.get("permissionSets") or () if isinstance(perm, list) for g in perm}
+        if base.endswith("B") and STOCK_TOKEN_GROUP in groups:
+            continue
+        allowed.add(symbol)
+    ranked = []
+    for ticker in tickers:
+        if not isinstance(ticker, dict) or ticker.get("symbol") not in allowed:
+            continue
+        try:
+            volume = float(ticker.get("quoteVolume"))
+        except (TypeError, ValueError):
+            continue
+        if volume > 0:
+            ranked.append((volume, ticker["symbol"]))
+    if not ranked:
+        raise FetchError("no USDT pair found in the Binance response")
+    ranked.sort(key=lambda vs: (-vs[0], vs[1]))
+    return [symbol for _, symbol in ranked[:TOP_COINS_MAX]]
+
+
+def fetch_top_coins() -> List[str]:
+    """Two calls (weight 20 + 80): which pairs trade, and every pair's 24h volume."""
+    info = _binance_json(EXCHANGE_INFO_ENDPOINTS, "permissions=SPOT&symbolStatus=TRADING")
+    tickers = _binance_json(TICKER_24H_ENDPOINTS, "type=MINI")
+    return parse_top_coins(info, tickers)
+
+
+def top_coin_symbols(meta: Dict[str, Any], now_ts: float, fetch: Callable[[], List[str]] = fetch_top_coins
+                     ) -> Tuple[List[str], Optional[Dict[str, Any]], bool]:
+    """Ranked symbols from state.json while under an hour old, else freshly fetched.
+    Returns (symbols, new state entry or None, failed): on a failed fetch the saved list is used, and
+    `failed` is True only when there is none (that run checks only the configured coins)."""
+    cached = meta.get(TOP_COINS_KEY) or {}
+    symbols = cached.get("symbols") if isinstance(cached, dict) else None
+    fetched_at = cached.get("fetched_at") if isinstance(cached, dict) else None
+    valid = isinstance(symbols, list) and all(isinstance(x, str) for x in symbols)
+    if valid and isinstance(fetched_at, (int, float)) and 0 <= now_ts - fetched_at < TOP_COINS_REFRESH_S:
+        return list(symbols), None, False
+    try:
+        fresh = fetch()
+    except FetchError as exc:
+        if valid:
+            log.warning("top coins: %s; using the saved list", exc)
+            return list(symbols), None, False
+        log.error("top coins unavailable, checking only the coins in config.json: %s", exc)
+        return [], None, True
+    return fresh, {"symbols": fresh, "fetched_at": int(now_ts)}, False
+
+
+def expand_watches(settings: Settings, ranked: Sequence[str]) -> Settings:
+    """The configured coins first, then the most traded pairs not yet in the list, up to top_coins.total.
+    An auto-added coin uses the rsi defaults, or its coin_overrides entry."""
+    if not settings.top_coins_enabled or settings.top_coin_template is None:
+        return settings
+    have = {w.symbol for w in settings.watches}
+    overrides = {w.symbol: w for w in settings.top_coin_overrides}
+    room = settings.top_coins_total - len(settings.watches)
+    added: List[Watch] = []
+    for symbol in ranked:
+        if len(added) >= room:
+            break
+        if symbol in have or symbol in settings.top_coins_exclude:
+            continue
+        added.append(overrides.get(symbol) or replace(settings.top_coin_template, symbol=symbol))
+        have.add(symbol)
+    log.info("top coins: %d from config.json + %d most traded = %d", len(settings.watches), len(added),
+             len(settings.watches) + len(added))
+    return replace(settings, watches=settings.watches + tuple(added))
+
+
+def with_top_coins(settings: Settings, meta: Dict[str, Any], now_ts: Optional[float] = None,
+                   fetch: Callable[[], List[str]] = fetch_top_coins) -> Tuple[Settings, int]:
+    """settings with the top coins added (when top_coins.enabled); stores a fresh ranking in `meta`.
+    Returns (settings, failures)."""
+    if not settings.top_coins_enabled:
+        return settings, 0
+    ranked, entry, failed = top_coin_symbols(meta, time.time() if now_ts is None else now_ts, fetch)
+    if entry is not None:
+        meta[TOP_COINS_KEY] = entry
+    return expand_watches(settings, ranked), int(failed)
 
 
 @dataclass(frozen=True)
@@ -644,12 +818,24 @@ def get_trend(
     watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
 ) -> Optional[str]:
     """Price vs EMA on the trend timeframe. None if it can't be determined (logged, never fatal)."""
+    return fetch_trend(watch, settings, fetch)[0]
+
+
+def fetch_trend(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+                ) -> Tuple[Optional[str], bool]:
+    """(trend, failed). (None, False) is a coin too new for the EMA (fewer than trend_ema candles): unknown,
+    but not an error, since top_coins often adds fresh listings. (None, True) is a failed fetch."""
     trend_watch = replace(watch, interval=settings.trend_interval)
     try:
-        return trend_from_closes(fetch(trend_watch, settings.use_closed_candle), settings.trend_ema)
-    except (FetchError, ValueError) as exc:  # e.g. newly listed coin with < 200 candles
+        closes = fetch(trend_watch, settings.use_closed_candle)
+    except FetchError as exc:
         log.warning("%s trend unavailable: %s", watch.symbol, exc)
-        return None
+        return None, True
+    try:
+        return trend_from_closes(closes, settings.trend_ema), False
+    except ValueError as exc:  # newly listed coin with < trend_ema candles
+        log.info("%s trend unknown, too new: %s", watch.symbol, exc)
+        return None, False
 
 
 _INTERVAL_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240,
@@ -1542,10 +1728,10 @@ def collect_uptrend(settings: Settings, fetch: Callable[[Watch, bool], List[floa
         symbols_seen.add(watch.symbol)
         if i:
             sleep(REQUEST_GAP_S)
-        trend = get_trend(watch, settings, fetch)
+        trend, fetch_failed = fetch_trend(watch, settings, fetch)
         log.info("%-12s trend (%s EMA %d): %s", watch.symbol, settings.trend_interval, settings.trend_ema,
                  {UPTREND: "UP", DOWNTREND: "down"}.get(trend, "unknown"))
-        if trend is None:
+        if fetch_failed:
             failed += 1
         elif trend == UPTREND:
             sleep(REQUEST_GAP_S)  # second klines call for this coin
@@ -2125,7 +2311,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 Notifier.from_settings(settings, env)
             except ConfigError as exc:
                 log.warning("notifications not ready (fine for a dry run): %s", exc)
-            _, failures = run_check(settings, None, load_state())
+            state = load_state()
+            settings, failures = with_top_coins(settings, state)  # nothing saved in a dry run
+            _, check_failures = run_check(settings, None, state)
+            failures += check_failures
             if settings.daily_trend_enabled:
                 uptrend, checked, failed = collect_uptrend(settings)
                 times = ", ".join(f"{h:02d}:{m:02d}" for h, m in settings.daily_trend_times)
@@ -2160,7 +2349,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return EXIT_PARTIAL_FAILURE
 
     if args.trend_now:
-        return EXIT_OK if send_daily_trend(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
+        settings, top_failed = with_top_coins(settings, load_state())
+        sent = send_daily_trend(settings, notifier, datetime.now())
+        return EXIT_OK if sent and not top_failed else EXIT_PARTIAL_FAILURE
 
     if args.snapshot_now:
         return EXIT_OK if send_snapshot(settings, notifier, datetime.now()) else EXIT_PARTIAL_FAILURE
@@ -2178,15 +2369,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log.error("battery alert failed: %s", exc)
             return EXIT_PARTIAL_FAILURE
 
+    state = load_state()
+    meta = {k: v for k, v in state.items() if k.startswith("__")}
+    settings, top_failed = with_top_coins(settings, meta)
     active_keys = {w.key for w in settings.watches}
     if settings.level_enabled:
         active_keys |= {level_state_key(w, settings) for w in settings.watches}
     if settings.divergence_enabled:
         active_keys |= {divergence_state_key(w) for w in settings.watches}
-    state = load_state()
-    meta = {k: v for k, v in state.items() if k.startswith("__")}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     new_state, failures = run_check(settings, notifier, state)
+    failures += top_failed
 
     now = datetime.now()
     slot = None if args.no_daily else due_trend_slot(settings, meta, now)

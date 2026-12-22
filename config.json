@@ -13,10 +13,20 @@
     "QNTUSDT"
   ],
 
+  // ─── Top coins: also check the most traded Binance pairs ────────────────
+  // Your coins above first, then the highest 24h-volume Binance spot USDT pairs until "total" is reached.
+  // Skipped automatically: stablecoins, euro, gold, wrapped/staked BTC/ETH/SOL and tokenized stocks.
+  // Re-ranked once an hour. The iPhone Spot snapshot keeps to the coins above.
+  "top_coins": {
+    "enabled": true,          // true = check these extra coins in every alert and the trend list
+    "total": 100,              // coins checked in all, yours included (1..300)
+    "exclude": []              // never add these, e.g. ["PEPEUSDT", "MEMEUSDT"]
+  },
+
   // ─── Alerts: what gets sent, and where ─────────────────────────────────
   "alerts": {
     "range": true,             // RSI range push (settings in rsi_range)
-    "level": true,             // RSI level push, uptrend coins only (settings in rsi_level)
+    "level": false,             // RSI level push, uptrend coins only (settings in rsi_level)
     "divergence": true,        // bullish divergence push (settings in divergence)
     "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
     "fear_greed": true,        // crypto Fear & Greed Index push (settings in fear_greed)
@@ -34,8 +44,8 @@
   // ─── RSI range ──────────────────────────────────────────────────────────
   // Push while RSI is between rsi_low and rsi_high (both included).
   "rsi_range": {
-    "rsi_low": 22,
-    "rsi_high": 31
+    "rsi_low": 27,
+    "rsi_high": 42
   },
 
   // Different interval / period / rsi_low / rsi_high / market for specific coins,
@@ -87,7 +97,7 @@
 
   // ─── Other ──────────────────────────────────────────────────────────────
   "other": {
-    "alerts_per_entry": 3,          // pushes per coin while it stays in range / at level / in a divergence,
+    "alerts_per_entry": 2,          // pushes per coin while it stays in range / at level / in a divergence,
                                     // then quiet until it leaves and comes back. 0 = every run (Mac only:
                                     // GitHub keeps no state, so there it pushes every run anyway)
     "alert_once_per_entry": false,  // true = only 1 push per entry (overrides alerts_per_entry)

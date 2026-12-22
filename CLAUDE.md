@@ -162,7 +162,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (149 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (157 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (54 tests, incl. menubar.sh, trigger.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -188,7 +188,16 @@ Top to bottom:
    week_ago). `parse_klines()` returns `Closes`, a `list` of close prices that also carries `.lows`
    and `.forming` (last candle still open). It drops the forming candle when `use_closed_candle`.
    `fetch_closes()` (endpoint fallback list per market, 1000 candles). Fake fetches in tests may return a
-   plain list; the divergence code then uses the closes as lows.
+   plain list; the divergence code then uses the closes as lows. Top coins: `fetch_top_coins()` = `exchangeInfo`
+   (`permissions=SPOT&symbolStatus=TRADING`, weight 20, 6 MB plain so `_binance_json()` asks for gzip) + `ticker/24hr`
+   (`type=MINI`, weight 80); `parse_top_coins()` keeps TRADING `<A-Z0-9>USDT` pairs, drops bases containing `USD`,
+   `NOT_CRYPTO_BASES` and tokenized stocks (base ends in `B` AND `STOCK_TOKEN_GROUP` `TRD_GRP_261` in `permissionSets`:
+   Binance has no stock flag; on 2026-12-23 that group held exactly the 128 stock/ETF tokens and no crypto, so
+   recheck if stocks show up), sorts by `quoteVolume`, keeps 300. `top_coin_symbols()` caches it in state key
+   `__top_coins__` for `TOP_COINS_REFRESH_S` (1 h), falls back to the saved list on failure (no saved list = 1 failure,
+   configured coins only). `expand_watches()` appends `top_coin_template` (rsi defaults) or the `top_coin_overrides`
+   entry per symbol, skipping `coins` and `top_coins_exclude`. `with_top_coins()` is applied in `main()` to the normal
+   run, `--dry-run` and `--trend-now`, never to `--snapshot-now` / the iPhone trigger.
 4. **Indicators**: `rsi_series()` (Wilder RSI at every candle, `None` for the first `period`) and
    `wilder_rsi()` (its last value), `ema()`, `trend_from_closes()`, `own_trend()` (trend on the coin's own
    closes with `trend_ema`, no extra call, `None` if too few candles), `get_trend()` (fetches the coin on
@@ -263,6 +272,7 @@ commented in `config.json`.
 | Section.key | Flat key | Notes |
 |---|---|---|
 | `coins` | `coins` | symbol strings, case-insensitive, duplicates ignored |
+| `top_coins.enabled` / `.total` / `.exclude` | `top_coins_enabled` (default false) / `top_coins_total` (1..300, default 100) / `top_coins_exclude` (symbols) | add the most traded Binance spot USDT pairs after `coins` up to `total`; needs `rsi.market` spot; owner's choice: ranked by Binance 24h quote volume (not market cap), USDT pairs only, snapshot keeps to `coins` |
 | `alerts.range` / `.level` / `.divergence` / `.daily_trend_list` | `range_alert` (default true) / `level_alert` / `divergence_alert` / `daily_trend_alert` (default false) | on/off per push |
 | `alerts.notify` | `notify` | `bark`, `ntfy`, `telegram`, `macos` booleans; at least one true |
 | `rsi.market` / `.interval` / `.period` | `market` / `interval` / `period` | defaults for every coin (`spot`, RSI length) |

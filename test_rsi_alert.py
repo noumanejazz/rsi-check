@@ -408,6 +408,28 @@ class ConfigTests(unittest.TestCase):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "alert_once_per_entry": True})
         self.assertFalse(s.repeat_alerts)
 
+    def test_top_coins_config(self):
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
+        self.assertEqual((s.top_coins_enabled, s.top_coin_template), (False, None))
+        cfg = {**self.BASE, "coins": ["BTCUSDT"], "period": 18,
+               "top_coins": {"enabled": True, "total": 50, "exclude": ["pepeusdt"]},
+               "coin_overrides": {"SOLUSDT": {"interval": "4h"}}}
+        with self.assertLogs("rsi_alert", "INFO") as logs:
+            s = self.load(cfg)
+        self.assertEqual((s.top_coins_total, s.top_coins_exclude), (50, frozenset({"PEPEUSDT"})))
+        self.assertEqual((s.top_coin_template.interval, s.top_coin_template.period, s.top_coin_template.high),
+                         ("1h", 18, 30))
+        self.assertEqual([(w.symbol, w.interval, w.period) for w in s.top_coin_overrides], [("SOLUSDT", "4h", 18)])
+        self.assertTrue(any("applies only while top_coins adds SOLUSDT" in x for x in logs.output))
+        for bad in ({"total": 0}, {"total": 301}, {"total": "100"}, {"enabled": "true"}, {"exclude": "PEPE"},
+                    {"exclude": ["BTC/USDT"]}, {"nope": 1}):
+            with self.assertRaises(ra.ConfigError, msg=bad) as cm:
+                self.load({**self.BASE, "coins": ["BTCUSDT"], "top_coins": {"enabled": True, **bad}})
+            self.assertIn("top_coins", str(cm.exception))
+        with self.assertRaises(ra.ConfigError) as cm:
+            self.load({**self.BASE, "coins": ["BTCUSDT"], "market": "futures", "top_coins": {"enabled": True}})
+        self.assertIn('needs rsi.market "spot"', str(cm.exception))
+
     def test_alerts_per_entry(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
         self.assertEqual((s.alerts_per_entry, s.max_alerts_per_entry), (3, 3))
@@ -864,6 +886,16 @@ class TrendTests(unittest.TestCase):
         # per coin: trend call on trend_interval, then RSI call on the watch interval
         self.assertEqual(seen, ["4h", s.watches[0].interval, "4h", s.watches[1].interval])
 
+    def test_too_new_coin_is_unknown_but_not_a_failure(self):
+        def fetch(w, _closed):
+            if w.symbol == "ETHUSDT":
+                return [float(i) for i in range(50)]   # listed recently: fewer candles than trend_ema
+            raise ra.FetchError("down")
+        with self.assertLogs("rsi_alert", "INFO") as logs:
+            uptrend, checked, failed = ra.collect_uptrend(self.settings(), fetch, NO_SLEEP)
+        self.assertEqual((uptrend, checked, failed), ([], 2, 1))   # only BTC's failed fetch counts
+        self.assertTrue(any("ETHUSDT trend unknown, too new" in x for x in logs.output))
+
     def test_daily_trend_rsi_failure_keeps_coin(self):
         from datetime import datetime
 
@@ -1249,6 +1281,108 @@ class TriggerTests(unittest.TestCase):
             self.assertIsNone(ra._failure_notifier({}))
 
 
+def _pair(symbol, base, quote="USDT", status="TRADING", groups=("SPOT",)):
+    return {"symbol": symbol, "baseAsset": base, "quoteAsset": quote, "status": status,
+            "isSpotTradingAllowed": True, "permissions": [], "permissionSets": [list(groups)]}
+
+
+TOP_INFO = {"symbols": [
+    _pair("BTCUSDT", "BTC"), _pair("ETHUSDT", "ETH"), _pair("SOLUSDT", "SOL"),
+    _pair("BNBUSDT", "BNB", groups=("SPOT", "TRD_GRP_015")),       # ends in B but crypto
+    _pair("NVDABUSDT", "NVDAB", groups=("SPOT", "TRD_GRP_261")),   # tokenized stock
+    _pair("USDCUSDT", "USDC"), _pair("RLUSDUSDT", "RLUSD"), _pair("UUSDT", "U"),   # stablecoins
+    _pair("PAXGUSDT", "PAXG"), _pair("WBTCUSDT", "WBTC"),         # gold, wrapped
+    _pair("OLDUSDT", "OLD", status="BREAK"),                       # delisted
+    _pair("SOLUSDC", "SOL", quote="USDC"), _pair("ETHBTC", "ETH", quote="BTC"),   # other quotes
+    _pair("\u5e01\u5b89USDT", "\u5e01\u5b89"),                          # not A-Z0-9
+    _pair("ZEROUSDT", "ZERO"), _pair("DOGEUSDT", "DOGE"),
+]}
+TOP_TICKERS = [{"symbol": sym, "quoteVolume": vol} for sym, vol in (
+    ("USDCUSDT", "9e9"), ("BTCUSDT", "5e9"), ("ETHUSDT", "3e9"), ("NVDABUSDT", "2e9"), ("RLUSDUSDT", "1e9"),
+    ("UUSDT", "1e9"), ("PAXGUSDT", "1e9"), ("WBTCUSDT", "1e9"), ("OLDUSDT", "1e9"), ("SOLUSDC", "1e9"),
+    ("ETHBTC", "1e9"), ("\u5e01\u5b89USDT", "1e9"), ("SOLUSDT", "8e8"), ("BNBUSDT", "9e8"), ("ZEROUSDT", "0"),
+    ("DOGEUSDT", "bad"))]
+
+
+class TopCoinsTests(unittest.TestCase):
+    def settings(self, *symbols, total=5, exclude=(), overrides=()):
+        template = watch(symbol="TOPCOIN", low=20, high=30)
+        return ra.Settings(watches=tuple(watch(symbol=x, low=20, high=30) for x in symbols), use_closed_candle=False,
+                           repeat_alerts=True, notify_bark=True, notify_ntfy=False, notify_telegram=False,
+                           notify_macos=False, top_coins_enabled=True, top_coins_total=total,
+                           top_coins_exclude=frozenset(exclude), top_coin_template=template,
+                           top_coin_overrides=tuple(overrides))
+
+    def test_ranking_keeps_only_crypto_usdt_pairs_by_volume(self):
+        self.assertEqual(ra.parse_top_coins(TOP_INFO, TOP_TICKERS), ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"])
+        for info, tickers in (([], TOP_TICKERS), ({"symbols": None}, TOP_TICKERS), (TOP_INFO, {}),
+                              ({"symbols": []}, TOP_TICKERS)):
+            with self.assertRaises(ra.FetchError):
+                ra.parse_top_coins(info, tickers)
+
+    def test_fetch_asks_for_gzip_and_falls_back_to_the_mirror(self):
+        import gzip
+        seen = []
+
+        def fake(req, sleep=None):
+            seen.append((req.full_url.split("?")[0], req.get_header("Accept-encoding")))
+            if "api.binance.com" in req.full_url:
+                raise ra.FetchError("HTTP 451")
+            body = TOP_INFO if "exchangeInfo" in req.full_url else TOP_TICKERS
+            return gzip.compress(json.dumps(body).encode())
+        with mock.patch.object(ra, "http_request", fake), mock.patch.dict("os.environ", {"GITHUB_ACTIONS": ""}):
+            self.assertEqual(ra.fetch_top_coins()[:2], ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual(seen[0], ("https://api.binance.com/api/v3/exchangeInfo", "gzip"))
+        self.assertEqual(seen[1][0], "https://data-api.binance.vision/api/v3/exchangeInfo")
+        with mock.patch.object(ra, "http_request", lambda req, sleep=None: b"\x1f\x8bnot gzip"):
+            with self.assertRaises(ra.FetchError) as cm:
+                ra.fetch_top_coins()
+        self.assertIn("bad response", str(cm.exception))
+
+    def test_cached_list_is_used_for_an_hour_and_when_binance_fails(self):
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return ["NEWUSDT"]
+
+        def broken():
+            raise ra.FetchError("down")
+        meta = {ra.TOP_COINS_KEY: {"symbols": ["OLDUSDT"], "fetched_at": 1000}}
+        self.assertEqual(ra.top_coin_symbols(meta, 1000 + 3599, fetch), (["OLDUSDT"], None, False))
+        self.assertEqual(calls, [])
+        self.assertEqual(ra.top_coin_symbols(meta, 1000 + 3600, fetch),
+                         (["NEWUSDT"], {"symbols": ["NEWUSDT"], "fetched_at": 4600}, False))
+        with self.assertLogs("rsi_alert", "WARNING"):
+            self.assertEqual(ra.top_coin_symbols(meta, 9999, broken), (["OLDUSDT"], None, False))
+        with self.assertLogs("rsi_alert", "ERROR"):
+            self.assertEqual(ra.top_coin_symbols({}, 9999, broken), ([], None, True))
+        for bad in ({"symbols": "x", "fetched_at": 1}, {"symbols": [1], "fetched_at": 1}, "junk"):
+            self.assertEqual(ra.top_coin_symbols({ra.TOP_COINS_KEY: bad}, 2, fetch)[0], ["NEWUSDT"])
+
+    def test_configured_coins_first_then_most_traded_up_to_the_total(self):
+        sol = ra.Watch(symbol="SOLUSDT", market="spot", interval="4h", low=10, high=20)
+        s = self.settings("ETHUSDT", "XRPUSDT", total=5, exclude=["DOGEUSDT"], overrides=[sol])
+        with self.assertLogs("rsi_alert", "INFO"):
+            e = ra.expand_watches(s, ["BTCUSDT", "ETHUSDT", "DOGEUSDT", "SOLUSDT", "BNBUSDT", "ADAUSDT"])
+        self.assertEqual([w.symbol for w in e.watches], ["ETHUSDT", "XRPUSDT", "BTCUSDT", "SOLUSDT", "BNBUSDT"])
+        self.assertEqual(e.watches[3], sol)                                   # its coin_overrides entry
+        self.assertEqual((e.watches[2].interval, e.watches[2].low), ("1h", 20))  # rsi defaults
+        with self.assertLogs("rsi_alert", "INFO"):
+            self.assertEqual(len(ra.expand_watches(self.settings("A1", "A2", total=2), ["BTCUSDT"]).watches), 2)
+        off = dataclasses.replace(s, top_coins_enabled=False)
+        self.assertIs(ra.expand_watches(off, ["BTCUSDT"]), off)
+
+    def test_with_top_coins_stores_the_ranking(self):
+        meta = {}
+        with self.assertLogs("rsi_alert", "INFO"):
+            s, failed = ra.with_top_coins(self.settings("ETHUSDT"), meta, 50.0, lambda: ["BTCUSDT"])
+        self.assertEqual(([w.symbol for w in s.watches], failed), (["ETHUSDT", "BTCUSDT"], 0))
+        self.assertEqual(meta, {ra.TOP_COINS_KEY: {"symbols": ["BTCUSDT"], "fetched_at": 50}})
+        off = dataclasses.replace(self.settings("ETHUSDT"), top_coins_enabled=False)
+        self.assertEqual(ra.with_top_coins(off, meta, 50.0, lambda: 1 / 0), (off, 0))
+
+
 class ChunkTests(unittest.TestCase):
     def test_chunks_respect_limit_and_keep_lines(self):
         text = "\n".join(f"line {i:03d} " + "x" * 90 for i in range(100))
@@ -1604,6 +1738,11 @@ class MainFlowTests(unittest.TestCase):
                                {"symbol": "ETHUSDT", "openPrice": "100", "lastPrice": "98"}]).encode()
         if url == ra.FEAR_GREED_URL:
             return FNG_PAYLOAD
+        if "/api/v3/exchangeInfo?" in url:
+            self.top_fetches = getattr(self, "top_fetches", 0) + 1
+            return json.dumps(TOP_INFO).encode()
+        if "/api/v3/ticker/24hr?" in url:
+            return json.dumps(TOP_TICKERS).encode()
         raise AssertionError(f"unexpected request: {url}")
 
     def run_main(self, y, mo, d, h, mi, *args, config=None):
@@ -1782,6 +1921,21 @@ class MainFlowTests(unittest.TestCase):
         self.assertIn("1h +1.0% \u2502 4h +1.0% \u2502 1d +1.0% \u2502 7d +1.0%", push["body"])   # BTC, from the ticker
         self.assertIn("1h -2.0% \u2502 4h -2.0%", push["body"])                                       # ETH
         self.assertFalse((self.tmp / "state.json").exists())
+
+    def test_top_coins_are_checked_and_ranked_once_an_hour_but_not_in_the_snapshot(self):
+        cfg = {**self.config, "level_alert": False, "daily_trend_alert": False, "top_coins_enabled": True,
+               "top_coins_total": 4}
+        code, kinds = self.run_main(2026, 12, 19, 10, 0, config=cfg)
+        self.assertEqual((code, kinds), (0, ["range"]))
+        body = self.pushes[0]["body"]
+        self.assertTrue(all(x in body for x in ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT")))
+        state = self.state()
+        self.assertEqual(state[ra.TOP_COINS_KEY]["symbols"], ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"])
+        self.assertTrue(any(k.startswith("spot:SOLUSDT:") for k in state))
+        self.run_main(2026, 12, 19, 10, 5, config=cfg)
+        self.assertEqual(self.top_fetches, 1)   # saved ranking reused within the hour
+        self.run_main(2026, 12, 19, 10, 10, "--snapshot-now", config=cfg)
+        self.assertIn("2 coins", self.pushes[0]["title"])   # the snapshot keeps to config.json's coins
 
     def test_trigger_url_and_listen_need_the_topic(self):
         import os

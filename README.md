@@ -76,6 +76,7 @@ Short version:
 ```jsonc
 {
   "coins": ["BTCUSDT", "ETHUSDT", "LTCUSDT"],
+  "top_coins":  { "enabled": false, "total": 100, "exclude": [] },
 
   "alerts": {
     "range": true, "level": true, "divergence": true, "daily_trend_list": true, "fear_greed": true,
@@ -96,6 +97,10 @@ Short version:
 | Setting | Meaning |
 |---|---|
 | `coins` | Any number of symbols, any case |
+| **top_coins** | |
+| `top_coins.enabled` | `true`: also check the most traded Binance coins. Your `coins` come first, then the Binance spot **USDT** pairs with the highest 24h trading volume (in USDT) are added until `total` is reached. Skipped automatically: stablecoins (anything with `USD` in the name, `U`, `DAI`, `FRAX`), euro, gold (`PAXG`, `XAUT`), wrapped or staked copies (`WBTC`, `WBETH`, `BETH`, `BNSOL`) and Binance's tokenized stocks and ETFs (`NVDAB`, `TSLAB`, `QQQB` ...). Added coins use the `rsi` and `rsi_range` defaults, or their `coin_overrides` entry. Used by the range, level and divergence pushes and the uptrend list; the iPhone **Spot snapshot keeps to `coins`**. The ranking is fetched once an hour on the Mac (kept in `state.json`, reused if Binance fails) and on every run on GitHub. Default `false` |
+| `top_coins.total` | Coins checked in all, yours included, `1`-`300`, default `100`. If `coins` already has that many, nothing is added. A check of 100 coins takes about 1-2 minutes |
+| `top_coins.exclude` | Coins never added automatically, e.g. `["PEPEUSDT"]` (it does not remove a coin listed in `coins`) |
 | **alerts** | |
 | `alerts.range` | `true` (default): the RSI range push |
 | `alerts.level` | `true`: the RSI level push (default `false`) |

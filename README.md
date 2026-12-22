@@ -268,7 +268,9 @@ from anywhere (mobile data too), opens no port on the Mac, and needs the Mac awa
 
 The push arrives in about a minute (three Binance requests per coin). Only `notify` (any case) does something; other
 words are ignored and logged. Requests older than 2 minutes (sent while the Mac slept) and repeats within 30 s are
-ignored. Edits to `config.json` apply to the next request, no restart needed. Log: `trigger.log`.
+ignored. Edits to `config.json` apply to the next request, no restart needed, and when `rsi_alert.py` changes (an
+update) the listener restarts itself with the new code within a minute. If a request fails (for example a mistake in
+`config.json`) you get a short **⚠️ Spot snapshot failed** push with the reason instead of nothing. Log: `trigger.log`.
 `./trigger.sh status` shows it, `./trigger.sh off` removes it. It is independent of `install.sh` / `uninstall.sh`
 (like the menu bar icon), so stopping the alerts does not stop the trigger.
 

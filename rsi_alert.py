@@ -1797,6 +1797,9 @@ TRIGGER_MIN_GAP_S = 30        # at most one action per 30 s; extra requests in b
 TRIGGER_BACKOFF_MIN_S = 5
 TRIGGER_BACKOFF_MAX_S = 60
 TRIGGER_LOG_PATH = BASE_DIR / "trigger.log"
+TRIGGER_SINCE_ENV = "RSI_TRIGGER_SINCE"   # last message id, handed to the listener restarted with new code
+TRIGGER_SINCE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SCRIPT_PATH = Path(__file__).resolve()
 
 
 def trigger_topic(env: Dict[str, str]) -> Tuple[str, str]:
@@ -1849,12 +1852,53 @@ def _ntfy_stream(url: str) -> Iterator[bytes]:
             yield line
 
 
+class CodeWatcher:
+    """Tells the long-running listener when rsi_alert.py on disk was changed (and still compiles), so it can
+    restart with the new code instead of answering requests with the old one."""
+
+    def __init__(self, path: Path = SCRIPT_PATH) -> None:
+        self.path = path
+        self.seen = self._stamp()
+
+    def _stamp(self) -> Optional[Tuple[int, int]]:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size
+
+    def changed(self) -> bool:
+        stamp = self._stamp()
+        if stamp is None or stamp == self.seen:
+            return False
+        self.seen = stamp
+        try:
+            compile(self.path.read_bytes(), str(self.path), "exec")
+        except (OSError, SyntaxError, ValueError) as exc:
+            log.error("%s changed but cannot be loaded (%s); keeping the running code", self.path.name, exc)
+            return False
+        return True
+
+
+def restart_listener(since: str) -> None:
+    """Replaces this process with a fresh `rsi_alert.py --listen` running the new code. Same PID, so launchd
+    sees no exit; `since` makes the new one resume after the last message this one saw."""
+    log.info("%s changed: restarting the listener with the new code", SCRIPT_PATH.name)
+    logging.shutdown()
+    os.execve(sys.executable, [sys.executable, str(SCRIPT_PATH), "--listen"],
+              dict(os.environ, **{TRIGGER_SINCE_ENV: since}))
+
+
 def listen(server: str, topic: str, on_command: Callable[[str], None],
            open_stream: Callable[[str], Iterable[bytes]] = _ntfy_stream,
-           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time) -> None:
+           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
+           since: Optional[str] = None, code_changed: Callable[[], bool] = lambda: False,
+           restart: Callable[[str], None] = restart_listener) -> None:
     """Runs forever: streams the trigger topic and calls on_command(action) for each recognised word.
-    Reconnects with backoff, resuming after the last message seen so none is lost or handled twice."""
-    since = str(int(clock()))   # only messages from now on
+    Reconnects with backoff, resuming after the last message seen so none is lost or handled twice.
+    When code_changed() (checked on every line, so at least every keepalive) it calls restart(since) BEFORE
+    handling that line: the restarted listener fetches it again and answers with the new code."""
+    since = since or str(int(clock()))   # only messages from now on
     backoff = TRIGGER_BACKOFF_MIN_S
     last_action: Optional[float] = None
     while True:
@@ -1863,6 +1907,9 @@ def listen(server: str, topic: str, on_command: Callable[[str], None],
             log.info("listening for iPhone requests")
             for line in open_stream(url):
                 backoff = TRIGGER_BACKOFF_MIN_S   # the server answered: the connection is good
+                if code_changed():
+                    restart(since)
+                    return
                 msg = parse_trigger_line(line)
                 if msg is None:
                     continue
@@ -1888,14 +1935,69 @@ def listen(server: str, topic: str, on_command: Callable[[str], None],
         log.warning("trigger stream lost (%s); reconnecting in %d s", reason, backoff)
         sleep(backoff)
         backoff = min(backoff * 2, TRIGGER_BACKOFF_MAX_S)
+        if code_changed():
+            restart(since)
+            return
+
+
+TRIGGER_ACTION_NAMES = {"snapshot": "Spot snapshot"}
+TRIGGER_ERROR_MAX_CHARS = 300
+
+
+def _failure_notifier(env: Dict[str, str]) -> Optional[Notifier]:
+    """The configured notifier, or plain Bark from BARK_KEY when config.json itself is what failed."""
+    try:
+        return Notifier.from_settings(load_settings(), env)
+    except ConfigError:
+        pass
+    try:
+        server, key = parse_bark_key(env.get("BARK_KEY") or "", env.get("BARK_SERVER") or DEFAULT_BARK_SERVER)
+    except ConfigError:
+        return None
+    return Notifier(telegram=False, macos=False, bark=True, bark_server=server, bark_key=key)
+
+
+def build_trigger_error_message(action: str, error: str, now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    name = TRIGGER_ACTION_NAMES.get(action, action)
+    error = error if len(error) <= TRIGGER_ERROR_MAX_CHARS else error[:TRIGGER_ERROR_MAX_CHARS - 1] + "\u2026"
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    body = f"{error}\n\nDetails: trigger.log on the Mac\n\U0001F552 {stamp}"
+    return f"\u26A0\uFE0F {name} failed", body, f"{name} failed: {error}"
+
+
+def report_trigger_failure(action: str, exc: BaseException, env: Dict[str, str],
+                           now: Optional[datetime] = None) -> None:
+    """Tells the phone a request failed, so it never waits for an answer that is not coming."""
+    error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, (ConfigError, FetchError)) else str(exc)
+    for secret in (env.get("BARK_KEY"), env.get("NTFY_TRIGGER_TOPIC"), env.get("NTFY_TOPIC"),
+                   env.get("TELEGRAM_BOT_TOKEN")):
+        error = _redact(error, secret)
+    notifier = _failure_notifier(env)
+    if notifier is None:
+        log.error("could not tell the phone: no working notifier (BARK_KEY missing or invalid)")
+        return
+    title, body, short = build_trigger_error_message(action, error, now)
+    try:
+        notifier.send(title, body, short, group=BARK_GROUP_SNAPSHOT)
+        log.info("told the phone: %s", short)
+    except NotifyError as exc2:
+        log.error("could not tell the phone either: %s", exc2)
 
 
 def run_trigger_action(action: str) -> None:
-    """Reloads config.json and .env for every request, so edits apply without restarting the listener."""
-    settings = load_settings()
-    notifier = Notifier.from_settings(settings, load_env())
-    if action == "snapshot":
-        send_snapshot(settings, notifier, datetime.now())
+    """Reloads config.json and .env for every request, so edits apply without restarting the listener.
+    Any failure is pushed to the phone (then re-raised for the log)."""
+    try:
+        settings = load_settings()
+        notifier = Notifier.from_settings(settings, load_env())
+        if action == "snapshot":
+            send_snapshot(settings, notifier, datetime.now())
+    except Exception as exc:
+        try:
+            report_trigger_failure(action, exc, load_env())
+        except Exception:
+            log.exception("could not report the failure to the phone")
+        raise
 
 
 def print_chat_ids(token: str) -> None:
@@ -1993,11 +2095,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         setup_logging(to_file=True, path=TRIGGER_LOG_PATH)  # own file: this process never exits
         try:
             server, topic = trigger_topic(load_env())
-            Notifier.from_settings(load_settings(), load_env())  # fail at start, not at the first request
         except ConfigError as exc:
             log.error("config error: %s", exc)
             return EXIT_CONFIG_ERROR
-        listen(server, topic, run_trigger_action)
+        try:
+            Notifier.from_settings(load_settings(), load_env())
+        except ConfigError as exc:  # keep listening: every request then pushes this error to the phone
+            log.error("config error (requests will report it to the phone until fixed): %s", exc)
+        since = os.environ.pop(TRIGGER_SINCE_ENV, "") or None
+        if since is not None and not TRIGGER_SINCE_RE.fullmatch(since):
+            since = None
+        listen(server, topic, run_trigger_action, since=since, code_changed=CodeWatcher().changed)
         return EXIT_OK  # not reached
 
     setup_logging(to_file=not (args.dry_run or args.get_chat_id))

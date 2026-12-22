@@ -1189,6 +1189,66 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(any("timed out for ***" in line for line in logs.output))
 
 
+    def test_code_change_restarts_before_handling_the_line(self):
+        restarts, actions = [], []
+        flags = iter([False, False, True])   # changes before the 3rd line
+        lines = [_ntfy_line("o", 1000, event="open"), _ntfy_line("m1", 1000), _ntfy_line("m2", 1001)]
+        ra.listen("https://ntfy.sh", "topic", actions.append, lambda url: iter(lines), lambda s: None,
+                  lambda: 1001.0, since="start", code_changed=lambda: next(flags), restart=restarts.append)
+        self.assertEqual(actions, ["snapshot"])   # m1 only: m2 is left for the restarted listener
+        self.assertEqual(restarts, ["m1"])        # which resumes after m1, so it gets m2
+
+    def test_code_change_is_also_checked_between_reconnects(self):
+        restarts, urls = [], []
+
+        def open_stream(url):
+            urls.append(url)
+            raise OSError("down")
+        with self.assertLogs("rsi_alert", "INFO"):
+            ra.listen("https://ntfy.sh", "topic", lambda a: None, open_stream, lambda s: None, lambda: 1.0,
+                      since="m9", code_changed=lambda: True, restart=restarts.append)
+        self.assertEqual((urls, restarts), (["https://ntfy.sh/topic/json?since=m9"], ["m9"]))
+
+    def test_code_watcher(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rsi_alert.py"
+            path.write_text("x = 1\n")
+            w = ra.CodeWatcher(path)
+            self.assertFalse(w.changed())
+            path.write_text("x = 22\n")
+            self.assertTrue(w.changed())
+            self.assertFalse(w.changed())   # once per change
+            path.write_text("def broken(:\n")
+            with self.assertLogs("rsi_alert", "ERROR"):
+                self.assertFalse(w.changed())   # half-saved or broken file: keep the running code
+            path.unlink()
+            self.assertFalse(w.changed())
+
+    def test_failure_message_and_secrets(self):
+        from datetime import datetime
+        title, body, short = ra.build_trigger_error_message("snapshot", "x" * 500, datetime(2026, 12, 22, 2, 43))
+        self.assertEqual(title, "\u26A0\uFE0F Spot snapshot failed")
+        self.assertIn("x" * 299 + "\u2026", body)
+        self.assertTrue(body.endswith("\U0001F552 2:43 AM"))
+        sent = []
+
+        class N:
+            def send(self, title, body, short=None, group=None):
+                sent.append(body)
+        env = {"BARK_KEY": "abcdefKEY123", "NTFY_TRIGGER_TOPIC": "rsi-secret-topic"}
+        with mock.patch.object(ra, "_failure_notifier", lambda e: N()), self.assertLogs("rsi_alert", "INFO"):
+            ra.report_trigger_failure("snapshot", RuntimeError("bad abcdefKEY123 rsi-secret-topic"), env)
+        self.assertIn("RuntimeError: bad *** ***", sent[0])
+        with mock.patch.object(ra, "_failure_notifier", lambda e: None), self.assertLogs("rsi_alert", "ERROR"):
+            ra.report_trigger_failure("snapshot", RuntimeError("x"), env)   # no notifier: logged only
+
+    def test_failure_falls_back_to_plain_bark(self):
+        with mock.patch.object(ra, "load_settings", side_effect=ra.ConfigError("bad")):
+            n = ra._failure_notifier({"BARK_KEY": "https://api.day.app/abcdefKEY123/"})
+            self.assertEqual((n.bark, n.bark_key, n.macos), (True, "abcdefKEY123", False))
+            self.assertIsNone(ra._failure_notifier({}))
+
+
 class ChunkTests(unittest.TestCase):
     def test_chunks_respect_limit_and_keep_lines(self):
         text = "\n".join(f"line {i:03d} " + "x" * 90 for i in range(100))
@@ -1739,7 +1799,7 @@ class MainFlowTests(unittest.TestCase):
         (self.tmp / "config.json").write_text(json.dumps(self.config))
         seen = []
         with mock.patch.dict(os.environ, {"NTFY_TRIGGER_TOPIC": "rsi-0123456789abcdef"}), \
-                mock.patch.object(self.mod, "listen", lambda *a: seen.append(a[:3])), \
+                mock.patch.object(self.mod, "listen", lambda *a, **k: seen.append(a[:3])), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.mod.main(["--listen"]), 0)
         self.assertEqual(seen, [("https://ntfy.sh", "rsi-0123456789abcdef", self.mod.run_trigger_action)])
@@ -1748,6 +1808,32 @@ class MainFlowTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.mod.run_trigger_action("snapshot")   # what each "notify" runs: fresh config, one push
         self.assertEqual([p["group"] for p in self.pushes], ["rsi-snapshot"])
+
+    def test_listen_resumes_after_a_code_restart_and_survives_a_bad_config(self):
+        import os
+        (self.tmp / "config.json").write_text(json.dumps({**self.config, "other": {"no_such_key": 1}}))
+        seen = []
+        env = {"NTFY_TRIGGER_TOPIC": "rsi-0123456789abcdef", self.mod.TRIGGER_SINCE_ENV: "abcXYZ123"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(self.mod, "listen", lambda *a, **k: seen.append(k["since"])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.mod.main(["--listen"]), 0)   # keeps listening although config.json is bad
+            self.assertNotIn(self.mod.TRIGGER_SINCE_ENV, os.environ)
+            os.environ[self.mod.TRIGGER_SINCE_ENV] = "bad&id"
+            self.mod.main(["--listen"])
+        self.assertEqual(seen, ["abcXYZ123", None])
+
+    def test_failed_request_is_pushed_to_the_phone(self):
+        import os
+        (self.tmp / "config.json").write_text(json.dumps({**self.config, "other": {"no_such_key": 1}}))
+        self.pushes.clear()
+        with mock.patch.dict(os.environ, {"BARK_KEY": "abcdefKEY123"}), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(self.mod.ConfigError):
+            self.mod.run_trigger_action("snapshot")
+        self.assertEqual(len(self.pushes), 1)
+        push = self.pushes[0]
+        self.assertEqual((push["title"], push["group"]), ("\u26A0\uFE0F Spot snapshot failed", "rsi-snapshot"))
+        self.assertIn("other.no_such_key", push["body"])
 
     def test_old_state_format_does_not_break_the_new_code(self):
         # state.json written by the previous version: last_sent date, no level keys

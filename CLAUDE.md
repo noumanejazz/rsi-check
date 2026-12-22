@@ -106,7 +106,12 @@ bundle's `Resources/askpass`, which runs `RSIMenu --askpass` (NSAlert with a sec
 publish-by-GET, so the Shortcut is one "Get Contents of URL" with the default GET). The listener streams
 `<server>/<topic>/json?since=<start time | last message id>` (read timeout 70 s; ntfy keepalive is 45 s), reconnects
 with backoff 5 s doubling to 60 s (reset once the server answers), ignores messages older than 120 s and repeats within
-30 s of the last action, reloads `config.json` and `.env` per request, and logs to its own `trigger.log` (a second
+30 s of the last action, reloads `config.json` and `.env` per request (an old process with a new config key fails, so:)
+restarts itself when `rsi_alert.py` changes (`CodeWatcher`, checked on every stream line, so at least every keepalive,
+and between reconnects; only if the new file compiles; `os.execve` keeps the PID, and `RSI_TRIGGER_SINCE` hands over the
+last message id so the line that noticed the change is fetched again and answered by the new code), pushes
+`⚠️ Spot snapshot failed` + the redacted reason when a request raises (`report_trigger_failure()`, plain Bark from
+`BARK_KEY` when `config.json` itself is broken; a bad `config.json` at start no longer stops the listener), and logs to its own `trigger.log` (a second
 long-lived process must not share `rsi_alert.log`'s rotating handler). Like the menu bar icon it is independent of
 `install.sh` / `uninstall.sh`, so stop/start from the menu bar keeps it. `NTFY_TRIGGER_TOPIC` must differ from
 `NTFY_TOPIC`. A snapshot takes about 70 s for 31 coins (93 klines calls + 4 ticker calls + 1 Fear & Greed call, with
@@ -157,7 +162,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (142 tests, no network) |
+| `test_rsi_alert.py` | unittest suite (149 tests, no network) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (54 tests, incl. menubar.sh, trigger.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -240,7 +245,8 @@ Top to bottom:
    one call per window for all spot coins (one bad symbol fails the whole call, then candles are used); a coin fails only
    when every RSI is missing), `send_snapshot()` (also fetches Fear & Greed, left out on failure; sends even when every
    coin failed, so the phone always gets an answer). iPhone trigger: `trigger_topic()`, `parse_trigger_line()`, `trigger_command()`
-   (`TRIGGER_COMMANDS`), `listen()` (injected `open_stream` / `sleep` / `clock`), `run_trigger_action()`. `main()`.
+   (`TRIGGER_COMMANDS`), `listen()` (injected `open_stream` / `sleep` / `clock` / `code_changed` / `restart`), `CodeWatcher`,
+   `restart_listener()`, `run_trigger_action()` (failures go to `report_trigger_failure()`). `main()`.
 
 Exit codes: `0` ok, `1` partial failure (some coin or notification failed), `2` config error.
 A red GitHub Actions run means exit code 1 or 2.

@@ -9,7 +9,7 @@ import AppKit
 let rsiLabel = "com.chnoumanejaz.rsialert"
 let lidwatchLabel = "com.chnoumanejaz.lidwatch"
 let defaultIntervalSeconds = 300                     // 5 min until an interval is chosen in the menu
-let intervalChoices = [60, 300, 600, 900, 1800, 3600]
+let intervalChoices = [60, 120, 300, 600, 900, 1800, 3600]
 let maxAlertLines = 15
 
 func describe(seconds s: Int) -> String {

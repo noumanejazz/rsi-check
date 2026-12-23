@@ -4,8 +4,8 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-A personal RSI alert tool for **Binance spot** crypto. Every run (every 5 min on GitHub Actions; an
-interval of 1s to 1 day chosen at install time on macOS) it computes RSI for a list of coins and pushes
+A personal RSI alert tool for **Binance spot** crypto. Every run (every 5 min on GitHub Actions; every
+`web.refresh_minutes`, 1 to 60 min, on the Mac) it computes RSI for a list of coins and pushes
 up to three iPhone notifications (via Bark):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
@@ -29,12 +29,16 @@ Optional **iPhone trigger** (macOS launchd deployment only): an iPhone Shortcut 
 🟢 (only with a regular bullish divergence on its own interval, owner's choice: not hidden divergence) + symbol + price,
 RSI + trend on 30m / 1h / 4h, and 1h / 4h / 1d / 7d price change. Owner's choices: the Mac does it, **not GitHub Actions**.
 
-Optional **website** (macOS launchd deployment only, `./web.sh on`): a dashboard of every coin (RSI, 30m/1h/4h trend,
-price changes, in range / at level / divergence, pushes sent) plus a settings page and a switch that mutes every push.
-Owner's choices: the audience is the owner alone (one password, no accounts), reached through a free Cloudflare quick
-tunnel (random address that changes when the tunnel restarts, each new one pushed through Bark) rather than a domain;
-settings are saved to an overlay file so `config.json` keeps its comments; "notifications off" means paused (mute),
-not queued.
+**The website is the main program** (macOS; the owner runs only `./start.sh` and `./stop.sh`, everything else is on the website). One run, inside the website process, reads every coin in parallel
+and uses that one reading for BOTH the phone alerts (range / level / divergence, trend list, Fear & Greed, `state.json`) and the
+dashboard (RSI, 30m/1h/4h trend, price changes, alert status, pushes sent), so they can never disagree. It also has a
+settings page, a switch that mutes every push, and the Server page that switches lid-closed server mode. Owner's choices:
+the audience is the owner alone (one password, no accounts), reached through a free Cloudflare quick tunnel (random address
+that changes when the tunnel restarts, each new one pushed through Bark) rather than a domain; settings are saved to an
+overlay file so `config.json` keeps its comments; "notifications off" means paused (mute), not queued; the website replaced
+the separate launchd alert job, `install.sh` / `uninstall.sh`, the menu bar icon and `web.sh` (all removed). The owner wants ONLY
+two commands: `./start.sh` (website + server mode on) and `./stop.sh` (website off + server mode off); do not add subcommands,
+put new controls on the website instead.
 
 On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
 when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
@@ -85,27 +89,13 @@ Facts that shape the code:
 - GitHub may start scheduled runs 5 to 15 minutes late. 5 minutes is the minimum cron interval.
 - Scheduled workflows pause after 60 days without a commit on a public repo.
 
-**Alternative: macOS launchd** via `install.sh` / `uninstall.sh` (label `com.chnoumanejaz.rsialert`).
-Here `state.json` persists and the trend list is sent by `due_trend_slot()` at each time in
-`trend.daily_list_times` (local time). `./install.sh [interval]` takes `5s`, `2m`, `10m`, `1h`, `1d` etc. (1s to 1d,
-a bare number is seconds, default 30m). For intervals under 10 s it also sets the plist `ThrottleInterval`,
-because launchd's default 10 s throttle would otherwise stretch `5s` to 10 s (verified on macOS).
-launchd never overlaps runs and counts the interval from when the previous run ends (measured: a 12 s job on a
-5 s interval starts every 17 s), so the real gap is about run time + interval. Only one of the two deployments
+**macOS (the real deployment): the website.** `./start.sh` is the only install (see "Website" below). `state.json` persists and
+the trend list is sent by `due_trend_slot()` at each time in `trend.daily_list_times` (local time), on the first run after
+the time. The separate launchd alert job (`com.chnoumanejaz.rsialert`, `install.sh` / `uninstall.sh`), the menu bar icon
+(`menubar.sh`, Swift app) and their tests were removed on purpose: `web.sh on` (since replaced by `start.sh`) stopped and deleted the old job, the menu bar
+login agent and `~/Applications/RSI Alert.app` once, on the owner's Mac, so alerts can never be sent twice. `python3 rsi_alert.py` still works as a manual run; it takes the same `.engine.lock` as the website's run and
+backs off (exit 1, "another run is in progress") instead of overlapping it. Only one of the two deployments (Mac, GitHub)
 should be active at a time.
-
-**Menu bar icon (macOS launchd deployment, opt-in).** `./menubar.sh on|off|status` builds `menubar/RSIMenu.swift`
-with `swiftc -O -swift-version 5` (Xcode CLT, no other deps) into `~/Applications/RSI Alert.app` (`LSUIElement`, ad-hoc
-signed; Info.plist keys `RSIAlertDir` = repo folder and `RSIAlertPath` = the `python3` dir found at build time plus the
-system dirs, used as `PATH` for the scripts) and loads the LaunchAgent `com.chnoumanejaz.menubar` (`RunAtLoad`,
-`KeepAlive {SuccessfulExit: false}` so Quit lasts until the next login, log `menubar.log`). It never replaces or deletes an
-app at that path whose bundle id is not `com.chnoumanejaz.menubar`. Right click (or Ctrl-click) runs `install.sh <seconds>` (stdin
-/dev/null, so the server mode question is skipped) or the full `uninstall.sh` (also server mode off, password dialog).
-Owner's choice: every start uses the menu's interval (UserDefaults `intervalSeconds`, 5m until chosen; the running plist
-never overwrites it; choosing one while running reinstalls). Left click opens the menu: status, interval, server mode on/off, logs, quit (owner's choice of buttons). State is
-read from `launchctl print` every 10 s, so Terminal changes show up. Server mode on/off and stop set `SUDO_ASKPASS` to the
-bundle's `Resources/askpass`, which runs `RSIMenu --askpass` (NSAlert with a secure field); `server-mode.sh` wraps
-`sudo` to add `-A` only when `SUDO_ASKPASS` is set and stdin is not a TTY. No TCC or Automation prompts are involved.
 
 **iPhone trigger (macOS launchd deployment, opt-in).** `./trigger.sh on|off|status` installs the LaunchAgent
 `com.chnoumanejaz.rsitrigger` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, stdout `/dev/null`, stderr
@@ -120,20 +110,20 @@ and between reconnects; only if the new file compiles; `os.execve` keeps the PID
 last message id so the line that noticed the change is fetched again and answered by the new code), pushes
 `⚠️ Spot snapshot failed` + the redacted reason when a request raises (`report_trigger_failure()`, plain Bark from
 `BARK_KEY` when `config.json` itself is broken; a bad `config.json` at start no longer stops the listener), and logs to its own `trigger.log` (a second
-long-lived process must not share `rsi_alert.log`'s rotating handler). Like the menu bar icon it is independent of
-`install.sh` / `uninstall.sh`, so stop/start from the menu bar keeps it. `NTFY_TRIGGER_TOPIC` must differ from
+long-lived process must not share `rsi_alert.log`'s rotating handler). It is a separate login item from the website
+(`./stop.sh` leaves it alone). `NTFY_TRIGGER_TOPIC` must differ from
 `NTFY_TOPIC`. A snapshot takes about 70 s for 31 coins (93 klines calls + 4 ticker calls + 1 Fear & Greed call, with
 `REQUEST_GAP_S`) and arrives as two Bark pushes `(1/2)`, `(2/2)` because it is over `BARK_MAX_CHARS`.
 
-**Website (macOS launchd deployment, opt-in).** `./web.sh on|off|status|password` installs the LaunchAgent
+**Website (macOS, the main program).** `./start.sh` / `./stop.sh` install / remove the LaunchAgent
 `com.chnoumanejaz.rsiweb` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, `PATH` with Homebrew, stdout `/dev/null`,
 stderr `web.err.log`, own log `web.log`) running `webapp.py` (the `rsiweb/` package, see "rsiweb layout"). Independent of
-`install.sh` / `uninstall.sh`, like the menu bar icon and the trigger. It listens on **127.0.0.1 only** (`web.port`, default
+`start.sh` is the only install. It listens on **127.0.0.1 only** (`web.port`, default
 8765); `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>` (supervised, restart backoff 5..60 s, found in
 `PATH` or `/opt/homebrew/bin`) makes it public. The `https://*.trycloudflare.com` address (never Cloudflare's own `api.`
 one) goes to `web.url` and, when it changed, to the phone through Bark (group `rsi-web`).
 - **Login:** `WEB_PASSWORD_HASH` in `.env` (PBKDF2-HMAC-SHA256, 600k rounds, salted, min 12 characters), written by
-  `webapp.py --set-password`, which reads a terminal prompt or one stdin line, never an argument; `web.sh` needs a terminal
+  `webapp.py --set-password`, which reads a terminal prompt or one stdin line, never an argument; `start.sh` needs a terminal
   for it. One login per device lasts a year (max 20 devices, the oldest login makes room); sessions live in `web-sessions.json`
   (0600, gitignored, only a SHA-256 of each token) so a restart keeps them, and changing the password discards them all. Wrong passwords: from the 6th per address (`CF-Connecting-IP`, validated as
   an IP, else the socket address) the wait doubles from 60 s to 1 h; 60 wrong an hour from everyone blocks all logins.
@@ -142,20 +132,27 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   `rsiweb/static` with known extensions (no hidden files, no traversal); CSP `default-src 'none'; script-src 'self'; ...`, so
   no inline `<script>` or `style=` anywhere, and page text is set with `textContent` / `h()` (never `innerHTML`); no
   secret, hash or `.env` value in any response; the editable settings are the whitelist in `rsiweb/settings.py`.
-- **Never writes `state.json`** (the alert run replaces it atomically; two writers would race). It reads it read-only
-  (`StateReader`) for the push counters and "alerts last checked", and keeps its own `web-cache.json`.
-- **The table** is its own `Refresher` thread (own Binance calls, so the alert path is untouched): per coin
-  `snapshot_frames()` (30m/1h/4h RSI + trend, 3 klines calls), rows replaced one coin at a time, every
-  `web.refresh_minutes`. Coins are read `REFRESH_WORKERS` (40) at once; every request first passes the `RateGate`:
+- **It owns `state.json`.** The website's run is the single writer (atomic replace). `StateReader` is only the page's
+  read-only view for push counters and "Alerts last checked". A manual `python3 rsi_alert.py` and the website share
+  `.engine.lock` (`engine_lock()`, held for one run), so nothing else ever writes it or pushes at the same moment.
+- **One run, `rsiweb/engine.py` `Engine`** (a thread; every `web.refresh_minutes`): `ra.prepare_run()` (settings, top coins,
+  pruned state) -> parallel read of every coin's candles for `snapshot_intervals()` (own, leading, trend) into one
+  `CandleCache` (a failed read is cached too, never retried) -> each coin's table row from that cache -> `ra.run_once()` (the
+  SAME function the CLI `main()` uses: `run_check`, trend list, Fear & Greed, pause handling, `save_state`) reading only the
+  cache (`sleep` is a no-op) -> publish. A run cut short by a rate limit or the quota guard sends no alerts and leaves
+  the saved state alone. If notifications are not ready (no Bark key) the alerts are skipped, the page still updates and shows
+  why. `python3 webapp.py --once --dry` is the same cycle with a `RecordingNotifier` and no save (check before trusting a
+  change). Coins are read `REFRESH_WORKERS` (40) at once; every request first passes the `RateGate`:
   one start every `REFRESH_REQUEST_GAP_S` (15 ms = 66 a second) and at most `REFRESH_WEIGHT_BUDGET` (1500) weight in any rolling
-  `REFRESH_WEIGHT_WINDOW_S` (60 s; a bigger pass is stretched, never dropped). 200 coins take 10 to 11 s (measured; the
+  `REFRESH_WEIGHT_WINDOW_S` (60 s; a bigger run is stretched, never dropped). 200 coins take 10 s (measured; the
   first version, sequential, took about 15 min because each call takes 0.35 s plus the pause). Measured facts that
   shaped it: a klines call weighs 2 and takes about 0.3 s whether it asks for 3 candles or 1000 (so fetching only the
   new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
   price changes from the candles (`change_minutes`) and uses the ticker only when `fetch_changes` is passed; and
-  `ProcessType: Background` in the LaunchAgent made a pass 1.7x slower (16 s instead of 10 s), so `web.sh` sets none. The
-  rules it shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`), pinned
-  by tests against the alert code. `RateGate` stores each request's *expiry time* and only compares it (never
+  `ProcessType: Background` in the LaunchAgent made a run 1.7x slower (16 s instead of 10 s), so `start.sh` sets none. The
+  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`),
+  and `EngineAlertTests` pins that the coins pushed to the phone are exactly the coins the page marks in range, with the
+  same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
 - **Binance quota (keep it safe):** limit 6000 weight/minute/IP, klines = 2 (both read from Binance, not assumed). A
   pass = 1200 weight, peak measured 21 to 22 %. `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
@@ -169,23 +166,32 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   (`apply_changes`: validate a candidate with `load_settings` first, atomic replace, file deleted when empty);
   `config.json` is never rewritten. A hand edit of a key that the overlay also sets is shadowed; the page shows "set on
   website" with a "Use config.json" link.
-- **Pause** = `alerts.paused`: `main()` runs `run_check(settings, None, state)` (state still advances and counts as
+- **Pause** = `alerts.paused`: `run_once()` runs `run_check(settings, None, state)` (state still advances and counts as
   alerted, so resuming does not fire for coins already in range), records due trend / Fear & Greed slots without sending
   them, and `--fear-greed-due` returns early. `--snapshot-now`, `--trend-now`, `--fear-greed-now`, `--test-notify`, the
   iPhone trigger and the battery alert still send.
 
-**Lid-closed server mode (MacBook only, opt-in, macOS launchd deployment only).** `install.sh` offers it (default No)
-only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
+**Lid-closed server mode (MacBook only, opt-in, macOS only).** Switched from the website's Server page
+(`rsiweb/servermode.py`, `GET/POST /api/server-mode`), which runs `server-mode.sh on|off --no-password` and reads
+`status --porcelain`; it is shown only when `ioreg -r -k AppleClamshellState` finds a lid. The website never sees a password:
+the first `./start.sh` (in a terminal) runs `server-mode.sh setup` once (sudo password in the terminal), which installs the sudoers
+rule below; `--no-password` then uses `sudo -n` only. `rule_ready()` parses `sudo -n -l` and requires every command from
+`required_commands()` (including the restore values saved in the backup) to be listed as NOPASSWD, exactly; a general
+`(ALL) ALL` right does not count (it needs a password; an earlier `sudo -l CMD` check was fooled by it). `on` AND `off`
+refuse up front, changing nothing, when that fails (a half-done `off` would stop the watcher but not restore pmset);
+`off --no-password` keeps the rule (`stop.sh` uses it; a full `off`, only by hand, removes it). `server-mode.sh on|off|status|setup` does the work:
 - `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
   AC `sleep` from `pmset -g custom`) are saved first to `.server-mode-backup` (gitignored, `key=value`, read with
   awk and never sourced, never overwritten), together with `lowpower_ac` / `lowpower_batt` (an older backup only gets
-  those keys appended). Next it installs `/etc/sudoers.d/rsi-lidwatch`: NOPASSWD for exactly
-  `/usr/bin/pmset -c|-b lowpowermode 0|1`, checked with `visudo -cf`, installed root:wheel 0440, then proven with
-  `sudo -k; sudo -n`. Finally it installs the LaunchAgent `com.chnoumanejaz.lidwatch` (`KeepAlive`, `ThrottleInterval 10`).
+  those keys appended). Next (interactive `on` and `setup` only) it installs `/etc/sudoers.d/rsi-lidwatch`: NOPASSWD for
+  exactly the commands from `required_commands()` (no wildcards): `/usr/bin/pmset -a disablesleep 1|0|<saved original>`,
+  `-c sleep 0|<saved AC value>`, `-c|-b lowpowermode 0|1`; checked with `visudo -cf`, installed root:wheel 0440, then proven
+  with `sudo -k; sudo -n` and `rule_ready()`. Finally it installs the LaunchAgent `com.chnoumanejaz.lidwatch`
+  (`KeepAlive`, `ThrottleInterval 10`).
   Low Power Mode is not touched while the lid is open.
 - `off`: stops and removes the agent, removes the sudoers rule, restores and verifies the backup values
   (Low Power Mode too when the backup has it), then deletes the backup. It needs no lid,
-  and it is idempotent and safe after a partial setup. `uninstall.sh` calls it.
+  and it is idempotent and safe after a partial setup. `stop.sh` calls it with `--no-password` (rule kept; in a terminal it falls back to the full `off` when the permission is missing).
 - `lidwatch.sh` polls the lid every 3 s (one `ioreg` call, about 15 ms CPU) and acts only on changes. The first
   reading after start takes no action. Closing: run the Shortcut `RSI Pause Media` (Play/Pause set to Pause on
   This Mac: pause only, works for any Now Playing app), mute (osascript), run the Shortcut `RSI Brightness 0`, turn Low Power
@@ -219,17 +225,15 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (166 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (85 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (64 tests, incl. menubar.sh, trigger.sh, web.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_rsi_alert.py` | unittest suite (173 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (104 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
 | `.env.example` | Template for local secrets (`BARK_KEY`, `WEB_PASSWORD_HASH`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
-| `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
-| `menubar.sh` / `menubar/RSIMenu.swift` | Menu bar icon `on\|off\|status`: builds the Swift app, LaunchAgent at login |
 | `trigger.sh` | iPhone trigger `on\|off\|status`: LaunchAgent running `rsi_alert.py --listen` |
-| `web.sh` | Website `on\|off\|status\|password`: LaunchAgent running `webapp.py` |
+| `start.sh` / `stop.sh` | The only commands: start = password (once) + LaunchAgent running `webapp.py` + server mode on (one-time permission via `server-mode.sh setup`); stop = remove the agent + server mode off (rule kept) |
 | `webapp.py` | The command that runs the website (thin; the code is in `rsiweb/`) |
 | `rsiweb/` | The website package (layout below) and `rsiweb/static/`, the browser app |
 | `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset, Low Power Mode sudoers rule, lid watcher agent) |
@@ -331,7 +335,9 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `config.py` | Paths and every tunable limit (no side effects) |
 | `auth.py` | Password hash / verify, `.env` writer, `Auth` (sessions, login slowdown), session cookie |
 | `state.py` | `StateReader`: read-only, mtime-cached `state.json`, `last_check()` |
-| `dashboard.py` | `compute_row()` (one coin), `DashboardStore`, `Refresher` thread, `dashboard_payload()`, cache file |
+| `dashboard.py` | `compute_row()` (one coin), `DashboardStore`, `RateGate`, `dashboard_payload()`, cache file |
+| `engine.py` | `Engine` thread (the one run for alerts AND table), `CandleCache`, `RecordingNotifier` |
+| `servermode.py` | `ServerMode`: runs `server-mode.sh ... --no-password`, parses `status --porcelain` |
 | `settings.py` | `FIELD_GROUPS` (what the page may change), `describe_settings()`, `apply_changes()`, `load_for_web()` |
 | `app.py` | `App`: the services the handlers share (auth, store, state reader, wake event, paths, clock) |
 | `server.py` | `Request` / `Response` / `HttpError` / `Router`, the `BaseHTTPRequestHandler` glue (CSRF, login check, static files) |
@@ -343,7 +349,7 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 
 Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, pause
 chip), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
-`views/login.js`, `views/coins.js` (summary tiles that are also the filters, status line, search / sort, the grid) +
+`views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, status line, search / sort, the grid) +
 `coin-card.js` (one coin card) + `coins-legend.js` ("How to read these cards"), `views/settings.js` + `settings-fields.js` +
 `settings-coins.js`. Styles: `style.css` (tokens, shell, settings) and `coins.css` (the Coins page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
@@ -358,7 +364,8 @@ range, orange = at the RSI level, purple = bullish divergence. Every colour is r
 - *A page*: add `static/js/views/<name>.js` and list it in `VIEWS` in `main.js`.
 - *Data for the page*: compute it in `dashboard.py` (one row field, or another store next to `DashboardStore`) and add
   it to `dashboard_payload()`; never call Binance from a request handler.
-- *A background job*: a thread started in `cli.main()` next to the `Refresher`, sharing data through `App`.
+- *A background job*: a thread started in `cli.main()` next to the `Engine`, sharing data through `App`. Anything that sends alerts
+  or writes `state.json` must run inside `Engine._cycle` / `ra.run_once` (one writer), never as a second thread.
 - Keep modules to one concern; tests use injected `fetch` / `sleep` / `clock`, never the network.
 
 ## Config reference (`config.json`)
@@ -403,11 +410,11 @@ bands 20 / 30 / 70. Read `config.json` for the current values rather than assumi
 
 ```bash
 python3 -m unittest -v test_rsi_alert.py test_lidwatch.py test_webapp.py   # run before every commit
-./web.sh status                            # website state, port, tunnel address (read-only)
+./start.sh   /   ./stop.sh                 # the only two commands the owner runs
 python3 webapp.py --no-tunnel              # run the website in the foreground, local only (needs a password set)
 python3 webapp.py --check                  # exit 0 and print the port when the website can start
 ./server-mode.sh status                    # lid-closed server mode state (read-only)
-./menubar.sh status                        # menu bar icon state (read-only)
+python3 webapp.py --once --dry             # one real cycle, sends and saves nothing, prints what it would push
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
 python3 rsi_alert.py --test-notify         # one test push
 python3 rsi_alert.py --trend-now           # send the uptrend list now

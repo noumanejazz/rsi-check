@@ -98,7 +98,7 @@
     "start_date": "2026-12-20"   // first day it sends; every_days counts from this day
   },
 
-  // ─── Website (webapp.py, ./web.sh on) ───────────────────────────────────
+  // ─── Website (webapp.py, started by ./start.sh) ─────────────────────────
   // Dashboard of every coin plus these settings. Changes made on the website are saved to config.web.json
   // and win over this file; delete a key there (or use "reset" on the website) to go back to this file.
   "web": {

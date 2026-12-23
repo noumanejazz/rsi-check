@@ -179,6 +179,14 @@ class Auth:
             expires = self._sessions.get(_digest(token))
             return expires is not None and expires > self._clock()
 
+    def change_password(self, new_hash: str) -> None:
+        """Switches to a new password hash. Every device is logged out: its login was made under the old password."""
+        with self._lock:
+            self._hash = new_hash
+            self._sessions = {}
+            self._failures = {}
+            self._save()
+
     def logout(self, token: Optional[str]) -> None:
         with self._lock:
             if self._sessions.pop(_digest(token or ""), None) is not None:

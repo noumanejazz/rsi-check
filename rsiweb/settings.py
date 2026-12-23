@@ -81,8 +81,9 @@ FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
         Field("top_coins.total", "int", "Coins in all", "Yours included.", 100, 1, ra.TOP_COINS_MAX),
         Field("top_coins.exclude", "symbols", "Never add", "Symbols such as PEPEUSDT.", []),
     )),
-    ("Website", (
-        Field("web.refresh_minutes", "int", "Refresh the table every (minutes)", "", 5, 1, 60),
+    ("Schedule", (
+        Field("web.refresh_minutes", "int", "Run everything every (minutes)",
+              "One run reads all coins, sends the alerts and refreshes this page. A run takes about 10 seconds.", 5, 1, 60),
     )),
 )
 FIELDS: Dict[str, Field] = {f.key: f for _, fields in FIELD_GROUPS for f in fields}

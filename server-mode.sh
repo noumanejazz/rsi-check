@@ -1,30 +1,37 @@
 #!/usr/bin/env bash
 # Lid-closed server mode for a MacBook running the RSI launchd job.
-# Usage: ./server-mode.sh on|off|status
+# Usage: ./server-mode.sh on|off|status|setup [--no-password|--porcelain]
+#   setup  ONE time, in a terminal: asks for your Mac password and installs a narrow sudoers rule that lists exactly the
+#          power commands this script needs (disablesleep, AC sleep, Low Power Mode). The website then switches server
+#          mode on and off with `--no-password` and never sees a password.
 #   on     keep the Mac awake with the lid closed (pmset), allow the watcher to toggle Low Power Mode
 #          (narrow sudoers rule) and start the lid watcher (lidwatch.sh)
 #   off    stop the watcher, remove the sudoers rule, restore your original power settings
 #          (safe to run any number of times)
 #   status show the sleep setting, Low Power Mode, the watcher, the lid and the helper shortcuts
+#   --no-password  (on / off, used by the website) use `sudo -n` only: never prompt, and `off` keeps the sudoers rule so
+#                  the next `on` from the website works. Refuses, changing nothing, when the rule is missing or too old.
+#   --porcelain    (status) machine-readable key=value lines for the website
 # Turn it OFF before putting the laptop in a bag: an awake laptop in a closed bag can overheat.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LW_LABEL="com.chnoumanejaz.lidwatch"
-RSI_LABEL="com.chnoumanejaz.rsialert"
 LW_PLIST="${SERVER_MODE_PLIST:-$HOME/Library/LaunchAgents/$LW_LABEL.plist}"
-RSI_PLIST="$HOME/Library/LaunchAgents/$RSI_LABEL.plist"
 SUDOERS="${SERVER_MODE_SUDOERS:-/etc/sudoers.d/rsi-lidwatch}"
+NOPASS=0
+[[ "${2:-}" == "--no-password" ]] && NOPASS=1
+PMSET=/usr/bin/pmset
 
 # shellcheck source=lidwatch.sh
 source "$DIR/lidwatch.sh" --functions-only   # BACKUP, backup_value, lid_state, lock_delay_immediate, SHORTCUT_*
 
 die() { echo "error: $*" >&2; exit 1; }
 
-# Run from the menu bar icon there is no terminal: the app sets SUDO_ASKPASS to its password dialog, and
-# sudo only uses that with -A. From Terminal, sudo asks in the terminal as usual.
+# From a terminal sudo asks for the password as usual. With --no-password (the website) it is `sudo -n`: it never
+# prompts, it just refuses when the sudoers rule does not allow the command.
 sudo() {
-  if [[ -n "${SUDO_ASKPASS:-}" && ! -t 0 ]]; then command sudo -A "$@"; else command sudo "$@"; fi
+  if (( NOPASS )); then command sudo -n "$@"; else command sudo "$@"; fi
 }
 
 is_macos() { [[ "$(uname -s)" == "Darwin" ]]; }
@@ -100,17 +107,54 @@ save_originals() {
   echo "  to $BACKUP"
 }
 
-# Lets the watcher toggle Low Power Mode without a password: exactly these four commands, nothing else.
+# The commands the website and the lid watcher run through sudo, one per line, exactly (no wildcards). The restore
+# values are the ones saved in the backup (or, before the first `on`, the current ones, which are the originals).
+required_commands() {
+  local sd ac
+  sd="$(backup_value disablesleep)"; [[ -n "$sd" ]] || sd="$(read_sleep_disabled)"
+  ac="$(backup_value ac_sleep)";     [[ -n "$ac" ]] || ac="$(read_ac_sleep)"
+  is_number "$sd" && is_number "$ac" || return 1
+  printf '%s\n' "$PMSET -a disablesleep 1" "$PMSET -a disablesleep 0" "$PMSET -a disablesleep $sd" \
+    "$PMSET -c sleep 0" "$PMSET -c sleep $ac" \
+    "$PMSET -c lowpowermode 0" "$PMSET -c lowpowermode 1" "$PMSET -b lowpowermode 0" "$PMSET -b lowpowermode 1" | awk '!seen[$0]++'
+}
+
+# The commands sudo allows this user WITHOUT a password, one per line, exactly as the rules list them (`sudo -n -l` only
+# lists, it changes nothing). A general "(ALL) ALL" right does not count: it needs a password.
+passwordless_commands() {
+  command sudo -n -l 2>/dev/null | awk '
+    /^[[:space:]]*\(.*\)[[:space:]]/ { np = ($0 ~ /NOPASSWD:/); if (np) sub(/^.*NOPASSWD:[[:space:]]*/, ""); else next }
+    np { n = split($0, parts, /,[[:space:]]*/)
+         for (i = 1; i <= n; i++) { gsub(/^[ \t]+|[ \t]+$/, "", parts[i]); if (parts[i] != "") print parts[i] } }'
+}
+
+# True when every required command is allowed without a password (or the user has passwordless ALL).
+rule_ready() {
+  local cmds allowed line
+  cmds="$(required_commands)" || return 1
+  allowed="$(passwordless_commands)"
+  grep -Fxq "ALL" <<<"$allowed" && return 0
+  while IFS= read -r line; do
+    grep -Fxq "$line" <<<"$allowed" || return 1
+  done <<<"$cmds"
+}
+
+# Lets the website and the watcher change these power settings without a password: exactly the commands from
+# required_commands, nothing else.
 install_sudoers_rule() {
-  local user tmp current
+  local user tmp current cmds line first=1
   user="$(id -un)"
   [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected user name '$user'. Run ./server-mode.sh off to undo."
+  cmds="$(required_commands)" || die "could not read the current power settings. Run ./server-mode.sh off to undo."
   tmp="$(mktemp -t rsi-lidwatch)" || die "mktemp failed. Run ./server-mode.sh off to undo."
   {
     echo "# Installed by rsi-alert server-mode.sh (removed by ./server-mode.sh off)."
-    echo "# Lets the lid watcher switch Low Power Mode on lid close/open. Nothing else."
-    echo "$user ALL=(root) NOPASSWD: /usr/bin/pmset -c lowpowermode 0, /usr/bin/pmset -c lowpowermode 1, \\"
-    echo "    /usr/bin/pmset -b lowpowermode 0, /usr/bin/pmset -b lowpowermode 1"
+    echo "# Lets the website and the lid watcher switch server mode and Low Power Mode. Exactly these commands, nothing else."
+    while IFS= read -r line; do
+      if (( first )); then printf '%s ALL=(root) NOPASSWD: %s' "$user" "$line"; first=0
+      else printf ', \\\n    %s' "$line"; fi
+    done <<<"$cmds"
+    echo
   } >"$tmp" || { rm -f "$tmp"; die "could not write $tmp. Run ./server-mode.sh off to undo."; }
   if ! visudo -cf "$tmp" >/dev/null; then
     rm -f "$tmp"
@@ -124,8 +168,9 @@ install_sudoers_rule() {
   # Prove it works without a cached password: re-apply the current AC value (no actual change).
   current="$(read_lowpower_ac)"
   sudo -k
-  sudo -n /usr/bin/pmset -c lowpowermode "$current" \
+  command sudo -n "$PMSET" -c lowpowermode "$current" \
     || die "the sudoers rule $SUDOERS does not work (sudo -n refused). Run ./server-mode.sh off to undo."
+  rule_ready || die "the sudoers rule $SUDOERS does not cover every command. Run ./server-mode.sh off to undo."
 }
 
 install_watcher() {
@@ -165,21 +210,27 @@ cmd_on() {
   is_macos || die "server mode is for macOS only"
   has_lid || die "no lid found ('ioreg -r -k AppleClamshellState' is empty): this looks like a desktop Mac," \
                  "and lid-closed server mode is for MacBooks only. Nothing changed."
-  echo "Server mode changes power settings, so sudo will ask for your password (it is never stored)."
-  sudo -v || die "sudo failed. Nothing changed."
+  if (( NOPASS )); then
+    rule_ready || die "the one-time permission is missing or out of date. Run ./start.sh in a terminal once" \
+                       "(it asks for your Mac password one time). Nothing changed."
+  else
+    echo "Server mode changes power settings, so sudo will ask for your password (it is never stored)."
+    sudo -v || die "sudo failed. Nothing changed."
+  fi
   save_originals
+  (( NOPASS )) && { rule_ready || die "the permission does not cover your saved original settings. Run ./start.sh in a terminal once. Nothing changed."; }
   sudo pmset -a disablesleep 1 || die "'sudo pmset -a disablesleep 1' failed. Run ./server-mode.sh off to undo."
   sudo pmset -c sleep 0 || die "'sudo pmset -c sleep 0' failed. Run ./server-mode.sh off to undo."
   [[ "$(read_sleep_disabled)" == "1" ]] || die "SleepDisabled did not change to 1. Run ./server-mode.sh off to undo."
   [[ "$(read_ac_sleep)" == "0" ]] || die "AC idle sleep did not change to 0. Run ./server-mode.sh off to undo."
-  install_sudoers_rule
+  (( NOPASS )) || install_sudoers_rule
   install_watcher
 
   echo
   echo "Lid-closed server mode is ON:"
   echo "  - sleep disabled (pmset disablesleep 1, AC idle sleep 0); originals saved in $BACKUP"
   echo "  - lid watcher $LW_LABEL running; log: $DIR/lidwatch.log"
-  echo "  - $SUDOERS lets it switch Low Power Mode (only 'pmset -c|-b lowpowermode 0|1')"
+  echo "  - $SUDOERS lets the website and the watcher change only these power settings (no password)"
   echo "  - lid closed: pause media, mute, brightness 0, Low Power Mode on (charger + battery), lock."
   echo "  - lid opened: Low Power Mode back to normal, brightness 100, volume 20 %, stays locked, media stays paused."
   echo "  - on battery: one critical Bark push at 20 % and one at 10 % (re-armed when the charger is connected)."
@@ -193,7 +244,6 @@ cmd_on() {
     echo "WARNING: 'Require password' is not set to immediately, so closing the lid may not lock the Mac."
     echo "         Set it in System Settings > Lock Screen."
   fi
-  [[ -f "$RSI_PLIST" ]] || echo "NOTE: the RSI job ($RSI_LABEL) is not installed; run ./install.sh for alerts."
   echo "Run ./server-mode.sh off before putting the laptop in a bag: an awake laptop in a bag can overheat."
 }
 
@@ -212,6 +262,12 @@ cmd_off() {
   local did=0 key value uid
   is_macos || { echo "Not macOS: nothing to undo."; return 0; }
   uid="$(id -u)"
+  # From the website: refuse BEFORE touching anything when the saved originals could not be restored without a password
+  # (otherwise the watcher would be stopped and the power settings left changed).
+  if (( NOPASS )) && [[ -f "$BACKUP" ]] && ! rule_ready; then
+    die "the one-time permission is missing or out of date, so the power settings cannot be restored from here." \
+        "Run ./start.sh in a terminal once (or ./server-mode.sh off). Nothing changed."
+  fi
   if watcher_loaded; then
     launchctl bootout "gui/$uid/$LW_LABEL" || die "could not stop $LW_LABEL"
     echo "Stopped lid watcher $LW_LABEL"
@@ -222,8 +278,10 @@ cmd_off() {
     echo "Removed $LW_PLIST"
     did=1
   fi
-  if [[ -f "$SUDOERS" ]]; then
-    echo "Removing the Low Power Mode sudoers rule (sudo may ask for your password)..."
+  if [[ -f "$SUDOERS" ]] && (( NOPASS )); then
+    echo "Keeping the sudoers rule so the website can switch server mode on again."
+  elif [[ -f "$SUDOERS" ]]; then
+    echo "Removing the server mode sudoers rule (sudo may ask for your password)..."
     sudo rm -f "$SUDOERS" || die "could not remove $SUDOERS"
     echo "Removed $SUDOERS"
     did=1
@@ -294,6 +352,39 @@ cmd_status() {
   else echo "Require password:             NOT immediately (closing the lid may not lock)"; fi
 }
 
+# One-time, in a terminal: installs the rule so the website can switch server mode without a password.
+cmd_setup() {
+  is_macos || die "server mode is for macOS only"
+  has_lid || { echo "No lid found (desktop Mac): server mode is not available, nothing to set up."; return 0; }
+  (( NOPASS )) && die "setup needs your Mac password: run it in a terminal without --no-password"
+  echo "One-time setup: sudo asks for your Mac password (it is never stored) to install $SUDOERS."
+  echo "The rule lists exactly the power commands server mode needs; nothing else."
+  sudo -v || die "sudo failed. Nothing changed."
+  install_sudoers_rule
+  echo "Done: the website can now switch server mode on and off. Remove it with ./server-mode.sh off."
+}
+
+# Machine-readable status for the website: key=value lines.
+cmd_status_porcelain() {
+  local lid=none batt src pct left on=0 ready=0
+  if has_lid; then lid="$(lid_state || echo unknown)"; fi
+  if [[ -f "$BACKUP" ]] && watcher_loaded; then on=1; fi
+  if has_lid && rule_ready; then ready=1; fi
+  echo "has_lid=$(has_lid && echo 1 || echo 0)"
+  echo "on=$on"
+  echo "ready=$ready"
+  echo "lid=$lid"
+  echo "sleep_disabled=$(read_sleep_disabled || echo '?')"
+  if batt="$(battery_status)"; then
+    read -r src pct left <<<"$batt"
+    echo "battery=$pct"
+    echo "power=$src"
+  else
+    echo "battery=-"
+    echo "power=-"
+  fi
+}
+
 # Allow `source server-mode.sh --functions-only` for tests.
 # shellcheck disable=SC2317  # `exit` runs when the file is executed rather than sourced
 if [[ "${1:-}" == "--functions-only" ]]; then return 0 2>/dev/null || exit 0; fi
@@ -301,6 +392,7 @@ if [[ "${1:-}" == "--functions-only" ]]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
   on)     cmd_on ;;
   off)    cmd_off ;;
-  status) cmd_status ;;
-  *) echo "usage: $0 on|off|status" >&2; exit 2 ;;
+  setup)  cmd_setup ;;
+  status) if [[ "${2:-}" == "--porcelain" ]]; then cmd_status_porcelain; else cmd_status; fi ;;
+  *) echo "usage: $0 on|off|status|setup [--no-password|--porcelain]" >&2; exit 2 ;;
 esac

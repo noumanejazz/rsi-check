@@ -1,8 +1,10 @@
 # RSI Alert (Binance → iPhone push via Bark, runs on your Mac)
 
-Checks RSI for your list of Binance coins on an interval you choose when you install (`./install.sh 5s`,
-`2m`, `10m`, `1h`, up to `1d`; default 30 min). It sends up to four kinds of phone notification, each one
-combined message, never one per coin (plus an optional market-wide Fear & Greed push):
+One program does everything: the **website**. Every few minutes (default 5, `web.refresh_minutes`, or set it on the page)
+it reads all your Binance coins at once (about 10 seconds for 200 coins), sends your phone alerts, and refreshes a
+dashboard. The alerts and the dashboard come from the same run and the same candles, so they always agree. You start it
+with one command, `./start.sh`, and stop it with `./stop.sh`. It sends up to four kinds of phone notification, each one combined message, never one
+per coin (plus an optional market-wide Fear & Greed push):
 
 1. **RSI range**: every check where any coin is inside your RSI range, one push listing all of them. It keeps
    alerting each check for as long as RSI stays in range.
@@ -17,8 +19,9 @@ combined message, never one per coin (plus an optional market-wide Fear & Greed 
 6. **Spot snapshot on demand** (optional, Mac only): send "notify" from your iPhone (one tap or "Hey Siri") and get
    the Fear & Greed mood plus every coin's price, 30m/1h/4h RSI with trends, 1h/4h/1d/7d change and a 🟢 on coins with
    a bullish divergence. See [iPhone trigger](#iphone-trigger-snapshot-on-demand).
-7. **Website** (optional, Mac only): every coin with its RSI, trend and alert status, and a settings page, in any
-   browser with nothing to install, plus one switch that mutes every push. See [Website](#website-every-coin-and-your-settings-in-any-browser).
+7. **Website** (the main program, Mac only): every coin with its RSI, trend and alert status, a settings page, the
+   switch that mutes every push, and the switch for lid-closed server mode. Nothing to install on the phone or laptop you
+   open it from. See [Website](#website-the-main-program).
 
 No paid services, no pip installs.
 
@@ -178,50 +181,27 @@ The coin must also be in `coins`.
 }
 ```
 
-## 4. Verify, then install
+## 4. Verify, then start
 
 ```bash
 python3 rsi_alert.py --dry-run      # compare these RSI numbers to TradingView
-./install.sh                        # every 30 min (default)
-./install.sh 5m                     # or any interval: 5s  30s  2m  10m  1h  1d  (a bare number = seconds)
+./start.sh                          # start everything
+./stop.sh                           # stop everything
 ```
 
-The interval is a number plus `s`, `m`, `h` or `d`, from `1s` to `1d` (1 day is the maximum). At each run you
-get the RSI range push and, if turned on, the RSI level push and the divergence push. The uptrend list goes out at the
-times in `trend.daily_list_times`.
+That is all you run. `./start.sh` starts the website, which does everything (reads the coins, sends the alerts, serves the
+dashboard), and on a MacBook switches server mode on. It also starts again at every login. `./stop.sh` stops the website
+(so the alerts stop too) and switches server mode off, putting your power settings back. Everything else (settings, pausing
+notifications, server mode on and off, the password) is on the website, see [Website](#website-the-main-program).
+The first `./start.sh` asks in the terminal for a website password (once) and, on a MacBook, for your Mac password (once).
 
-The installer runs a dry run and sends a test notification before scheduling.
-
-Good to know about the interval:
-- **The real gap is run time + interval.** One run takes about 20 s for 31 coins. launchd never overlaps runs and
-  waits the interval after a run ends, so `5s` is a new run about every 25 s.
-  (The installer also lowers launchd's own 10 s minimum when you pick under 10 s, otherwise `5s` would run every 10 s.)
+- **One run does it all.** Each run (every `web.refresh_minutes`, 5 by default, set on the page) reads all coins in
+  parallel, then checks the range, level and divergence alerts and the trend list and Fear & Greed pushes on those same
+  candles, saves `state.json`, and refreshes the table. A manual `python3 rsi_alert.py` waits for the website's run and
+  never overlaps it (they share a lock), so you can never get a double alert.
 - **Pushes per coin are capped.** While a coin stays in range, at the level or in a divergence it is pushed on the first
-  `other.alerts_per_entry` checks (3), then quiet until it leaves and comes back. Set `other.alert_once_per_entry` to
-  `true` for just 1 (this works on the Mac because `state.json` is kept).
-- **Long intervals delay the trend list.** It is sent on the first run after 00:00 and 12:00, so with `1h` it can be
-  up to an hour late. Use `30m` or less to keep it on time.
-
-### Menu bar icon (optional): start and stop with a click
-
-```bash
-./menubar.sh on       # once: builds "RSI Alert.app" into ~/Applications and starts it at every login
-```
-
-It needs `swiftc` from the Xcode Command Line Tools (`xcode-select --install`). Nothing else is installed.
-
-- **Left click** shows the status and has: Start/Stop, **Interval** (1 min to 1 h; remembered and used for every
-  start; picking one while running restarts with it), **Turn Server Mode On/Off** (MacBooks only), the logs and Quit.
-- **Right click** (or Control-click) starts the alerts (runs `./install.sh` with the chosen interval, **5 min** until you
-  pick one, so you get the dry run and the test push) or stops everything (`./uninstall.sh`: the alerts **and**
-  server mode). While a script runs the icon is an hourglass.
-- Icon: dimmed chart = stopped, chart = running, chart in a circle = running with server mode on.
-- Server mode needs your Mac password, also when a right click stops it: a password dialog appears (sudo's
-  `SUDO_ASKPASS`; it is never stored).
-- If a start fails (bad config, no network), an alert shows the last lines of the output.
-- The icon follows what launchd really runs, so `./install.sh` / `./uninstall.sh` from Terminal also show up.
-- Quit hides it until the next login. `./menubar.sh off` removes it for good (the alerts keep their state),
-  `./menubar.sh status` shows it. Log: `menubar.log`. After moving the repo folder, run `./menubar.sh on` again.
+  `other.alerts_per_entry` runs (3), then quiet until it leaves and comes back. Set `other.alert_once_per_entry` to
+  `true` for just 1.
 
 ### iPhone trigger: snapshot on demand
 
@@ -278,83 +258,90 @@ words are ignored and logged. Requests older than 2 minutes (sent while the Mac 
 ignored. Edits to `config.json` apply to the next request, no restart needed, and when `rsi_alert.py` changes (an
 update) the listener restarts itself with the new code within a minute. If a request fails (for example a mistake in
 `config.json`) you get a short **⚠️ Spot snapshot failed** push with the reason instead of nothing. Log: `trigger.log`.
-`./trigger.sh status` shows it, `./trigger.sh off` removes it. It is independent of `install.sh` / `uninstall.sh`
-(like the menu bar icon), so stopping the alerts does not stop the trigger.
+`./trigger.sh status` shows it, `./trigger.sh off` removes it. It is a separate login item from the website, so
+stopping the website does not stop the trigger.
 
-### Website: every coin and your settings in any browser
+### Website: the main program
 
-`./web.sh on` starts a small website on the Mac, next to the alerts. Nothing to install on the phone or laptop you
-open it from. It shows **every coin** (yours and the top coins) with its RSI on its timeframe, the 30m / 1h / 4h RSI
-and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
-how many pushes have gone out for it. Search, filters and sorting are built in. A settings page changes what you
-would otherwise edit in `config.json`, and one switch, **Notifications on / paused**, mutes every push while the
-website keeps working.
+`./start.sh` starts it. It reads **every coin** (yours and the top coins) once per run and uses that one reading for
+two things: your phone alerts and the dashboard. The dashboard shows each coin's RSI on its timeframe, the 30m / 1h / 4h
+RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
+how many pushes have gone out for it. Search, filters and sorting are built in. The **Settings** page changes what you
+would otherwise edit in `config.json` and changes the password, one switch, **Notifications on / paused**, mutes every
+push, and the **Server** page switches lid-closed server mode.
 
 1. Optional, for opening it away from home: `brew install cloudflared`. Without it the site only works on the Mac
    at `http://127.0.0.1:8765`.
-2. `./web.sh on`. The first time it asks for a password (12 characters or more; only a salted hash goes into
-   `.env`) and prints the address.
+2. `./start.sh`. The first time it asks for a website password (12 characters or more; only a salted hash goes into
+   `.env`) and prints the address. On a MacBook it also asks for your Mac password once, in the terminal, to allow server
+   mode to be switched from the page (see [Lid-closed server mode](#lid-closed-server-mode-macbook)).
 
 Anyone with the address **and** the password can open it, so use a long password. The address is a free Cloudflare
 "quick tunnel" (`https://random-words.trycloudflare.com`): it changes whenever the tunnel restarts, and Cloudflare
 offers it for testing, without an uptime guarantee. Each new address is sent to your phone as a Bark push (group
-`rsi-web`) and kept in `web.url`; `./web.sh status` shows it. You log in once per device (the login lasts a year and
-survives restarts; iCloud Keychain can fill the password in); changing the password with `./web.sh password` logs every
-device out. Wrong passwords are slowed down (after 5 from one
-address the wait grows from 1 minute to 1 hour).
+`rsi-web`) and kept in `web.url`. You log in once per device (the login lasts a year and survives restarts; iCloud
+Keychain can fill the password in). Change the password under Settings → Password (it logs every other device out).
+Forgot it? Delete the `WEB_PASSWORD_HASH=` line in `.env` and run `./start.sh`: it asks for a new one. Wrong passwords are
+slowed down (after 5 from one address the wait grows from 1 minute to 1 hour).
 
 - If the tunnel address does not open: it can take a while to become reachable after it is created, and
   Cloudflare gives no guarantee for quick tunnels. `web.log` shows what `cloudflared` reports (a `Registered tunnel
   connection` line means it is connected). For something dependable use a named tunnel on your own domain instead.
 - **Settings you save on the website** go to `config.web.json` and win over `config.json`, whose comments are never
   touched. Each overridden setting is marked "set on website" with a "Use config.json" link; delete
-  `config.web.json` to go back to `config.json` entirely. The alert run and the iPhone trigger read both files on
-  their next run, so a change needs no restart.
+  `config.web.json` to go back to `config.json` entirely. The next run uses them, no restart needed. The same settings
+  apply to the alerts and the page because there is one run.
 - **Pause notifications** sets `alerts.paused`: coins are still checked and tracked, but nothing is pushed, and the
   uptrend list and Fear & Greed pushes due meanwhile are skipped rather than sent late. Coins already in range when
   you resume stay quiet until they leave and come back. The iPhone snapshot, test pushes and the Mac battery alert
   are not paused.
-- The table is recomputed by the website itself every `web.refresh_minutes` (default 5). It reads up to 40 coins at once
-  at about 66 Binance requests a second, so **200 coins take about 10 seconds** (10 to 11 s measured), and each row
-  appears as soon as its coin is done. It never writes `state.json`.
+- **One refresh time.** `web.refresh_minutes` (default 5, 1 to 60; "Run everything every" on the Settings page) is how
+  often a run happens. A run reads up to 40 coins at once at about 66 Binance requests a second, so **200 coins take
+  about 10 seconds**, then the alerts are checked on the same data in a moment. "Alerts last checked" on the page is that
+  run, and turns red if three runs in a row are missed. Because the website sends your alerts, keep it running: it
+  restarts itself within 10 seconds if it ever stops.
 - **Binance quota.** Binance allows 6000 request weight a minute per IP, shared by everything on this Mac; a candle
-  request weighs 2 (the same for 3 candles or 1000, so fetching less would not help). A pass of 200 coins is 600
+  request weighs 2 (the same for 3 candles or 1000, so fetching less would not help). A run of 200 coins is 600
   requests = 1200 weight and peaks at about 21 % of the limit (measured). Three guards keep it safe: the website caps
-  itself at 1500 weight in any rolling minute (a bigger pass is stretched, never dropped), it reads Binance's own
-  used-weight meter every 25 coins (above 40 % it pauses 15 s, above 60 % it ends the pass and waits a minute), and
-  a single HTTP 429 or 418 pauses every request (1 minute, or 5 minutes for 418). `web.log` prints the peak after each
-  pass. The 1h / 4h / 1d / 7d price changes on the cards are worked out from the candles already read (no extra
-  requests); the phone snapshot uses Binance's rolling figures, so the two can differ slightly. With
-  `web.refresh_minutes` at 1 the website uses about a fifth of the limit for 10 s out of every minute.
-- `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `web.log`.
-  `./web.sh password` changes the password, `./web.sh off` removes the site (your password and `config.web.json`
-  stay). Like the menu bar icon, it is independent of `install.sh` / `uninstall.sh`.
+  itself at 1500 weight in any rolling minute (a bigger run is stretched, never dropped), it reads Binance's own
+  used-weight meter every 25 coins (above 40 % it pauses 15 s, above 60 % it ends the run and waits a minute), and
+  a single HTTP 429 or 418 pauses every request (1 minute, or 5 minutes for 418); a run cut short like that sends no
+  alerts from half-read data. `web.log` prints the peak after each run. The 1h / 4h / 1d / 7d price changes on the cards
+  are worked out from the candles already read (no extra requests); the phone snapshot uses Binance's rolling figures,
+  so the two can differ slightly.
+- Check before trusting it: `python3 webapp.py --once --dry` runs one real cycle, sends nothing and saves nothing, and
+  prints how many coins are in range and which pushes it would have sent.
+- `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `web.log`. `./stop.sh` stops the
+  website and turns server mode off (your password and `config.web.json` stay); `./start.sh` starts it again.
 
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
 
 - Keep it on the charger with the lid open (or closed only with an external display attached).
 - System Settings → Battery → Options → turn on **Prevent automatic sleeping on power adapter when the display is off**.
   Or in Terminal: `sudo pmset -c sleep 0` (display can still turn off).
-- Lock with Ctrl+Cmd+Q. The job keeps running.
+- Lock with Ctrl+Cmd+Q. The website (and with it the alerts) keeps running.
 
 If the Mac sleeps anyway, missed checks are skipped and one check runs on wake.
 
 ## Lid-closed server mode (MacBook)
 
 Optional. It keeps a MacBook running the checks 24/7 **with the lid closed** and no external display.
-`./install.sh` asks `Enable lid-closed server mode? [y/N]` after installing, but only on a Mac with a lid.
-On a desktop Mac it says so and skips the question. It never runs on GitHub Actions.
+Switch it on and off on the website's **Server** page (only on a Mac with a lid; a desktop Mac says there is nothing to set).
+One-time setup: the first `./start.sh` asks for your Mac password once. It never runs on GitHub Actions.
 
 What it does:
-- **Never sleeps**: `sudo pmset -a disablesleep 1` and `sudo pmset -c sleep 0` (sudo asks for your password,
-  which is never stored). Your original values are saved first in `.server-mode-backup` (gitignored).
+- **Never sleeps**: `pmset -a disablesleep 1` and `pmset -c sleep 0`. Your original values are saved first in
+  `.server-mode-backup` (gitignored) and put back when you switch it off.
 - **Lid closed**: pauses whatever is playing (music, Spotify, YouTube, ...), mutes audio, sets brightness to 0, turns **Low Power Mode on** (charger and battery) and locks the Mac
   (`pmset displaysleepnow`, which locks because *Require password* is set to *immediately*).
 - **Lid opened**: puts Low Power Mode back to your normal values, sets brightness to 100 % and volume to 20 % (unmuted).
   It does **not** unlock (you type your password as usual) and does **not** resume playback.
-- **Low Power Mode needs root**, so `on` installs a narrow sudo rule, `/etc/sudoers.d/rsi-lidwatch`. It lets your user run
-  exactly `/usr/bin/pmset -c|-b lowpowermode 0|1` without a password, and nothing else. The rule is checked with
-  `visudo` before it goes in, and `off` removes it.
+- **Power settings need root**, so the one-time setup (the first `./start.sh`, or `./server-mode.sh setup`) installs a
+  narrow sudo rule, `/etc/sudoers.d/rsi-lidwatch`. It lets your user run exactly these commands without a password:
+  `pmset -a disablesleep 0|1`, `pmset -c sleep 0` and your original AC sleep value, and `pmset -c|-b lowpowermode 0|1`.
+  No wildcards, nothing else. The rule is checked with `visudo` before it goes in. The website switches server mode with
+  `sudo -n` (never prompts) and never sees your Mac password. `./stop.sh` keeps the rule (so the next `./start.sh` asks nothing); `./server-mode.sh off`
+  in a terminal removes it.
 - A small watcher (LaunchAgent `com.chnoumanejaz.lidwatch`, `lidwatch.sh`) checks the lid every 3 s and acts only when
   it changes. Its log is `lidwatch.log`, capped at 256 KB (rotated to `lidwatch.log.1`).
 - **Battery alert**: while on battery power, it sends one **critical** Bark push, `🪫 Mac battery 20%`, when the battery
@@ -373,8 +360,8 @@ System Settings → Lock Screen → *Require password after screen saver begins 
 
 ```bash
 ./server-mode.sh status   # disablesleep, Low Power Mode, watcher running?, sudo rule, lid open/closed, shortcuts
-./server-mode.sh off      # before the bag: normal sleep restored, watcher stopped
-./server-mode.sh on       # back at home
+./server-mode.sh setup    # the one-time permission (asks your Mac password once; the first ./start.sh does it for you)
+./server-mode.sh off      # before the bag, from a terminal (the website's Server page does the same)
 ```
 
 > **Turn it off before putting the laptop in a bag.** `disablesleep` applies on battery too, and an awake laptop in a
@@ -384,22 +371,21 @@ Good to know:
 - With an external display attached, closing the lid still mutes and locks.
 - If *Automatically adjust brightness* is on (System Settings → Displays), macOS may lower the 100 % level afterwards.
 - `disablesleep` is an undocumented pmset flag. `status` shows its real value if a macOS update ever changes it.
-- `./uninstall.sh` (or `./server-mode.sh off`) removes the sudo rule and restores your exact original values
-  (sleep and Low Power Mode). It is safe to run twice, and safe after a
-  partial setup.
+- `./stop.sh` restores your exact original values and keeps the sudo rule; `./server-mode.sh off` in a terminal also removes
+  the rule. Both restore your exact original values
+  (sleep and Low Power Mode). It is safe to run twice, and safe after a partial setup. Switching it off on the website
+  restores the values too but keeps the rule, so the page can switch it on again.
 
 ## Day to day
 
 | Task | Command |
 |---|---|
-| See activity | `tail -f ~/rsi-alert/rsi_alert.log` |
-| Change coins or range | edit `config.json` (takes effect next run, no reinstall) |
-| Change interval | `./install.sh 10m` (reinstalls with the new interval) |
-| Stop | `./uninstall.sh` (also turns off lid-closed server mode) |
-| Lid-closed server mode | `./server-mode.sh on\|off\|status` |
-| Menu bar icon | `./menubar.sh on\|off\|status` (then click instead of typing) |
+| See activity | the website, or `tail -f ~/rsi-alert/web.log` |
+| Change coins or range | the website's Settings page (or edit `config.json`; takes effect next run) |
+| Start / stop everything | `./start.sh` / `./stop.sh` (stop also turns server mode off) |
+| Settings, pause, server mode, password, address | on the website |
+| Check a run without sending | `python3 webapp.py --once --dry` |
 | iPhone trigger | `./trigger.sh on\|off\|status` (snapshot on demand from the phone) |
-| Website | `./web.sh on\|off\|status\|password` (dashboard and settings in any browser) |
 | Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py test_webapp.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 | Send the Fear & Greed push now | `python3 rsi_alert.py --fear-greed-now` |
@@ -439,7 +425,7 @@ Free and unlimited on a **public** repository. Your Bark key stays private in Gi
 3. Repo → Settings → Secrets and variables → Actions → **New repository secret**:
    name `BARK_KEY`, value = your Bark URL or key.
 4. Repo → Actions → **RSI check** → Run workflow. Then **Twice-daily trend** → Run workflow. Check your iPhone.
-5. Stop the Mac copy so you don't get double alerts: `./uninstall.sh`.
+5. Stop the Mac copy so you don't get double alerts: `./stop.sh`.
 
 Notes:
 - To change coins or range: edit `config.json`, commit, push. Takes effect on the next run.
@@ -448,7 +434,7 @@ Notes:
   needed. Its hourly workflow does nothing on the other hours. If GitHub skips a run, that push is missed
   (nothing is saved between runs, so it can't catch up).
 - The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Every check pushes here while a coin matches (see below).
-- `install.sh` and its interval (`5s`, `10m`, `1d`) are for the Mac install only. GitHub's shortest schedule is 5 minutes.
+- The Mac website's refresh time (`web.refresh_minutes`) is for the Mac only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.
 - GitHub can start scheduled runs 5-15 min late when busy.

@@ -82,8 +82,11 @@ export const coinsView = {
       } else {
         status.append(h('span', null, `Table updated ${ago(age)}`));
       }
-      status.append(h('span', { class: meta.engineStale ? 'down' : '', title: 'The alert run that sends your pushes' },
-        `Alerts last checked ${ago(meta.engineLastRun == null ? null : meta.now - meta.engineLastRun)}`));
+      const every = meta.refreshMinutes ? ` · every ${meta.refreshMinutes} min` : '';
+      const took = meta.cycleSeconds != null ? ` (took ${Math.round(meta.cycleSeconds)} s)` : '';
+      status.append(h('span', { class: meta.engineStale ? 'down' : '',
+        title: 'One run reads every coin, sends the phone alerts and refreshes this page. Red = it missed three runs in a row.' },
+      `Alerts last checked ${ago(meta.engineLastRun == null ? null : meta.now - meta.engineLastRun)}${took}${every}`));
       if (meta.failed) status.append(h('span', null, `${meta.failed} coin${meta.failed === 1 ? '' : 's'} could not be read`));
       status.append(h('button', { class: 'link', onclick: refreshNow }, 'Refresh now'));
 

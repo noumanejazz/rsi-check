@@ -3,10 +3,11 @@ import { h, clear } from './dom.js';
 import { mountLogin } from './views/login.js';
 import { coinsView } from './views/coins.js';
 import { settingsView } from './views/settings.js';
+import { serverView } from './views/server.js';
 
 // To add a page: write js/views/<name>.js exporting { id, label, mount(root, ctx) } and list it here.
 // mount() returns { update?(dashboard), destroy?() }; update() is called with every dashboard poll.
-const VIEWS = [coinsView, settingsView];
+const VIEWS = [coinsView, settingsView, serverView];
 const POLL_MS = 15000;
 
 const root = document.getElementById('app');

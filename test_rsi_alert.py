@@ -989,6 +989,95 @@ def _no_changes(symbols, window):
     raise ra.FetchError("ticker down")
 
 
+class RunOnceTests(unittest.TestCase):
+    """The run the CLI and the website share: prepare_run + run_once, the lock, and no network when `fetch` is a cache."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+        self.state_path = self.tmp / "state.json"
+        self.walk = [100.0 * (1 + 0.01 * ((i * 37) % 11 - 5) / 5) for i in range(300)]
+        self.calls = []
+
+    def settings(self, **kw):
+        base = dict(watches=(watch(symbol="BTCUSDT", low=0, high=100), watch(symbol="ETHUSDT", low=0, high=100)),
+                    use_closed_candle=False, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
+                    notify_telegram=False, notify_macos=False)
+        base.update(kw)
+        return ra.Settings(**base)
+
+    def cache_fetch(self, w, closed):
+        self.calls.append((w.symbol, w.interval))
+        return ra.Closes(self.walk)
+
+    def do_run(self, notifier, settings=None, **kw):
+        plan = ra.prepare_run(settings or self.settings(), state_path=self.state_path)
+        return ra.run_once(plan, notifier, fetch=self.cache_fetch, sleep=lambda s: None, state_path=self.state_path, **kw)
+
+    def test_pushes_state_and_no_sleeping_with_a_cache_as_fetch(self):
+        notifier = FakeNotifier()
+        failures = self.do_run(notifier)
+        self.assertEqual(failures, 0)
+        self.assertEqual(len(notifier.sent), 1)                      # one combined range push for both coins
+        saved = json.loads(self.state_path.read_text())
+        self.assertTrue(all(v["inside"] for k, v in saved.items() if k.startswith("spot:")))
+        self.assertEqual({sym for sym, _ in self.calls}, {"BTCUSDT", "ETHUSDT"})
+
+    def test_a_dry_run_sends_and_saves_nothing(self):
+        failures = self.do_run(None, save=False)
+        self.assertEqual(failures, 0)
+        self.assertFalse(self.state_path.exists())
+
+    def test_paused_tracks_state_but_sends_nothing(self):
+        notifier = FakeNotifier()
+        self.do_run(notifier, settings=self.settings(paused=True))
+        self.assertEqual(notifier.sent, [])
+        self.assertTrue(self.state_path.exists())                    # the muted run still counts the pushes
+        self.do_run(notifier, settings=self.settings(paused=False, repeat_alerts=False))
+        self.assertEqual(notifier.sent, [])                          # once-per-entry: already counted while muted
+
+    def test_a_failed_coin_counts_as_a_failure_and_keeps_its_state(self):
+        def flaky(w, closed):
+            if w.symbol == "ETHUSDT":
+                raise ra.FetchError("down")
+            return ra.Closes(self.walk)
+        plan = ra.prepare_run(self.settings(), state_path=self.state_path)
+        notifier = FakeNotifier()
+        self.assertEqual(ra.run_once(plan, notifier, fetch=flaky, sleep=lambda s: None, state_path=self.state_path), 1)
+        self.assertEqual(len(notifier.sent), 1)
+
+    def test_the_lock_allows_one_run_at_a_time_and_is_released(self):
+        lock = self.tmp / "lock"
+        with ra.engine_lock(lock) as first:
+            self.assertTrue(first)
+            with ra.engine_lock(lock) as second:
+                self.assertFalse(second)                             # a manual run during the website's run backs off
+            with ra.engine_lock(lock, wait_s=0.3) as third:
+                self.assertFalse(third)
+        with ra.engine_lock(lock) as again:
+            self.assertTrue(again)
+
+    def test_the_lock_waits_for_a_run_that_finishes(self):
+        import threading
+        import time
+        lock = self.tmp / "lock"
+        started, release = threading.Event(), threading.Event()
+
+        def holder():
+            with ra.engine_lock(lock):
+                started.set()
+                release.wait(5)
+        t = threading.Thread(target=holder)
+        t.start()
+        started.wait(5)
+        threading.Timer(0.4, release.set).start()
+        t0 = time.monotonic()
+        with ra.engine_lock(lock, wait_s=5) as got:
+            self.assertTrue(got)
+            self.assertGreater(time.monotonic() - t0, 0.2)
+        t.join()
+
+
 class KlinesGzipTests(unittest.TestCase):
     ROWS = [[i, "0", str(100 + i + 1), str(100 + i - 1), str(100 + i), "1", 1000 + i, "0", 1, "0", "0", "0"] for i in range(30)]
 
@@ -1999,6 +2088,14 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(len(self.pushes), 1)
         self.run_main(2026, 12, 19, 0, 9, "--fear-greed-now", config=paused)
         self.assertEqual(self.kinds(), ["fear"])
+
+    def test_a_manual_run_backs_off_while_the_website_holds_the_lock(self):
+        with self.mod.engine_lock() as held:
+            self.assertTrue(held)
+            code, kinds = self.run_main(2026, 12, 19, 0, 3)
+        self.assertEqual((code, kinds), (1, []))                     # nothing pushed, nothing saved
+        self.assertFalse((self.tmp / "state.json").exists())
+        self.assertEqual(self.run_main(2026, 12, 19, 0, 3)[0], 0)    # and runs normally once the lock is free
 
     def test_paused_stops_the_hourly_fear_greed_command_too(self):
         c = dict(self.fng_config(), notifications_paused=True)

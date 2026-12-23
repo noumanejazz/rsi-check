@@ -16,3 +16,4 @@ web-sessions.json
 *.log.*
 __pycache__/
 .DS_Store
+.engine.lock

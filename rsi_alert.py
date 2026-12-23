@@ -23,6 +23,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import gzip
 import http.client
 import json
@@ -48,6 +50,7 @@ OVERLAY_NAME = "config.web.json"  # written by the website: its values win over 
 STATE_PATH = BASE_DIR / "state.json"
 ENV_PATH = BASE_DIR / ".env"
 LOG_PATH = BASE_DIR / "rsi_alert.log"
+LOCK_PATH = BASE_DIR / ".engine.lock"  # held for the length of one run: only one program checks and pushes at a time
 
 KLINE_ENDPOINTS: Dict[str, Tuple[str, ...]] = {
     "spot": (
@@ -2040,6 +2043,97 @@ def send_fear_greed(notifier: Notifier, now: datetime,
     return True
 
 
+# --------------------------------------------------------------------------- one run (CLI and website share it)
+
+
+@contextlib.contextmanager
+def engine_lock(path: Optional[Path] = None, wait_s: float = 0.0) -> Iterator[bool]:
+    """Holds an exclusive lock for one run (yields True), or yields False when another run holds it after `wait_s`.
+    The website and a manual `python3 rsi_alert.py` therefore never check, push or write state.json at the same time."""
+    handle = open(path or LOCK_PATH, "a+")
+    got = False
+    try:
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+        yield got
+    finally:
+        if got:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+
+@dataclass
+class RunPlan:
+    """What one run works on: settings with the top coins added, the saved state (pruned to the coins in use) and
+    the meta entries (`__...__` keys: top-coin ranking, last trend / Fear & Greed slots)."""
+    settings: Settings
+    state: Dict[str, Dict[str, Any]]
+    meta: Dict[str, Any]
+    top_failed: int
+
+
+def prepare_run(settings: Settings, state_path: Optional[Path] = None,
+                fetch_top: Callable[[], List[str]] = fetch_top_coins) -> RunPlan:
+    state = load_state(state_path or STATE_PATH)
+    meta = {k: v for k, v in state.items() if k.startswith("__")}
+    settings, top_failed = with_top_coins(settings, meta, fetch=fetch_top)
+    active_keys = {w.key for w in settings.watches}
+    if settings.level_enabled:
+        active_keys |= {level_state_key(w, settings) for w in settings.watches}
+    if settings.divergence_enabled:
+        active_keys |= {divergence_state_key(w) for w in settings.watches}
+    state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
+    return RunPlan(settings, state, meta, top_failed)
+
+
+def run_once(plan: RunPlan, notifier: Optional[Notifier], fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
+             sleep: Callable[[float], None] = time.sleep, no_daily: bool = False,
+             state_path: Optional[Path] = None, save: bool = True) -> int:
+    """One full run: the range / level / divergence pushes, the due trend list and Fear & Greed pushes, then the state is
+    saved. `fetch` can be a cache the caller filled in parallel (the website does), so this does no network work of its own
+    then. Returns the number of failures (0 = all fine). `notifier` None sends nothing; `save` False leaves state.json
+    alone (a dry run)."""
+    settings, meta = plan.settings, plan.meta
+    if settings.paused:
+        # Muted: coins are still checked and tracked (so nothing piles up to be sent on resume), but no push
+        # goes out and each due scheduled push is recorded as done instead of sent late.
+        log.info("notifications are paused (alerts.paused): checking and tracking, sending nothing")
+    muted = settings.paused or notifier is None
+    new_state, failures = run_check(settings, None if muted else notifier, plan.state, fetch, sleep)
+    failures += plan.top_failed
+
+    now = datetime.now()
+    slot = None if no_daily else due_trend_slot(settings, meta, now)
+    if slot:
+        if muted or send_daily_trend(settings, notifier, now, fetch, sleep):
+            meta[DAILY_TREND_KEY] = {"last_slot": slot}
+        else:
+            failures += 1
+    pk = pk_now()
+    fg_slot = None if no_daily else due_fear_greed_slot(settings, meta, pk)
+    if fg_slot:
+        if muted or send_fear_greed(notifier, pk):
+            meta[FEAR_GREED_KEY] = {"last_slot": fg_slot}
+        else:
+            failures += 1
+    new_state.update(meta)
+    if save:
+        try:
+            save_state(new_state, state_path or STATE_PATH)
+        except OSError as exc:
+            log.error("could not save state (duplicate alerts possible next run): %s", exc)
+            failures += 1
+    return failures
+
+
 # --------------------------------------------------------------------------- iPhone trigger (Mac only)
 # The iPhone POSTs a word ("notify") to a secret ntfy topic; `--listen` (LaunchAgent, see trigger.sh)
 # streams that topic and answers with a Bark push. ntfy only relays the word; replies go through Bark.
@@ -2440,42 +2534,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log.error("battery alert failed: %s", exc)
             return EXIT_PARTIAL_FAILURE
 
-    state = load_state()
-    meta = {k: v for k, v in state.items() if k.startswith("__")}
-    settings, top_failed = with_top_coins(settings, meta)
-    active_keys = {w.key for w in settings.watches}
-    if settings.level_enabled:
-        active_keys |= {level_state_key(w, settings) for w in settings.watches}
-    if settings.divergence_enabled:
-        active_keys |= {divergence_state_key(w) for w in settings.watches}
-    state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
-    if settings.paused:
-        # Muted: coins are still checked and tracked (so nothing piles up to be sent on resume), but no push
-        # goes out and each due scheduled push is recorded as done instead of sent late.
-        log.info("notifications are paused (alerts.paused): checking and tracking, sending nothing")
-    new_state, failures = run_check(settings, None if settings.paused else notifier, state)
-    failures += top_failed
-
-    now = datetime.now()
-    slot = None if args.no_daily else due_trend_slot(settings, meta, now)
-    if slot:
-        if settings.paused or send_daily_trend(settings, notifier, now):
-            meta[DAILY_TREND_KEY] = {"last_slot": slot}
-        else:
-            failures += 1
-    pk = pk_now()
-    fg_slot = None if args.no_daily else due_fear_greed_slot(settings, meta, pk)
-    if fg_slot:
-        if settings.paused or send_fear_greed(notifier, pk):
-            meta[FEAR_GREED_KEY] = {"last_slot": fg_slot}
-        else:
-            failures += 1
-    new_state.update(meta)
-    try:
-        save_state(new_state)
-    except OSError as exc:
-        log.error("could not save state (duplicate alerts possible next run): %s", exc)
-        failures += 1
+    with engine_lock() as got:
+        if not got:
+            log.warning("another run (the website, or a manual run) is in progress: skipped")
+            return EXIT_PARTIAL_FAILURE
+        failures = run_once(prepare_run(settings), notifier, no_daily=args.no_daily)
     return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
 
 

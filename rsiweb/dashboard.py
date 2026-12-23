@@ -8,14 +8,12 @@ import os
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import rsi_alert as ra
 
 from . import config
-from .quota import OK, SLOW, STOP, QuotaGuard
 from .state import StateReader
 
 log = ra.log
@@ -97,6 +95,7 @@ class DashboardStore:
         self._updated_at: Optional[float] = None
         self._refreshing = False
         self._started_at: Optional[float] = None
+        self._took: Optional[float] = None
         self._completed_started_at: Optional[float] = None  # when the last pass that finished began
         self._done = 0
         self._total = 0
@@ -118,7 +117,8 @@ class DashboardStore:
             self._done += 1
             self._failed += 1
 
-    def finish(self, symbols: Iterable[str], fear_greed: Optional[Dict[str, Any]], now: float) -> None:
+    def finish(self, symbols: Iterable[str], fear_greed: Optional[Dict[str, Any]], now: float,
+               took: Optional[float] = None) -> None:
         keep = set(symbols)
         with self._lock:
             self._rows = {s: r for s, r in self._rows.items() if s in keep}
@@ -126,6 +126,7 @@ class DashboardStore:
                 self._fear_greed = fear_greed
             self._updated_at, self._refreshing, self._error = now, False, None
             self._completed_started_at = self._started_at
+            self._took = took
 
     def set_error(self, message: str) -> None:
         with self._lock:
@@ -135,7 +136,7 @@ class DashboardStore:
         with self._lock:
             return {"rows": list(self._rows.values()), "fearGreed": self._fear_greed,
                     "updatedAt": self._updated_at, "refreshing": self._refreshing, "startedAt": self._started_at,
-                    "lastPassStartedAt": self._completed_started_at, "progress": [self._done, self._total], "failed": self._failed, "error": self._error}
+                    "lastPassStartedAt": self._completed_started_at, "tookS": self._took, "progress": [self._done, self._total], "failed": self._failed, "error": self._error}
 
     def export(self) -> Dict[str, Any]:
         with self._lock:
@@ -196,10 +197,12 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
     last = state.last_check()
     meta: Dict[str, Any] = {
         "now": now, "updatedAt": view["updatedAt"], "refreshing": view["refreshing"],
-        "passStartedAt": view["startedAt"], "lastPassStartedAt": view["lastPassStartedAt"],
+        "passStartedAt": view["startedAt"], "lastPassStartedAt": view["lastPassStartedAt"], "cycleSeconds": view["tookS"],
         "progress": view["progress"], "failed": view["failed"],
         "error": view["error"] or (f"settings: {settings_error}" if settings_error else None),
-        "engineLastRun": last, "engineStale": last is None or now - last > config.ENGINE_STALE_S}
+        "engineLastRun": last,
+        "engineStale": last is None or now - last > (3 * 60 * settings.web_refresh_minutes + 60 if settings is not None
+                                                     else config.ENGINE_STALE_S)}   # three missed runs
     if settings is not None:
         meta.update({"paused": settings.paused, "refreshMinutes": settings.web_refresh_minutes,
                      "alertLimit": settings.max_alerts_per_entry, "rangeAlert": settings.range_enabled,
@@ -210,7 +213,7 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
     return {"meta": meta, "fearGreed": view["fearGreed"], "rows": rows}
 
 
-# --------------------------------------------------------------------------- background refresher
+# --------------------------------------------------------------------------- pacing
 
 
 class RateGate:
@@ -254,189 +257,3 @@ class RateGate:
     def remaining(self) -> float:
         with self._lock:
             return max(0.0, self._next - self._clock())
-
-
-class Refresher(threading.Thread):
-    """Recomputes the whole table every `web.refresh_minutes`. Coins are read `workers` at a time (each row shows up as
-    soon as it is done) with every request going through one RateGate, so 200 coins take about a minute instead of
-    a quarter of an hour. It makes its own Binance calls, so the alert run is not touched. The top-coin ranking is
-    kept in memory (and taken from state.json, read-only, when the alert run fetched it more recently)."""
-
-    def __init__(self, store: DashboardStore, load_settings: Callable[[], Tuple[ra.Settings, frozenset]],
-                 state: StateReader, stop: threading.Event, wake: threading.Event,
-                 fetch: Callable[[ra.Watch, bool], List[float]] = ra.fetch_closes,
-                 fetch_changes: Optional[Callable[[Sequence[str], str], Dict[str, float]]] = None,
-                 fetch_fear_greed: Callable[[], ra.FearGreed] = ra.fetch_fear_greed,
-                 fetch_top: Callable[[], List[str]] = ra.fetch_top_coins,
-                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
-                 cache_path: Optional[Path] = config.CACHE_PATH, workers: int = config.REFRESH_WORKERS,
-                 request_gap_s: float = config.REFRESH_REQUEST_GAP_S, quota: Optional[QuotaGuard] = None) -> None:
-        super().__init__(name="refresher", daemon=True)
-        self.store, self.load_settings, self.state = store, load_settings, state
-        self.stop_event, self.wake = stop, wake
-        self.fetch, self.fetch_changes = fetch, fetch_changes
-        self.fetch_fear_greed, self.fetch_top = fetch_fear_greed, fetch_top
-        self.sleep, self.clock, self.cache_path = sleep, clock, cache_path
-        self.workers = max(1, workers)
-        self.gate = RateGate(request_gap_s, sleep=sleep, budget=config.REFRESH_WEIGHT_BUDGET)
-        self.quota = quota if quota is not None else QuotaGuard()
-        self.limited = threading.Event()   # Binance said 429 / 418: the pass is being wound down
-        self.extra_wait = 0.0              # seconds the loop must still wait after a pass that backed off
-        self.meta: Dict[str, Any] = {}
-        self.minutes = 5
-
-    def _ranking_meta(self) -> Dict[str, Any]:
-        saved = self.state.read().get(ra.TOP_COINS_KEY)
-        mine = self.meta.get(ra.TOP_COINS_KEY)
-        if isinstance(saved, dict) and isinstance(saved.get("fetched_at"), (int, float)):
-            if not isinstance(mine, dict) or saved["fetched_at"] > mine.get("fetched_at", 0):
-                self.meta[ra.TOP_COINS_KEY] = saved
-        return self.meta
-
-    def _fetch(self, watch: ra.Watch, closed_only: bool) -> List[float]:
-        """The candle fetch, plus: the first HTTP 429 / 418 from Binance stops everyone, not just this worker."""
-        try:
-            return self.fetch(watch, closed_only)
-        except ra.FetchError as exc:
-            text = str(exc)
-            if "HTTP 418" in text or "HTTP 429" in text:
-                seconds = config.BAN_PAUSE_S if "HTTP 418" in text else config.RATE_LIMIT_PAUSE_S
-                if not self.limited.is_set():
-                    log.error("website: Binance says slow down (%s); pausing every request for %d s", text[:80], seconds)
-                self.limited.set()
-                self.gate.cool_down(seconds)
-                self.extra_wait = max(self.extra_wait, seconds)
-            raise
-
-    def _quota_ok(self, where: str) -> bool:
-        """Looks at Binance's used-weight meter: pauses the workers when it is high, False when the pass must stop."""
-        verdict, used = self.quota.check()
-        if verdict == STOP:
-            log.error("website: Binance weight %s of %d used (%s); ending this pass, waiting %d s", used,
-                      self.quota.limit, where, config.QUOTA_STOP_PAUSE_S)
-            self.extra_wait = max(self.extra_wait, config.QUOTA_STOP_PAUSE_S)
-            return False
-        if verdict == SLOW:
-            log.warning("website: Binance weight %s of %d used (%s); pausing %d s", used, self.quota.limit, where,
-                        config.QUOTA_SLOW_PAUSE_S)
-            self.gate.cool_down(config.QUOTA_SLOW_PAUSE_S)
-        return True
-
-    def _paced(self, _seconds: float) -> None:
-        """Stands in for `sleep` inside the shared fetch code (called before each candle request): wait for our turn
-        in the gate instead of a fixed pause."""
-        self.gate.wait(config.KLINES_WEIGHT)
-
-    def _fear_greed(self) -> Optional[Dict[str, Any]]:
-        try:
-            return fear_greed_dict(self.fetch_fear_greed())
-        except ra.FetchError as exc:
-            log.warning("website: Fear & Greed unavailable: %s", exc)
-        except Exception:
-            log.exception("website: Fear & Greed failed")
-        return None
-
-    def _ticker(self, batch: Sequence[str], window: str) -> Dict[str, float]:
-        self.gate.wait(min(200, 4 * len(batch)))   # Binance: 4 per symbol, capped at 200
-        try:
-            return self.fetch_changes(batch, window)
-        except ra.FetchError as exc:
-            log.warning("%s price change from the ticker unavailable for %d coins, using candles: %s", window, len(batch), exc)
-        except Exception:
-            log.exception("website: %s ticker call failed", window)
-        return {}
-
-    def _changes(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> Dict[str, Dict[str, float]]:
-        """{window: {symbol: %}} like ra.snapshot_changes, but every window and batch of 100 symbols at once."""
-        out: Dict[str, Dict[str, float]] = {}
-        if self.fetch_changes is None or not symbols:
-            return out  # candle-based changes: free, and the quota stays for the candles themselves
-        batches = [symbols[i:i + ra.TICKER_MAX_SYMBOLS] for i in range(0, len(symbols), ra.TICKER_MAX_SYMBOLS)]
-        jobs = {pool.submit(self._ticker, batch, label): label
-                for label, _ in ra.SNAPSHOT_CHANGE_WINDOWS for batch in batches}
-        for job in as_completed(jobs):
-            got = job.result()
-            if got:
-                out.setdefault(jobs[job], {}).update(got)
-        return out
-
-    def _row(self, watch: ra.Watch, settings: ra.Settings, source: str,
-             changes: Dict[str, Dict[str, float]]) -> Optional[Dict[str, Any]]:
-        """One coin's row on a worker thread; a failure is logged and means None, never an exception."""
-        try:
-            return compute_row(watch, settings, source, self._fetch, self._paced, changes, self.clock())
-        except Exception:  # one coin must never stop the table
-            log.exception("website: %s failed", watch.symbol)
-            return None
-
-    def run_pass(self) -> None:
-        """One full pass over every coin."""
-        try:
-            settings, overridden = self.load_settings()
-        except ra.ConfigError as exc:
-            log.error("website: settings not usable, keeping the last table: %s", exc)
-            self.store.set_error(f"settings: {exc}")
-            return
-        self.minutes = settings.web_refresh_minutes
-        configured = {w.symbol for w in settings.watches}
-        full, _ = ra.with_top_coins(settings, self._ranking_meta(), fetch=self.fetch_top)
-        watches: List[ra.Watch] = []
-        seen = set()
-        for watch in full.watches:
-            if watch.symbol not in seen:
-                seen.add(watch.symbol)
-                watches.append(watch)
-        self.limited.clear()
-        self.quota.reset()
-        if not self._quota_ok("before the pass"):
-            self.store.set_error(f"Binance weight is high ({self.quota.last} of {self.quota.limit} a minute); "
-                                 f"waiting {config.QUOTA_STOP_PAUSE_S} s")
-            return
-        started = time.monotonic()
-        self.store.begin(len(watches), self.clock())
-        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="coin") as pool:
-            fear_job = pool.submit(self._fear_greed)   # alternative.me, not Binance: runs alongside the candles
-            changes = self._changes(pool, [w.symbol for w in watches if w.market == "spot"])
-            jobs = [pool.submit(self._row, w, full, "override" if w.symbol in overridden
-                                else "coin" if w.symbol in configured else "top", changes) for w in watches]
-            finished = 0
-            for job in as_completed(jobs):
-                halt = self.stop_event.is_set() or self.limited.is_set()
-                finished += 1
-                if not halt and finished % config.QUOTA_CHECK_EVERY == 0:
-                    halt = not self._quota_ok(f"after {finished} of {len(watches)} coins")
-                if halt:
-                    for pending in jobs:
-                        pending.cancel()
-                    if not self.stop_event.is_set():
-                        self.store.set_error("Binance asked us to slow down; the table continues after a pause")
-                    return
-                row = job.result()
-                if row is None:
-                    self.store.fail()
-                else:
-                    self.store.put(row)
-        self.store.finish(seen, fear_job.result(), self.clock())
-        if self.cache_path is not None:
-            try:
-                save_json(self.cache_path, self.store.export())
-            except OSError as exc:
-                log.warning("website: could not save %s: %s", self.cache_path.name, exc)
-        self.quota.check()  # one last reading: the minute's total right after the pass is its peak
-        view = self.store.view()
-        log.info("website: table refreshed in %.0f s, %d coins, %d failed, Binance weight peak %d of %d (%d%%)",
-                 time.monotonic() - started, len(view["rows"]), view["failed"], self.quota.peak, self.quota.limit,
-                 100 * self.quota.peak // self.quota.limit)
-
-    def run(self) -> None:
-        while not self.stop_event.is_set():
-            started = self.clock()
-            try:
-                self.run_pass()
-            except Exception:
-                log.exception("website: refresh pass crashed")
-                self.store.set_error("refresh crashed, see web.log")
-            wait = max(config.MIN_PASS_GAP_S, started + self.minutes * 60 - self.clock(), self.extra_wait)
-            self.extra_wait = 0.0
-            self.wake.wait(wait)
-            self.wake.clear()

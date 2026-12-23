@@ -2,6 +2,7 @@ import { h, clear } from '../dom.js';
 import { api } from '../api.js';
 import { fieldRow } from './settings-fields.js';
 import { coinsCard } from './settings-coins.js';
+import { passwordCard } from './password-card.js';
 
 export const settingsView = {
   id: 'settings',
@@ -39,6 +40,7 @@ export const settingsView = {
         body.append(h('section', { class: 'card' }, h('h2', null, group.title), group.fields.map((f) => fieldRow(f, page))));
         if (index === 0) body.append(coinsCard(data, page));
       });
+      body.append(passwordCard());
       page.changed();
     }
 

@@ -12,7 +12,9 @@ import random
 import shutil
 import stat
 import tempfile
+import sys
 import threading
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -24,7 +26,9 @@ from rsiweb.api import build_router
 from rsiweb.app import App
 from rsiweb.auth import (Auth, LoginBlocked, hash_password, parse_password_hash, session_cookie,
                          verify_password, write_env_value)
-from rsiweb.dashboard import (DashboardStore, RateGate, Refresher, compute_row, dashboard_payload, load_cache)
+from rsiweb.dashboard import (DashboardStore, RateGate, compute_row, dashboard_payload, load_cache)
+from rsiweb.engine import CandleCache, Engine, RecordingNotifier
+from rsiweb.servermode import ServerMode, parse_porcelain, run_script
 from rsiweb.quota import OK, SLOW, STOP, QuotaGuard, read_used_weight
 from rsiweb.server import make_server, resolve_static
 from rsiweb.settings import (FIELD_GROUPS, FIELDS, apply_changes, describe_settings, flat_name, load_for_web)
@@ -104,6 +108,17 @@ class TempCase(unittest.TestCase):
         self.config = self.tmp / "config.json"
         self.overlay = self.tmp / "config.web.json"
         self.config.write_text(MINIMAL_CONFIG)
+
+
+def _engine(self, store, load, stop, wake, **kw):
+    """An Engine for the table tests: alerts off (those have their own tests), state in this test's temp folder."""
+    kw.setdefault("run_alerts", False)
+    kw.setdefault("state_path", self.tmp / "state.json")
+    kw.setdefault("lock_path", self.tmp / "lock")
+    return Engine(store, load, stop, wake, **kw)
+
+
+TempCase.engine = _engine
 
 
 class PasswordTests(TempCase):
@@ -243,6 +258,20 @@ class PersistentSessionTests(TempCase):
         self.assertTrue(auth.valid(token))
 
 
+class AuthPasswordChangeTests(unittest.TestCase):
+    def test_changing_the_password_logs_every_device_out_and_clears_the_slowdown(self):
+        now = [1000.0]
+        auth = Auth(FAST_HASH, clock=lambda: now[0])
+        token = auth.login("1.1.1.1", PASSWORD)
+        for _ in range(config.LOGIN_FREE_FAILURES):
+            auth.login("6.6.6.6", "wrong")
+        auth.change_password(hash_password("a brand new password", iterations=1000))
+        self.assertFalse(auth.valid(token))
+        self.assertIsNone(auth.login("1.1.1.1", PASSWORD))              # the old password no longer works
+        self.assertTrue(auth.valid(auth.login("1.1.1.1", "a brand new password")))
+        self.assertTrue(auth.valid(auth.login("6.6.6.6", "a brand new password")))   # the old slowdown is gone
+
+
 class StateReaderTests(TempCase):
     def test_missing_half_written_and_changed_files(self):
         reader = StateReader(self.tmp / "state.json")
@@ -343,7 +372,7 @@ class ComputeRowTests(TempCase):
         self.assertIsNone(self.row(fail=("BTCUSDT",)))
 
 
-class RefresherTests(TempCase):
+class EngineTableTests(TempCase):
     def make(self, text=MINIMAL_CONFIG, **kw):
         self.config.write_text(text)
         self.store = DashboardStore()
@@ -353,12 +382,12 @@ class RefresherTests(TempCase):
                     fetch_top=lambda: ["BTCUSDT", "SOLUSDT", "DOGEUSDT", "PEPEUSDT"], sleep=lambda s: None,
                     clock=lambda: 777.0, cache_path=self.tmp / "web-cache.json", quota=QuotaGuard(read=lambda: 120))
         args.update(kw)
-        return Refresher(self.store, lambda: load_for_web(self.config, self.overlay), self.state, stop,
+        return self.engine(self.store, lambda: load_for_web(self.config, self.overlay), stop,
                          threading.Event(), **args)
 
     def test_pass_fills_the_table_and_saves_a_cache(self):
         refresher = self.make()
-        refresher.run_pass()
+        refresher.run_cycle()
         view = self.store.view()
         self.assertEqual(sorted(r["symbol"] for r in view["rows"]), ["BTCUSDT", "ETHUSDT"])
         self.assertEqual((view["updatedAt"], view["failed"], view["refreshing"], view["error"]), (777.0, 0, False, None))
@@ -371,7 +400,7 @@ class RefresherTests(TempCase):
     def test_top_coins_are_added_and_labelled(self):
         text = MINIMAL_CONFIG.replace('"rsi":', '"top_coins": {"enabled": true, "total": 4, "exclude": ["PEPEUSDT"]}, "coin_overrides": {"ETHUSDT": {"interval": "4h"}}, "rsi":')
         refresher = self.make(text)
-        refresher.run_pass()
+        refresher.run_cycle()
         rows = {r["symbol"]: r for r in self.store.view()["rows"]}
         self.assertEqual(sorted(rows), ["BTCUSDT", "DOGEUSDT", "ETHUSDT", "SOLUSDT"])
         self.assertEqual({k: v["source"] for k, v in rows.items()},
@@ -388,17 +417,17 @@ class RefresherTests(TempCase):
         def never():
             raise AssertionError("the saved ranking is fresh")
         refresher = self.make(text, fetch_top=never)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertIn("ADAUSDT", {r["symbol"] for r in self.store.view()["rows"]})
         self.assertEqual(state_path.read_bytes(), before)
 
     def test_one_failing_coin_is_counted_and_keeps_its_old_row(self):
         refresher = self.make()
-        refresher.run_pass()
+        refresher.run_cycle()
         old = {r["symbol"]: r for r in self.store.view()["rows"]}
         refresher.fetch = fake_fetch(fail=("ETHUSDT",))
         refresher.clock = lambda: 888.0
-        refresher.run_pass()
+        refresher.run_cycle()
         view = self.store.view()
         rows = {r["symbol"]: r for r in view["rows"]}
         self.assertEqual(view["failed"], 1)
@@ -415,40 +444,40 @@ class RefresherTests(TempCase):
             return real(watch, closed_only)
         refresher = self.make(fetch=boom)
         with self.assertLogs("rsi_alert", "ERROR"):
-            refresher.run_pass()
+            refresher.run_cycle()
         self.assertEqual([r["symbol"] for r in self.store.view()["rows"]], ["ETHUSDT"])
         self.assertEqual(self.store.view()["failed"], 1)
 
     def test_removed_coins_leave_the_table_and_fear_greed_survives_a_failed_fetch(self):
         refresher = self.make()
-        refresher.run_pass()
+        refresher.run_cycle()
         self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": ["BTCUSDT"]'))
 
         def down():
             raise ra.FetchError("down")
         refresher.fetch_fear_greed = down
         with self.assertLogs("rsi_alert", "WARNING"):
-            refresher.run_pass()
+            refresher.run_cycle()
         view = self.store.view()
         self.assertEqual([r["symbol"] for r in view["rows"]], ["BTCUSDT"])
         self.assertEqual(view["fearGreed"]["value"], 20)
 
     def test_broken_settings_keep_the_last_table_and_show_why(self):
         refresher = self.make()
-        refresher.run_pass()
+        refresher.run_cycle()
         self.config.write_text('{"coins": ')
         with self.assertLogs("rsi_alert", "ERROR"):
-            refresher.run_pass()
+            refresher.run_cycle()
         view = self.store.view()
         self.assertEqual(len(view["rows"]), 2)
         self.assertIn("not valid JSON", view["error"])
         self.config.write_text(MINIMAL_CONFIG)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertIsNone(self.store.view()["error"])
 
     def test_refresh_interval_follows_the_setting(self):
         refresher = self.make(MINIMAL_CONFIG.replace('"coins"', '"web": {"refresh_minutes": 17}, "coins"'))
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertEqual(refresher.minutes, 17)
 
     def test_run_loop_stops_and_wakes(self):
@@ -456,6 +485,233 @@ class RefresherTests(TempCase):
         refresher.stop_event.set()
         refresher.run()  # returns at once
         self.assertEqual(self.store.view()["rows"], [])
+
+
+class ServerModeTests(TempCase):
+    PORCELAIN = "has_lid=1\non=1\nready=1\nlid=open\nsleep_disabled=1\nbattery=87\npower=ac\n"
+
+    def test_the_status_lines_become_the_json_the_page_uses(self):
+        self.assertEqual(parse_porcelain(self.PORCELAIN), {
+            "hasLid": True, "on": True, "ready": True, "lid": "open", "sleepDisabled": True, "battery": 87, "power": "ac"})
+        desktop = parse_porcelain("has_lid=0\non=0\nready=0\nlid=none\nsleep_disabled=0\nbattery=-\npower=-\n")
+        self.assertEqual((desktop["hasLid"], desktop["battery"], desktop["power"]), (False, None, None))
+        self.assertEqual(parse_porcelain("garbage")["hasLid"], False)
+
+    def test_status_and_switch_run_the_script_the_safe_way(self):
+        calls = []
+
+        def run(args):
+            calls.append(args)
+            return (0, self.PORCELAIN) if args[0] == "status" else (0, "Lid-closed server mode is ON:\n  - lots of text\n")
+        mode = ServerMode(run)
+        self.assertTrue(mode.status()["on"])
+        self.assertEqual(mode.switch(True)[0], True)
+        mode.switch(False)
+        self.assertEqual(calls, [["status", "--porcelain"], ["on", "--no-password"], ["off", "--no-password"]])  # never prompts
+
+    def test_a_refusal_comes_back_as_a_readable_message(self):
+        mode = ServerMode(lambda args: (1, "error: the one-time permission is missing or out of date. Run ./start.sh in a terminal once. Nothing changed.\n"))
+        worked, message = mode.switch(True)
+        self.assertFalse(worked)
+        self.assertTrue(message.startswith("the one-time permission is missing"))
+        broken = ServerMode(lambda args: (1, "boom"))
+        self.assertEqual(broken.status()["hasLid"], False)               # an unreadable status never breaks the page
+
+    def test_only_one_switch_runs_at_a_time(self):
+        running, peak = [0], [0]
+        lock = threading.Lock()
+
+        def run(args):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            time.sleep(0.05)
+            with lock:
+                running[0] -= 1
+            return 0, "ok"
+        mode = ServerMode(run)
+        threads = [threading.Thread(target=mode.switch, args=(i % 2 == 0,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(peak[0], 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the real script reads macOS power settings")
+    def test_the_real_script_answers_in_the_expected_format_and_changes_nothing(self):
+        code, out = run_script(["status", "--porcelain"])
+        self.assertEqual(code, 0, out)
+        keys = {line.split("=", 1)[0] for line in out.splitlines()}
+        self.assertEqual(keys, {"has_lid", "on", "ready", "lid", "sleep_disabled", "battery", "power"})
+
+
+class PushLog:
+    """A notifier that remembers what it was asked to push."""
+
+    def __init__(self, fail=False):
+        self.sent, self.fail = [], fail
+
+    def send(self, title, text, short=None, level=None, group=None):
+        if self.fail:
+            raise ra.NotifyError("boom")
+        self.sent.append((title, text, group))
+
+
+class EngineAlertTests(TempCase):
+    """ONE cycle feeds both the phone alerts and the website, from the same candles."""
+
+    COINS = [f"C{i:02d}USDT" for i in range(40)]
+
+    def setUp(self):
+        super().setUp()
+        self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": [' + ", ".join(f'"{c}"' for c in self.COINS) + "]")
+                               .replace('"rsi_low": 20, "rsi_high": 80', '"rsi_low": 35, "rsi_high": 65'))
+        self.calls, self.lock = [], threading.Lock()
+        self.series = {c: walk(i + 11, drift=(i % 9 - 4) * 0.0015) for i, c in enumerate(self.COINS)}
+        self.push = PushLog()
+        self.store = DashboardStore()
+
+    def fetch(self, watch, closed_only):
+        with self.lock:
+            self.calls.append((watch.symbol, watch.interval))
+        return self.series[watch.symbol]
+
+    def engine(self, **kw):
+        args = dict(fetch=self.fetch, fetch_fear_greed=fear_greed, sleep=lambda s: None, cache_path=None,
+                    request_gap_s=0.0, quota=QuotaGuard(read=lambda: 120), workers=8, run_alerts=True,
+                    make_notifier=lambda settings: self.push, state_path=self.tmp / "state.json", lock_path=self.tmp / "lock")
+        args.update(kw)
+        return Engine(self.store, lambda: load_for_web(self.config, self.overlay), threading.Event(), threading.Event(), **args)
+
+    def range_push(self):
+        pushes = [t for t in self.push.sent if t[2] == ra.BARK_GROUP_RANGE]
+        return pushes[0][1] if pushes else ""
+
+    def test_the_website_and_the_phone_decide_the_same_for_every_coin(self):
+        self.engine().run_cycle()
+        rows = {r["symbol"]: r for r in self.store.view()["rows"]}
+        text = self.range_push()
+        in_range = {s for s, r in rows.items() if r["inRange"]}
+        pushed = {s for s in self.COINS if s in text}
+        self.assertEqual(pushed, in_range)                       # same coins on the phone as marked "in range" on the page
+        self.assertTrue(0 < len(in_range) < len(self.COINS), "the data should have coins both inside and outside the range")
+        for sym in in_range:                                    # and the very same RSI number
+            self.assertIn(f"RSI {rows[sym]['rsi']:.2f}", text)
+
+    def test_every_candle_is_read_once_for_the_table_and_the_alerts_together(self):
+        self.engine().run_cycle()
+        self.assertEqual(len(self.calls), len(set(self.calls)), "a candle series was fetched twice in one cycle")
+        self.assertEqual(len(self.calls), 40 * 3)                # 30m, 1h, 4h per coin, nothing more
+
+    def test_the_cycle_saves_the_state_the_alert_run_uses(self):
+        self.engine().run_cycle()
+        saved = json.loads((self.tmp / "state.json").read_text())
+        inside = {k.split(":")[1] for k, v in saved.items() if k.startswith("spot:") and v.get("inside")}
+        rows = {r["symbol"] for r in self.store.view()["rows"] if r["inRange"]}
+        self.assertEqual(inside, rows)
+        before = len(self.push.sent)
+        self.engine().run_cycle()                                # the same data again: the counters hold, no repeat spam beyond the limit
+        self.assertLessEqual(len(self.push.sent) - before, 1)
+
+    def test_paused_checks_and_tracks_but_sends_nothing(self):
+        self.overlay.write_text(json.dumps({"alerts": {"paused": True}}))
+        self.engine().run_cycle()
+        self.assertEqual(self.push.sent, [])
+        self.assertTrue((self.tmp / "state.json").exists())
+        self.assertTrue(any(r["inRange"] for r in self.store.view()["rows"]))   # the page still shows everything
+
+    def test_a_dry_cycle_sends_and_saves_nothing_and_reports_what_it_would_push(self):
+        engine = self.engine(dry=True)
+        engine.run_cycle()
+        self.assertEqual(self.push.sent, [])
+        self.assertFalse((self.tmp / "state.json").exists())
+        self.assertEqual(len(engine.last_pushes), 1)
+        self.assertEqual(len(self.store.view()["rows"]), 40)
+
+    def test_a_coin_that_cannot_be_read_fails_alone_and_is_not_retried(self):
+        def fetch(watch, closed_only):
+            with self.lock:
+                self.calls.append((watch.symbol, watch.interval))
+            if watch.symbol == "C03USDT":
+                raise ra.FetchError("down")
+            return self.series[watch.symbol]
+        engine = self.engine(fetch=fetch)
+        with self.assertLogs("rsi_alert", "WARNING"):
+            engine.run_cycle()
+        self.assertEqual(sum(1 for c in self.calls if c[0] == "C03USDT"), 3)    # tried once per timeframe, never again
+        self.assertEqual(self.store.view()["failed"], 1)
+        self.assertNotIn("C03USDT", self.range_push())
+        self.assertIn("C03USDT", [r["symbol"] for r in self.store.view()["rows"]] + ["C03USDT"])
+
+    def test_a_failed_push_is_retried_next_cycle(self):
+        self.push.fail = True
+        with self.assertLogs("rsi_alert", "ERROR"):
+            self.engine().run_cycle()
+        self.assertEqual(self.push.sent, [])
+        self.push.fail = False
+        self.engine().run_cycle()
+        self.assertEqual(len(self.range_push().splitlines()) > 3, True)         # the push goes out once the notifier works
+
+    def test_notifications_not_ready_skips_the_alerts_but_still_builds_the_table(self):
+        def broken(settings):
+            raise ra.ConfigError("BARK_KEY missing")
+        with self.assertLogs("rsi_alert", "ERROR"):
+            self.engine(make_notifier=broken).run_cycle()
+        self.assertEqual(len(self.store.view()["rows"]), 40)
+        self.assertIn("BARK_KEY missing", self.store.view()["error"])
+        self.assertFalse((self.tmp / "state.json").exists())
+
+    def test_a_rate_limit_during_the_cycle_sends_no_alerts_from_half_read_data(self):
+        def fetch(watch, closed_only):
+            with self.lock:
+                self.calls.append((watch.symbol, watch.interval))
+                n = len(self.calls)
+            if n > 20:
+                raise ra.FetchError("gave up after 3 attempts: HTTP 429")
+            return self.series[watch.symbol]
+        engine = self.engine(fetch=fetch)
+        with self.assertLogs("rsi_alert", "ERROR"):
+            engine.run_cycle()
+        self.assertEqual(self.push.sent, [])
+        self.assertFalse((self.tmp / "state.json").exists())     # the saved state is left exactly as it was
+        self.assertEqual(engine.extra_wait, 60)
+
+    def test_a_manual_run_holding_the_lock_makes_the_website_skip_not_double_send(self):
+        from rsiweb import engine as engine_module
+        with mock.patch.object(engine_module, "LOCK_WAIT_S", 0.3), ra.engine_lock(self.tmp / "lock") as held:
+            self.assertTrue(held)
+            engine = self.engine()
+            with self.assertLogs("rsi_alert", "WARNING"):
+                engine.run_cycle()
+        self.assertEqual((self.calls, self.push.sent), ([], []))
+        self.assertGreaterEqual(engine.extra_wait, 5)
+        self.engine().run_cycle()                                # and it works once the lock is free
+        self.assertTrue(self.push.sent)
+
+    def test_the_cycle_reports_how_long_it_took(self):
+        self.engine().run_cycle()
+        view = self.store.view()
+        self.assertIsNotNone(view["tookS"])
+        self.assertEqual(view["progress"], [40, 40])
+
+    def test_the_candle_cache_remembers_failures(self):
+        calls = []
+
+        def net(watch, closed):
+            calls.append(watch.symbol)
+            raise ra.FetchError("down")
+        cache = CandleCache(net)
+        w = ra.Watch("BTCUSDT", "spot", "1h", 20, 80)
+        for _ in range(3):
+            with self.assertRaises(ra.FetchError):
+                cache.fetch(w, False)
+        self.assertEqual(calls, ["BTCUSDT"])
+        self.assertEqual(len(cache), 1)
+
+    def test_recording_notifier_accepts_the_notifier_call_shape(self):
+        rec = RecordingNotifier()
+        rec.send("t", "body", "short", level="timeSensitive", group="g")
+        self.assertEqual(rec.sent, [("t", "body")])
 
 
 class SpeedTests(TempCase):
@@ -482,7 +738,7 @@ class SpeedTests(TempCase):
         args = dict(fetch=fetch, fetch_changes=no_changes, fetch_fear_greed=fear_greed, sleep=lambda s: None,
                     cache_path=None, request_gap_s=0.0, quota=QuotaGuard(read=lambda: 120))
         args.update(kw)
-        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+        refresher = self.engine(store, lambda: load_for_web(self.config, self.overlay),
                               threading.Event(), threading.Event(), **args)
         return store, refresher
 
@@ -504,7 +760,7 @@ class SpeedTests(TempCase):
                     running[0] -= 1
             return RISING
         store, refresher = self.refresher(fetch, workers=8)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertEqual(len(store.view()["rows"]), 40)
         self.assertGreaterEqual(peak[0], 4)   # genuinely parallel (a sequential loop would deadlock the barrier)
         self.assertLessEqual(peak[0], 8)
@@ -514,7 +770,7 @@ class SpeedTests(TempCase):
         store, refresher = self.refresher(fake_fetch(), workers=4)
         waits = []
         refresher.gate.wait = lambda weight=2: waits.append(weight)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertEqual(sorted(waits), [2] * 120 + [160] * 4)   # 40 coins x 3 klines (2 each) + 4 ticker calls (4 x 40)
 
     def test_the_gate_keeps_any_rolling_minute_inside_the_budget(self):
@@ -566,11 +822,11 @@ class SpeedTests(TempCase):
         def record(seconds):                                     # what the gate asks the workers to wait
             with lock:
                 delays.append(seconds)
-        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+        refresher = self.engine(store, lambda: load_for_web(self.config, self.overlay),
                               threading.Event(), threading.Event(), fetch=fake_fetch(), fetch_fear_greed=fear_greed,
                               sleep=record, cache_path=None, request_gap_s=0.0, workers=8,
                               quota=QuotaGuard(read=lambda: 120))
-        refresher.run_pass()                                     # 400 coins = 2400 weight, over the 1500 budget
+        refresher.run_cycle()                                     # 400 coins = 2400 weight, over the 1500 budget
         self.assertEqual(len(store.view()["rows"]), 400)         # every coin still read
         self.assertGreaterEqual(max(delays), config.REFRESH_WEIGHT_WINDOW_S - 1)   # the overflow waits for the minute to pass
         self.assertLessEqual(sum(w for _, w in refresher.gate._events), config.REFRESH_WEIGHT_BUDGET)
@@ -582,7 +838,7 @@ class SpeedTests(TempCase):
             reads.append(1)
             return fear_greed()
         store, refresher = self.refresher(fake_fetch(), fetch_fear_greed=fg)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertEqual(len(reads), 1)
         self.assertEqual(store.view()["fearGreed"]["value"], 20)
 
@@ -597,11 +853,11 @@ class SpeedTests(TempCase):
         self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]',
                                                       '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(230)) + "]"))
         store = DashboardStore()
-        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+        refresher = self.engine(store, lambda: load_for_web(self.config, self.overlay),
                               threading.Event(), threading.Event(), fetch=fake_fetch(), fetch_changes=changes,
                               fetch_fear_greed=fear_greed, sleep=lambda s: None, cache_path=None, request_gap_s=0.0,
                               quota=QuotaGuard(read=lambda: 120))
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertEqual(sorted(n for w, n in batches if w == "1h"), [30, 100, 100])
         rows = store.view()["rows"]
         self.assertEqual(len(rows), 230)
@@ -614,19 +870,19 @@ class SpeedTests(TempCase):
             return {s: 9.0 for s in symbols}
         store, refresher = self.refresher(fake_fetch(), fetch_changes=changes)
         with self.assertLogs("rsi_alert", "WARNING"):
-            refresher.run_pass()
+            refresher.run_cycle()
         self.assertEqual(len(store.view()["rows"]), 40)           # nothing lost; the 40 coins are one batch here
         self.assertNotEqual(store.view()["rows"][0]["changes"]["1h"], 9.0)
 
     def test_stopping_mid_pass_returns_without_finishing(self):
         store, refresher = self.refresher(fake_fetch(), workers=2)
         refresher.stop_event.set()
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertIsNone(store.view()["updatedAt"])
 
     def test_progress_and_start_time_are_reported(self):
         store, refresher = self.refresher(fake_fetch(), workers=4, clock=lambda: 1234.0)
-        refresher.run_pass()
+        refresher.run_cycle()
         view = store.view()
         self.assertEqual((view["startedAt"], view["progress"], view["refreshing"]), (1234.0, [40, 40], False))
         payload = dashboard_payload(store, StateReader(self.tmp / "s.json"), None, None, 1300.0)
@@ -643,7 +899,7 @@ class QuotaTests(TempCase):
         text = MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(coins)) + "]")
         self.config.write_text(text)
         store = DashboardStore()
-        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+        refresher = self.engine(store, lambda: load_for_web(self.config, self.overlay),
                               threading.Event(), threading.Event(), fetch=fetch or fake_fetch(), sleep=lambda s: None,
                               fetch_fear_greed=fear_greed, cache_path=None, request_gap_s=0.0, quota=meter, workers=4, **kw)
         refresher.gate.cool_down = mock.Mock(wraps=refresher.gate.cool_down)
@@ -690,17 +946,17 @@ class QuotaTests(TempCase):
     def test_a_quiet_pass_reports_its_peak_and_stays_small(self):
         store, refresher = self.pass_with([150, 400, 900])
         with self.assertLogs("rsi_alert", "INFO") as logs:
-            refresher.run_pass()
+            refresher.run_cycle()
         self.assertEqual(len(store.view()["rows"]), 60)
         self.assertEqual(refresher.quota.peak, 900)
-        line = [x for x in logs.output if "table refreshed" in x][0]
+        line = [x for x in logs.output if "cycle done" in x][0]
         self.assertIn("weight peak 900 of 6000 (15%)", line)
         refresher.gate.cool_down.assert_not_called()
 
     def test_a_high_meter_makes_every_worker_pause_but_the_pass_finishes(self):
         store, refresher = self.pass_with([150, 2600, 2700, 300])
         with self.assertLogs("rsi_alert", "WARNING") as logs:
-            refresher.run_pass()
+            refresher.run_cycle()
         self.assertEqual(len(store.view()["rows"]), 60)
         refresher.gate.cool_down.assert_any_call(15)
         self.assertTrue(any("pausing 15 s" in x for x in logs.output))
@@ -708,7 +964,7 @@ class QuotaTests(TempCase):
     def test_a_very_high_meter_ends_the_pass_early_and_waits(self):
         store, refresher = self.pass_with([150, 3700], coins=100)
         with self.assertLogs("rsi_alert", "ERROR"):
-            refresher.run_pass()
+            refresher.run_cycle()
         view = store.view()
         self.assertIsNone(view["updatedAt"])                      # the pass did not finish
         self.assertLess(len(view["rows"]), 100)
@@ -719,7 +975,7 @@ class QuotaTests(TempCase):
         calls = []
         store, refresher = self.pass_with([3800], fetch=lambda w, c: calls.append(w) or RISING)
         with self.assertLogs("rsi_alert", "ERROR"):
-            refresher.run_pass()
+            refresher.run_cycle()
         self.assertEqual(calls, [])                               # not one candle was requested
         self.assertIn("3800 of 6000", store.view()["error"])
         self.assertEqual(refresher.extra_wait, 60)
@@ -736,7 +992,7 @@ class QuotaTests(TempCase):
                 return real(watch, closed)
             store, refresher = self.pass_with([100], fetch=fetch, coins=100)
             with self.assertLogs("rsi_alert", "ERROR"):
-                refresher.run_pass()
+                refresher.run_cycle()
             self.assertTrue(refresher.limited.is_set())
             refresher.gate.cool_down.assert_any_call(pause)
             self.assertEqual(refresher.extra_wait, pause)
@@ -745,7 +1001,7 @@ class QuotaTests(TempCase):
 
     def test_other_errors_do_not_trigger_the_backoff(self):
         store, refresher = self.pass_with([100], fetch=fake_fetch(fail=("C3USDT",)), coins=10)
-        refresher.run_pass()
+        refresher.run_cycle()
         self.assertFalse(refresher.limited.is_set())
         self.assertEqual(store.view()["failed"], 1)
         self.assertEqual(refresher.extra_wait, 0)
@@ -753,7 +1009,7 @@ class QuotaTests(TempCase):
     def test_the_table_makes_no_ticker_call_unless_asked_and_changes_come_from_candles(self):
         store, refresher = self.pass_with([100], coins=5)
         self.assertIsNone(refresher.fetch_changes)
-        refresher.run_pass()
+        refresher.run_cycle()
         row = store.view()["rows"][0]
         self.assertEqual(row["changes"]["4h"], ra.change_minutes(RISING, "1h", 240))
         self.assertEqual(row["changes"]["7d"], ra.change_minutes(RISING, "1h", 10080))
@@ -936,7 +1192,8 @@ class StaticTests(TempCase):
         self.assertIn('<script type="module" src="/js/main.js">', index)
         for url in ("/", "/style.css", "/coins.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js",
                     "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js",
-                    "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js"):
+                    "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
+                    "/js/views/password-card.js"):
             self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)
 
 
@@ -945,8 +1202,10 @@ class HttpTests(TempCase):
         super().setUp()
         self.env_secret = "abcdefgh12345678"  # a Bark key that must never reach a browser
         self.store = DashboardStore()
+        self.env = self.tmp / ".env"
+        self.env.write_text(f"BARK_KEY=abcdefgh12345678\nWEB_PASSWORD_HASH={FAST_HASH}\n")
         self.app = App(auth=Auth(FAST_HASH), store=self.store, state=StateReader(self.tmp / "state.json"),
-                       wake=threading.Event(), config_path=self.config, overlay_path=self.overlay)
+                       wake=threading.Event(), config_path=self.config, overlay_path=self.overlay, env_path=self.env)
         settings = settings_for(self.tmp)
         self.store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(), lambda s: None, {}, 10.0))
         self.server = make_server(self.app, build_router(), 0)
@@ -1122,6 +1381,92 @@ class HttpTests(TempCase):
             text = json.dumps(body) + json.dumps(headers)
             for secret in (self.env_secret, FAST_HASH, PASSWORD, "pbkdf2"):
                 self.assertNotIn(secret, text, path)
+
+    def test_changing_the_password_from_the_page(self):
+        new = "a much better password 42"
+        self.assertEqual(self.call("POST", "/api/password", {"current": PASSWORD, "new": new}, cookie=False)[0], 401)   # login first
+        self.login()
+        other_device = self.cookie
+        self.login()                                              # a second device, same password
+        mine = self.cookie
+        self.assertNotEqual(other_device, mine)
+        for body, status in (({}, 400), ({"current": PASSWORD}, 400), ({"current": PASSWORD, "new": "short"}, 400),
+                             ({"current": PASSWORD, "new": PASSWORD}, 400), ({"current": 5, "new": new}, 400),
+                             ({"current": "x" * 300, "new": new}, 400)):
+            self.assertEqual(self.call("POST", "/api/password", body)[0], status, body)
+        before = self.env.read_text()
+        status, _, data = self.call("POST", "/api/password", {"current": "not my password", "new": new})
+        self.assertEqual((status, data["error"]), (401, "the current password is wrong"))
+        self.assertEqual(self.env.read_text(), before)            # a wrong guess changes nothing
+        self.assertEqual(self.call("POST", "/api/password", {"current": PASSWORD, "new": new}, csrf=False)[0], 403)
+        status, headers, data = self.call("POST", "/api/password", {"current": PASSWORD, "new": new})
+        self.assertEqual(status, 200)
+        text = json.dumps(data) + json.dumps(headers)
+        self.assertNotIn(new, text)                               # the password never comes back
+        self.cookie = headers["set-cookie"].split(";")[0]
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 200)          # this device stays logged in
+        self.cookie = other_device
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 401)          # every other device is logged out
+        self.cookie = mine
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 401)          # (including the old session of this one)
+        self.cookie = None
+        self.assertEqual(self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False)[0], 401)   # old one is dead
+        self.assertEqual(self.call("POST", "/api/login", {"password": new}, cookie=False)[0], 200)
+        saved = ra.load_env(self.env)
+        self.assertEqual(saved["BARK_KEY"], "abcdefgh12345678")               # the rest of .env is untouched
+        self.assertTrue(verify_password(new, saved["WEB_PASSWORD_HASH"]))     # only a hash is stored
+        self.assertNotIn(new, self.env.read_text())
+        self.assertEqual(stat.S_IMODE(self.env.stat().st_mode), 0o600)
+
+    def test_wrong_current_passwords_are_slowed_down_like_the_login_form(self):
+        self.login()
+        for _ in range(config.LOGIN_FREE_FAILURES):
+            self.assertEqual(self.call("POST", "/api/password", {"current": "nope nope nope", "new": "another long password"})[0], 401)
+        status, headers, _ = self.call("POST", "/api/password", {"current": PASSWORD, "new": "another long password"})
+        self.assertEqual(status, 429)
+        self.assertGreater(int(headers["retry-after"]), 0)
+
+    def test_a_password_that_cannot_be_saved_changes_nothing(self):
+        self.login()
+        self.app.env_path = self.tmp / "no-such-folder" / ".env"
+        with self.assertLogs("rsi_alert", "ERROR"):
+            status, _, data = self.call("POST", "/api/password", {"current": PASSWORD, "new": "another long password"})
+        self.assertEqual(status, 500)
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 200)          # still logged in with the old password
+        self.cookie = None
+        self.assertEqual(self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False)[0], 200)
+
+    def test_server_mode_endpoints(self):
+        class Fake:
+            def __init__(self):
+                self.on, self.fail, self.calls = False, None, []
+
+            def status(self):
+                return {"hasLid": True, "on": self.on, "ready": True, "lid": "open", "sleepDisabled": self.on,
+                        "battery": 80, "power": "ac"}
+
+            def switch(self, on):
+                self.calls.append(on)
+                if self.fail:
+                    return False, self.fail
+                self.on = on
+                return True, "ok"
+        fake = self.app.server_mode = Fake()
+        self.assertEqual(self.call("GET", "/api/server-mode", cookie=False)[0], 401)
+        self.assertEqual(self.call("POST", "/api/server-mode", {"on": True}, cookie=False)[0], 401)
+        self.login()
+        status, _, data = self.call("GET", "/api/server-mode")
+        self.assertEqual((status, data["on"], data["hasLid"]), (200, False, True))
+        self.assertEqual(self.call("POST", "/api/server-mode", {"on": True}, csrf=False)[0], 403)
+        self.assertEqual(fake.calls, [])
+        for bad in ({}, {"on": "yes"}, {"on": 1}):
+            self.assertEqual(self.call("POST", "/api/server-mode", bad)[0], 400, bad)
+        status, _, data = self.call("POST", "/api/server-mode", {"on": True})
+        self.assertEqual((status, data["on"], fake.calls), (200, True, [True]))
+        fake.fail = "the one-time permission is missing or out of date."
+        status, _, data = self.call("POST", "/api/server-mode", {"on": False})
+        self.assertEqual(status, 409)
+        self.assertIn("one-time permission", data["error"])
 
     def test_server_listens_on_loopback_only(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")

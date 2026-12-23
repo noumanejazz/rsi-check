@@ -1,4 +1,4 @@
-"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh, trigger.sh, web.sh and uninstall.sh.
+"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), trigger.sh, start.sh and stop.sh.
 
 The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep/visudo/install
 commands placed first on PATH, so nothing touches the real system, sudoers, launchd or the network.
@@ -19,11 +19,9 @@ from typing import Dict, List, Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIDWATCH = os.path.join(HERE, "lidwatch.sh")
 SERVER_MODE = os.path.join(HERE, "server-mode.sh")
-MENUBAR = os.path.join(HERE, "menubar.sh")
-UNINSTALL = os.path.join(HERE, "uninstall.sh")
 TRIGGER = os.path.join(HERE, "trigger.sh")
-WEB = os.path.join(HERE, "web.sh")
-MENUBAR_SWIFT = os.path.join(HERE, "menubar", "RSIMenu.swift")
+START = os.path.join(HERE, "start.sh")
+STOP = os.path.join(HERE, "stop.sh")
 
 PMSET_G = """\
 System-wide power settings:
@@ -74,7 +72,7 @@ STUBS = {
         esac
     """),
     "osascript": "",
-    # url_on_sleep: plays the website writing its tunnel address (web.sh polls for it with sleep 1)
+    # url_on_sleep: plays the website writing its tunnel address (start.sh polls for it with sleep 1)
     "sleep": 'if [[ -f "$STUB/url_on_sleep" && -n "${WEB_URL_FILE:-}" ]]; then cp "$STUB/url_on_sleep" "$WEB_URL_FILE"; fi',
     "shortcuts": textwrap.dedent("""\
         if [[ "$1" == "list" ]]; then cat "$STUB/shortcut_names" 2>/dev/null; fi
@@ -100,9 +98,21 @@ STUBS = {
           "-a lowpowermode")    echo "$3" > "$STUB/lpac"; echo "$3" > "$STUB/lpb" ;;
         esac
     """),
-    "sudo": textwrap.dedent("""\
+    "sudo": textwrap.dedent(r"""
         while [[ "${1:-}" == -* ]]; do
-          case "$1" in -v|-k) exit 0 ;; esac
+          case "$1" in
+            -v|-k) exit 0 ;;
+            -l) # `sudo -n -l`: list the rules. Like a real admin account: "(ALL) ALL" (needs a password) is always there;
+                # the passwordless rule is whatever the sudoers file we "installed" says (unless no_sudo_rule is set).
+                echo "User tester may run the following commands on host:"
+                echo "    (ALL) ALL"
+                if [[ ! -f "$STUB/no_sudo_rule" && -f "${SERVER_MODE_SUDOERS:-/nonexistent}" ]]; then
+                  printf '    (root) NOPASSWD: '
+                  grep -v '^#' "$SERVER_MODE_SUDOERS" | tr -d '\\\n' | sed 's/^.*NOPASSWD: *//'
+                  echo
+                fi
+                exit 0 ;;
+          esac
           shift   # -n etc.
         done
         if [[ "$1" == /usr/bin/pmset ]]; then shift; set -- pmset "$@"; fi
@@ -117,7 +127,7 @@ STUBS = {
           *--trigger-url*)  [[ -f "$STUB/no_topic" ]] && { echo "config error: NTFY_TRIGGER_TOPIC is missing"; exit 2; }
                             echo "https://ntfy.sh/rsi-test-topic" ;;
           *--snapshot-now*) [[ -f "$STUB/snapshot_fails" ]] && exit 1; echo "snapshot sent" ;;
-          *--check*)        [[ -f "$STUB/no_password" ]] && { echo "error: no website password yet: run ./web.sh on" >&2; exit 2; }
+          *--check*)        [[ -f "$STUB/no_password" ]] && { echo "error: no website password yet: run ./start.sh" >&2; exit 2; }
                             [[ -f "$STUB/bad_config" ]] && { echo "error: config.json is not valid JSON" >&2; exit 2; }
                             echo "port 8765" ;;
           *--set-password*) [[ -f "$STUB/password_fails" ]] && exit 2; rm -f "$STUB/no_password"; echo "Password saved" ;;
@@ -128,19 +138,17 @@ STUBS = {
         src="${@:$#-1:1}"; dst="${@:$#:1}"
         cp "$src" "$dst"
     """),
-    # swiftc ... -o OUT SRC -> writes a fake binary to OUT.
-    "swiftc": textwrap.dedent("""\
-        out=""
-        while (( $# )); do [[ "$1" == -o ]] && { out="$2"; shift; }; shift; done
-        printf '#!/bin/bash\\n' > "$out"; chmod 755 "$out"
-    """),
-    "codesign": "",
     "pkill": "exit 1",   # no process matched
+    # `loaded` = the job being started/stopped is loaded (any label); `loaded.<label>` = only that label (legacy jobs).
     "launchctl": textwrap.dedent("""\
+        label="${2##*/}"
         case "$1" in
-          print)     [[ -f "$STUB/loaded" ]] || exit 113; printf 'gui/501/x = {\\n\\tstate = running\\n\\tpid = 4242\\n}\\n' ;;
+          print)     [[ -f "$STUB/loaded" || -f "$STUB/loaded.$label" ]] || exit 113
+                     printf 'gui/501/x = {\\n\\tstate = running\\n\\tpid = 4242\\n}\\n' ;;
           bootstrap) touch "$STUB/loaded" ;;
-          bootout)   [[ -f "$STUB/loaded" ]] || exit 3; rm -f "$STUB/loaded" ;;
+          bootout)   if [[ -f "$STUB/loaded.$label" ]]; then rm -f "$STUB/loaded.$label"
+                     elif [[ -f "$STUB/loaded" ]]; then rm -f "$STUB/loaded"
+                     else exit 3; fi ;;
         esac
     """),
 }
@@ -449,8 +457,12 @@ class ServerModeTests(ShellHarness):
         with open(self.sudoers) as f:
             rule = f.read()
         user = subprocess.run(["id", "-un"], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
-        self.assertIn(f"{user} ALL=(root) NOPASSWD: /usr/bin/pmset -c lowpowermode 0, /usr/bin/pmset -c lowpowermode 1,", rule)
-        self.assertIn("/usr/bin/pmset -b lowpowermode 0, /usr/bin/pmset -b lowpowermode 1", rule)
+        self.assertIn(f"{user} ALL=(root) NOPASSWD: ", rule)
+        for command in ("-a disablesleep 1", "-a disablesleep 0", "-c sleep 0", "-c sleep 1",   # 1 = the original AC sleep here
+                        "-c lowpowermode 0", "-c lowpowermode 1", "-b lowpowermode 0", "-b lowpowermode 1"):
+            self.assertIn(f"/usr/bin/pmset {command}", rule)
+        self.assertNotIn("*", rule)                       # exact commands only, never a wildcard
+        self.assertEqual(rule.count("/usr/bin/pmset"), 8)  # and nothing else listed
         self.assertEqual(len(self.calls("visudo -cf")), 1)
         self.assertEqual(len(self.calls("install -m 0440 -o root -g wheel")), 1)
         self.assertIn("sudo -k", self.calls("sudo"))   # rule proven without a cached password
@@ -585,40 +597,111 @@ class ServerModeTests(ShellHarness):
         self.assertIn("disablesleep=0, AC sleep=1, Low Power Mode AC=0 battery=0", out)
         self.assertIn("Shortcuts:                    present", out)
 
+    # ----- the website's way in: one-time setup, then --no-password on / off, and a machine-readable status
+
+    def test_setup_installs_the_exact_rule_and_changes_no_power_setting(self):
+        self.write("ac", "7\n")
+        result = self.server("setup")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        with open(self.sudoers) as f:
+            rule = f.read()
+        self.assertIn("/usr/bin/pmset -c sleep 7", rule)                 # restores the CURRENT original
+        self.assertIn("/usr/bin/pmset -a disablesleep 1", rule)
+        self.assertEqual(self.calls("visudo -cf").__len__(), 1)
+        self.assertIn("sudo -v", self.calls("sudo"))                      # the password is asked here, once
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("0", "7"))
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertFalse(os.path.exists(self.plist))                      # no watcher yet: setup is not "on"
+
+    def test_setup_does_nothing_on_a_mac_without_a_lid(self):
+        self.write("lid_default", "none\n")
+        result = self.server("setup")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("No lid found", result.stdout)
+        self.assertFalse(os.path.exists(self.sudoers))
+
+    def test_setup_refuses_the_no_password_mode(self):
+        result = self.server("setup", "--no-password")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("needs your Mac password", result.stdout)
+
+    def test_on_without_a_password_prompt_for_the_website(self):
+        self.assertEqual(self.server("setup").returncode, 0)
+        self.stub_calls_reset()
+        result = self.server("on", "--no-password")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("1", "0"))
+        self.assertTrue(os.path.exists(self.plist))
+        sudo_calls = self.calls("sudo ")
+        self.assertTrue(sudo_calls and all(c.startswith("sudo -n") for c in sudo_calls), sudo_calls)
+        self.assertNotIn("sudo -v", self.calls("sudo"))
+        self.assertEqual(self.calls("install -m 0440"), [])               # the rule is NOT rewritten by the website
+
+    def test_on_without_the_one_time_setup_refuses_and_changes_nothing(self):
+        self.write("no_sudo_rule", "")
+        result = self.server("on", "--no-password")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("one-time permission is missing", result.stdout)
+        self.assertIn("./start.sh", result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("0", "1"))
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertEqual(self.calls("pmset -a"), [])
+
+    def test_off_from_the_website_restores_everything_but_keeps_the_rule(self):
+        self.write("ac", "5\n")
+        self.assertEqual(self.server("on").returncode, 0)
+        result = self.server("off", "--no-password")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("0", "5"))
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertTrue(os.path.exists(self.sudoers))                    # so the website can switch it on again
+        self.assertIn("Keeping the sudoers rule", result.stdout)
+        self.assertEqual(self.server("on", "--no-password").returncode, 0)   # and it can
+        self.assertEqual(self.server("off").returncode, 0)                # the full off removes the rule
+        self.assertFalse(os.path.exists(self.sudoers))
+
+    def test_off_from_the_website_refuses_up_front_without_the_permission(self):
+        self.assertEqual(self.server("on").returncode, 0)                 # turned on from a terminal (rule installed)
+        self.write("no_sudo_rule", "")                                    # ...but the website cannot use it (e.g. an old rule)
+        result = self.server("off", "--no-password")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("one-time permission is missing", result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("1", "0"))   # power settings untouched
+        self.assertTrue(os.path.exists(self.plist))                       # the watcher is NOT stopped half way
+        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertTrue(os.path.exists(self.backup))                      # and the saved originals are kept
+        self.assertEqual(self.server("off").returncode, 0)                # a terminal off still restores everything
+
+    def test_porcelain_status_for_the_website(self):
+        def status():
+            out = self.server("status", "--porcelain").stdout
+            return dict(line.split("=", 1) for line in out.strip().splitlines())
+        before = status()
+        # "(ALL) ALL" (needs a password) does not count: until the one-time setup ran, the website cannot switch anything
+        self.assertEqual((before["has_lid"], before["on"], before["ready"], before["lid"]), ("1", "0", "0", "open"))
+        self.assertEqual(self.server("setup").returncode, 0)
+        self.assertEqual(status()["ready"], "1")
+        self.write("no_sudo_rule", "")
+        self.assertEqual(status()["ready"], "0")                          # e.g. the rule file was removed behind our back
+        os.remove(os.path.join(self.stub, "no_sudo_rule"))
+        self.assertEqual(self.server("on").returncode, 0)
+        after = status()
+        self.assertEqual((after["on"], after["sleep_disabled"]), ("1", "1"))
+        self.write("lid_default", "closed\n")
+        self.assertEqual(status()["lid"], "closed")
+        self.write("lid_default", "none\n")
+        self.assertEqual(status()["has_lid"], "0")
+
+    def stub_calls_reset(self):
+        path = os.path.join(self.stub, "calls")
+        if os.path.exists(path):
+            os.remove(path)
+
+
     def test_usage_error(self):
         self.assertEqual(self.server("bogus").returncode, 2)
-
-    def test_sudo_uses_the_menu_bar_password_dialog_without_a_terminal(self):
-        result = self.run_script([SERVER_MODE, "on"], {"SUDO_ASKPASS": "/path/to/askpass"})
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("sudo -A pmset -a disablesleep 1", self.calls("sudo"))
-        self.assertTrue(all(c.startswith("sudo -A") for c in self.calls("sudo ")))
-        off = self.run_script([SERVER_MODE, "off"], {"SUDO_ASKPASS": "/path/to/askpass"})
-        self.assertEqual(off.returncode, 0, off.stdout)
-        self.assertIn("sudo -A rm -f " + self.sudoers, self.calls("sudo"))
-
-    def test_sudo_from_terminal_does_not_use_askpass(self):
-        self.assertEqual(self.server("on").returncode, 0)
-        self.assertIn("sudo pmset -a disablesleep 1", self.calls("sudo"))
-        self.assertFalse(any("-A" in c.split() for c in self.calls("sudo ")))
-
-
-class UninstallTests(ShellHarness):
-    def test_full_uninstall_also_turns_server_mode_off(self):
-        self.write("loaded", "")
-        result = self.run_script([UNINSTALL])
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Uninstalled com.chnoumanejaz.rsialert", result.stdout)
-        self.assertIn("Lid-closed server mode", result.stdout)
-
-    def test_stop_from_the_menu_bar_turns_server_mode_off_with_the_password_dialog(self):
-        self.assertEqual(self.run_script([SERVER_MODE, "on"]).returncode, 0)
-        result = self.run_script([UNINSTALL], {"SUDO_ASKPASS": "/path/to/askpass"})
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Lid-closed server mode is OFF", result.stdout)
-        self.assertIn("sudo -A rm -f " + self.sudoers, self.calls("sudo"))
-        self.assertFalse(os.path.exists(self.backup))
-        self.assertEqual(self.read("sd").strip(), "0")
 
 
 class TriggerTests(ShellHarness):
@@ -695,23 +778,31 @@ class TriggerTests(ShellHarness):
         self.assertEqual(self.trigger("bogus").returncode, 2)
 
 
-class WebTests(ShellHarness):
+class StartStopTests(ShellHarness):
+    """./start.sh (website + server mode on) and ./stop.sh (website off + server mode off). No terminal in these runs,
+    so the parts that ask for a password in a terminal are checked through their "no terminal" answers."""
+
     def setUp(self) -> None:
         super().setUp()
         self.web_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.rsiweb.plist")
         self.url_file = os.path.join(self.tmp, "web.url")
         self.python = os.path.join(self.bin, "fakepy3")
         self.script = os.path.join(HERE, "webapp.py")
-        self.write("cloudflared_present", "")
 
-    def web(self, *args: str, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+    def run_web(self, script: str, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
         env = {"WEB_PLIST": self.web_plist, "WEB_PYTHON": self.python, "WEB_URL_FILE": self.url_file,
-               "WEB_URL_WAIT_S": "2"}
+               "WEB_URL_WAIT_S": "2", "WEB_EXTRA_PATH": ""}
         env.update(extra or {})
-        return self.run_script([WEB] + list(args), env)
+        return self.run_script([script], env)
+
+    def start(self, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        return self.run_web(START, extra)
+
+    def stop(self, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        return self.run_web(STOP, extra)
 
     def with_cloudflared(self) -> Dict[str, str]:
-        """PATH with a stub cloudflared first (the real one may not be installed)."""
+        """PATH with a stub cloudflared first."""
         path = os.path.join(self.tmp, "cfbin")
         os.makedirs(path, exist_ok=True)
         stub = os.path.join(path, "cloudflared")
@@ -720,10 +811,21 @@ class WebTests(ShellHarness):
         os.chmod(stub, 0o755)
         return {"PATH": path + os.pathsep + self.bin + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
 
-    def test_on_starts_the_agent_and_says_when_the_address_is_not_ready(self):
-        with open(self.url_file, "w") as f:   # left over from an earlier tunnel
-            f.write("https://quiet-lion-1.trycloudflare.com\n")
-        result = self.web("on", extra=self.with_cloudflared())
+    def permission(self) -> None:
+        """What the first ./start.sh does in a terminal: the one-time server mode permission."""
+        self.assertEqual(self.run_script([SERVER_MODE, "setup"]).returncode, 0)
+        calls = os.path.join(self.stub, "calls")                  # later asserts look at ./start.sh and ./stop.sh only
+        if os.path.exists(calls):
+            os.remove(calls)
+
+    def backup_text(self) -> str:
+        with open(self.backup) as f:
+            return f.read()
+
+    # ----- ./start.sh: the website
+
+    def test_start_installs_and_starts_the_website(self):
+        result = self.start(self.with_cloudflared())
         self.assertEqual(result.returncode, 0, result.stdout)
         with open(self.web_plist, "rb") as f:
             job = plistlib.load(f)
@@ -734,191 +836,138 @@ class WebTests(ShellHarness):
         self.assertIs(job["KeepAlive"], True)
         self.assertEqual(job["ThrottleInterval"], 10)
         self.assertEqual(job["StandardOutPath"], "/dev/null")
-        self.assertNotIn("ProcessType", job)   # Background class made the refresh ~1.7x slower
-        self.assertIn("/opt/homebrew/bin", job["EnvironmentVariables"]["PATH"])
+        self.assertNotIn("ProcessType", job)                       # the Background class made a run 1.7x slower
+        path = job["EnvironmentVariables"]["PATH"]
+        self.assertIn("/opt/homebrew/bin", path)                   # cloudflared
+        self.assertIn("/usr/sbin", path)                           # ioreg, for the lid check
         self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
-        self.assertIn("Website is ON", result.stdout)
+        self.assertIn("Website started", result.stdout)
         self.assertIn("This Mac:       http://127.0.0.1:8765", result.stdout)
-        self.assertNotIn("quiet-lion-1", result.stdout)          # the old tunnel's address is dropped, not shown
-        self.assertFalse(os.path.exists(self.url_file))
-        self.assertIn("not ready yet", result.stdout)
+        self.assertIn("Everything else", result.stdout)
+        self.assertIn("./stop.sh", result.stdout)
 
-    def test_on_prints_the_address_once_the_site_wrote_it(self):
+    def test_start_prints_the_tunnel_address_once_the_site_wrote_it(self):
+        with open(self.url_file, "w") as f:                        # left over from an earlier tunnel
+            f.write("https://quiet-lion-1.trycloudflare.com\n")
         self.write("url_on_sleep", "https://fresh-fox-2.trycloudflare.com\n")
-        result = self.web("on", extra=self.with_cloudflared())
-        self.assertEqual(result.returncode, 0, result.stdout)
+        result = self.start(self.with_cloudflared())
         self.assertIn("From anywhere:  https://fresh-fox-2.trycloudflare.com", result.stdout)
+        self.assertNotIn("quiet-lion-1", result.stdout)            # the old tunnel's address is dropped, never shown
         self.assertNotIn("not ready yet", result.stdout)
 
-    def test_on_without_cloudflared_says_it_is_local_only(self):
-        result = self.web("on", extra={"PATH": self.bin + os.pathsep + "/usr/bin:/bin", "WEB_EXTRA_PATH": ""})
+    def test_start_says_when_the_address_is_not_ready(self):
+        result = self.start(self.with_cloudflared())
+        self.assertIn("not ready yet", result.stdout)
+
+    def test_start_without_cloudflared_says_it_is_local_only(self):
+        result = self.start({"PATH": self.bin + os.pathsep + "/usr/bin:/bin"})
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("cloudflared is not installed", result.stdout)
         self.assertNotIn("From anywhere", result.stdout)
         self.assertTrue(os.path.exists(self.web_plist))
 
-    def test_on_without_a_password_needs_a_terminal_and_changes_nothing(self):
+    def test_start_twice_restarts_the_website(self):
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(len(self.calls("launchctl bootout")), 1)
+        self.assertEqual(len(self.calls("launchctl bootstrap")), 2)
+
+    def test_start_without_a_website_password_needs_a_terminal_and_changes_nothing(self):
         self.write("no_password", "")
-        result = self.web("on")
+        result = self.start()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("run ./web.sh on in a terminal", result.stdout)
+        self.assertIn("run ./start.sh in a terminal to choose one", result.stdout)
         self.assertFalse(os.path.exists(self.web_plist))
         self.assertEqual(self.calls("launchctl bootstrap"), [])
         self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])
 
-    def test_on_with_a_settings_error_stops_and_shows_it(self):
+    def test_start_with_a_settings_error_stops_and_shows_it(self):
         self.write("bad_config", "")
-        result = self.web("on")
+        result = self.start()
         self.assertEqual(result.returncode, 1)
         self.assertIn("config.json is not valid JSON", result.stdout)
         self.assertIn("fix the settings error", result.stdout)
         self.assertFalse(os.path.exists(self.web_plist))
-        self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])
 
-    def test_on_twice_restarts_the_agent(self):
-        self.assertEqual(self.web("on").returncode, 0)
-        self.assertEqual(self.web("on").returncode, 0)
-        self.assertEqual(len(self.calls("launchctl bootout")), 1)
-        self.assertEqual(len(self.calls("launchctl bootstrap")), 2)
+    # ----- ./start.sh: server mode
 
-    def test_off_removes_it_keeps_the_password_and_is_idempotent(self):
-        self.assertEqual(self.web("on").returncode, 0)
+    def test_start_switches_server_mode_on_when_the_permission_exists(self):
+        self.write("ac", "5\n")
+        self.permission()
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("1", "0"))   # the Mac stays awake
+        self.assertIn("Lid-closed server mode is ON", result.stdout)
+        self.assertTrue(os.path.exists(self.plist))                                       # the lid watcher runs
+        self.assertIn("ac_sleep=5", self.backup_text())                             # originals saved for ./stop.sh
+        sudo_calls = self.calls("sudo ")
+        self.assertTrue(sudo_calls and all(c.startswith("sudo -n") for c in sudo_calls), sudo_calls)   # never prompts
+
+    def test_start_without_the_permission_and_without_a_terminal_still_starts_the_website(self):
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(os.path.exists(self.web_plist))
+        self.assertIn("run ./start.sh in a terminal", result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("0", "1"))   # power settings untouched
+        self.assertFalse(os.path.exists(self.sudoers))                                    # nothing installed without a terminal
+
+    def test_start_on_a_mac_without_a_lid_has_nothing_to_switch_on(self):
+        self.write("lid_default", "none\n")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("no lid, nothing to switch on", result.stdout)
+        self.assertEqual(self.calls("pmset -a"), [])
+
+    def test_start_keeps_the_true_original_power_settings_across_restarts(self):
+        self.write("ac", "7\n")
+        self.permission()
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.start().returncode, 0)                                      # a second ./start.sh
+        self.assertIn("ac_sleep=7", self.backup_text())                             # still 7, not the changed 0
+
+    # ----- ./stop.sh
+
+    def test_stop_removes_the_website_and_is_idempotent(self):
+        self.assertEqual(self.start().returncode, 0)
         with open(self.url_file, "w") as f:
             f.write("https://x-y.trycloudflare.com\n")
-        result = self.web("off")
+        result = self.stop()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Website is OFF", result.stdout)
+        self.assertIn("Website stopped", result.stdout)
         self.assertFalse(os.path.exists(self.web_plist))
         self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
         self.assertFalse(os.path.exists(self.url_file))
-        self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])   # the password is not touched
-        result = self.web("off")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("already off", result.stdout)
-
-    def test_status(self):
-        out = self.web("status").stdout
-        self.assertIn("Website:   not installed", out)
-        self.assertIn("Password:  set; port 8765", out)
-        self.assertIn("Address:   none", out)
-        self.assertEqual(self.web("on").returncode, 0)
-        with open(self.url_file, "w") as f:
-            f.write("https://x-y.trycloudflare.com\n")
-        self.write("no_password", "")
-        out = self.web("status").stdout
-        self.assertIn("Website:   running", out)
-        self.assertIn("Address:   https://x-y.trycloudflare.com", out)
-        self.assertIn("Password:  not set", out)
-
-    def test_password_command_needs_a_terminal(self):
-        result = self.web("password")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("in a terminal", result.stdout)
-        self.assertEqual(self.calls("launchctl"), [])
-
-    def test_usage_error(self):
-        self.assertEqual(self.web("bogus").returncode, 2)
-
-
-class MenuBarTests(ShellHarness):
-    def setUp(self) -> None:
-        super().setUp()
-        self.app = os.path.join(self.home, "Applications", "RSI Alert.app")
-        self.mb_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.menubar.plist")
-
-    def menubar(self, *args: str) -> subprocess.CompletedProcess:
-        return self.run_script([MENUBAR] + list(args), {"MENUBAR_APP": self.app, "MENUBAR_PLIST": self.mb_plist})
-
-    def info(self) -> dict:
-        with open(os.path.join(self.app, "Contents", "Info.plist"), "rb") as f:
-            return plistlib.load(f)
-
-    def test_on_builds_the_app_and_starts_it_at_login(self):
-        result = self.menubar("on")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        exe = os.path.join(self.app, "Contents", "MacOS", "RSIMenu")
-        self.assertTrue(os.access(exe, os.X_OK))
-        self.assertTrue(any("-swift-version 5" in c and MENUBAR_SWIFT in c for c in self.calls("swiftc")))
-        info = self.info()
-        self.assertEqual(info["CFBundleIdentifier"], "com.chnoumanejaz.menubar")
-        self.assertEqual(info["CFBundleExecutable"], "RSIMenu")
-        self.assertTrue(info["LSUIElement"])
-        self.assertEqual(info["RSIAlertDir"], HERE)
-        python_dir = os.path.dirname(shutil.which("python3", path=self.env()["PATH"]) or "")
-        self.assertTrue(info["RSIAlertPath"].startswith(python_dir + ":"))
-        askpass = os.path.join(self.app, "Contents", "Resources", "askpass")
-        self.assertTrue(os.access(askpass, os.X_OK))
-        with open(askpass) as f:
-            self.assertIn("RSIMenu\" --askpass", f.read())
-        self.assertEqual(len(self.calls("codesign --force --sign -")), 1)
-        with open(self.mb_plist, "rb") as f:
-            job = plistlib.load(f)
-        self.assertEqual(job["Label"], "com.chnoumanejaz.menubar")
-        self.assertEqual(job["ProgramArguments"], [exe])
-        self.assertTrue(job["RunAtLoad"])
-        self.assertEqual(job["KeepAlive"], {"SuccessfulExit": False})   # Quit stays quit until next login
-        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
-        self.assertIn("Menu bar icon is ON", result.stdout)
-
-    def test_on_twice_rebuilds_in_place(self):
-        self.assertEqual(self.menubar("on").returncode, 0)
-        result = self.menubar("on")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(len(self.calls("launchctl bootout")), 1)   # the old copy is stopped first
-        self.assertEqual(self.info()["CFBundleIdentifier"], "com.chnoumanejaz.menubar")
-
-    def test_on_never_replaces_someone_elses_app(self):
-        os.makedirs(os.path.join(self.app, "Contents"))
-        with open(os.path.join(self.app, "Contents", "Info.plist"), "wb") as f:
-            plistlib.dump({"CFBundleIdentifier": "com.example.other"}, f)
-        result = self.menubar("on")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("not made by this script", result.stdout)
-        self.assertEqual(self.info()["CFBundleIdentifier"], "com.example.other")
-        self.assertEqual(self.calls("swiftc"), [])
-        off = self.menubar("off")
-        self.assertEqual(off.returncode, 0, off.stdout)
-        self.assertTrue(os.path.exists(self.app))
-
-    def test_failed_build_changes_nothing(self):
-        self.assertEqual(self.menubar("on").returncode, 0)
-        self.write("fail_swiftc", "")
-        result = self.menubar("on")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("swiftc failed", result.stdout)
-        self.assertTrue(os.path.exists(self.app))                       # the working copy is kept
-        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
-
-    def test_off_removes_app_and_agent_and_is_idempotent(self):
-        self.assertEqual(self.menubar("on").returncode, 0)
-        result = self.menubar("off")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertFalse(os.path.exists(self.app))
-        self.assertFalse(os.path.exists(self.mb_plist))
-        self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
-        self.assertIn("Menu bar icon is OFF", result.stdout)
-        again = self.menubar("off")
+        again = self.stop()
         self.assertEqual(again.returncode, 0, again.stdout)
-        self.assertIn("already off", again.stdout)
+        self.assertIn("already stopped", again.stdout)
 
-    def test_status(self):
-        self.assertIn("App:          not installed", self.menubar("status").stdout)
-        self.assertEqual(self.menubar("on").returncode, 0)
-        out = self.menubar("status").stdout
-        self.assertIn("App:          installed", out)
-        self.assertIn("Login agent:  loaded", out)
-
-    def test_usage_error(self):
-        self.assertEqual(self.menubar("bogus").returncode, 2)
-
-
-@unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs swiftc (Xcode Command Line Tools)")
-class MenuBarSwiftTests(unittest.TestCase):
-    def test_swift_source_typechecks(self):
-        result = subprocess.run(["swiftc", "-typecheck", "-swift-version", "5", MENUBAR_SWIFT],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
-                                timeout=600)
+    def test_stop_switches_server_mode_off_restores_the_power_settings_and_keeps_the_permission(self):
+        self.write("ac", "5\n")
+        self.permission()
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("1", "0"))
+        result = self.stop()
         self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.read("sd").strip(), self.read("ac").strip()), ("0", "5"))   # the Mac sleeps normally again
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertFalse(os.path.exists(self.plist))                                       # the lid watcher is stopped
+        self.assertFalse(os.path.exists(self.web_plist))
+        self.assertTrue(os.path.exists(self.sudoers))                                      # so ./start.sh needs no password
+        self.assertEqual(self.start().returncode, 0)                                       # and starts again without one
+        self.assertEqual(self.read("sd").strip(), "1")
+
+    def test_stop_without_the_permission_and_without_a_terminal_warns_and_does_not_half_undo(self):
+        self.assertEqual(self.run_script([SERVER_MODE, "on"]).returncode, 0)               # turned on some other way
+        self.write("no_sudo_rule", "")                                                     # ...but not usable without a password
+        self.assertEqual(self.start().returncode, 0)
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(os.path.exists(self.web_plist))                                   # the website IS stopped
+        self.assertIn("could NOT be switched off", result.stdout)
+        self.assertIn("./stop.sh in a terminal", result.stdout)
+        self.assertEqual(self.read("sd").strip(), "1")                                     # nothing half-restored
+        self.assertTrue(os.path.exists(self.plist))
+        self.assertTrue(os.path.exists(self.backup))
 
 
 if __name__ == "__main__":

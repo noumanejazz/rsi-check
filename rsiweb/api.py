@@ -7,7 +7,7 @@ import rsi_alert as ra
 
 from . import config
 from .app import App
-from .auth import LoginBlocked, session_cookie
+from .auth import LoginBlocked, hash_password, session_cookie, write_env_value
 from .dashboard import dashboard_payload
 from .server import HttpError, Request, Response, Router
 from .settings import apply_changes, describe_settings
@@ -46,6 +46,38 @@ def login(app: App, req: Request) -> Response:
 def logout(app: App, req: Request) -> Response:
     app.auth.logout(req.token)
     return ok(headers={"Set-Cookie": session_cookie("", 0, req.secure)})
+
+
+def change_password(app: App, req: Request) -> Response:
+    """Changes the website password: needs the current one (checked and throttled like the login form), keeps this device
+    logged in, logs every other device out."""
+    body = req.json()
+    current, new = body.get("current"), body.get("new")
+    if (not isinstance(current, str) or not isinstance(new, str) or not current or not new
+            or len(current) > 256 or len(new) > 256):
+        raise HttpError(400, "enter your current password and a new one")
+    if len(new) < config.MIN_PASSWORD_LENGTH:
+        raise HttpError(400, f"the new password needs at least {config.MIN_PASSWORD_LENGTH} characters")
+    if new == current:
+        raise HttpError(400, "choose a password different from the current one")
+    try:
+        proof = app.auth.login(req.address, current)
+    except LoginBlocked as exc:
+        raise HttpError(429, f"too many wrong passwords, try again in {exc.retry_after} s",
+                        {"Retry-After": str(exc.retry_after)})
+    if proof is None:
+        log.warning("website: password change refused (wrong current password) from %s", req.address)
+        raise HttpError(401, "the current password is wrong")
+    new_hash = hash_password(new)
+    try:
+        write_env_value(app.env_path, config.PASSWORD_ENV_KEY, new_hash)   # saved first: a failure changes nothing
+    except OSError as exc:
+        log.error("website: could not save the new password: %s", exc)
+        raise HttpError(500, "could not save the new password (see web.log)")
+    app.auth.change_password(new_hash)
+    token = app.auth.login(req.address, new)
+    log.info("website: password changed; every other device was logged out")
+    return ok(headers={"Set-Cookie": session_cookie(token or "", config.SESSION_TTL_S, req.secure)})
 
 
 # ----- the table
@@ -108,14 +140,36 @@ def pause(app: App, req: Request) -> Response:
     return ok({"paused": paused})
 
 
+# ----- server mode
+
+
+def get_server_mode(app: App, req: Request) -> Response:
+    return ok(app.server_mode.status())
+
+
+def post_server_mode(app: App, req: Request) -> Response:
+    on = req.json().get("on")
+    if not isinstance(on, bool):
+        raise HttpError(400, '"on" must be true or false')
+    worked, message = app.server_mode.switch(on)
+    if not worked:
+        log.warning("website: server mode %s failed: %s", "on" if on else "off", message)
+        raise HttpError(409, message or "server mode could not be switched")
+    log.info("website: server mode %s", "ON" if on else "off")
+    return ok(app.server_mode.status())
+
+
 def build_router() -> Router:
     router = Router()
     router.add("GET", "/api/session", session, auth=False)
     router.add("POST", "/api/login", login, auth=False)
     router.add("POST", "/api/logout", logout)
+    router.add("POST", "/api/password", change_password)
     router.add("GET", "/api/dashboard", dashboard)
     router.add("POST", "/api/refresh", refresh)
     router.add("GET", "/api/settings", get_settings)
     router.add("PUT", "/api/settings", put_settings)
     router.add("POST", "/api/pause", pause)
+    router.add("GET", "/api/server-mode", get_server_mode)
+    router.add("POST", "/api/server-mode", post_server_mode)
     return router

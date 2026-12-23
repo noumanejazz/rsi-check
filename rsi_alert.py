@@ -575,14 +575,21 @@ def http_request(req: urllib.request.Request, sleep: Callable[[float], None] = t
 
 class Closes(list):
     """Close prices, oldest first. A plain list of floats to every caller, plus what the divergence
-    alert needs: each candle's low (`lows`, same length) and whether the last candle is still forming."""
+    alert needs: each candle's low (`lows`, same length) and whether the last candle is still forming.
+    `opens` and `highs` (same length, None when not known) are for the smoothed Heiken Ashi status."""
 
     def __init__(self, closes: Sequence[float] = (), lows: Optional[Sequence[float]] = None,
-                 forming: bool = False) -> None:
+                 forming: bool = False, opens: Optional[Sequence[float]] = None,
+                 highs: Optional[Sequence[float]] = None) -> None:
         super().__init__(closes)
         self.lows: List[float] = list(self if lows is None else lows)
         if len(self.lows) != len(self):
             raise ValueError("closes and lows must have the same length")
+        self.opens: Optional[List[float]] = None if opens is None else list(opens)
+        self.highs: Optional[List[float]] = None if highs is None else list(highs)
+        for name, part in (("opens", self.opens), ("highs", self.highs)):
+            if part is not None and len(part) != len(self):
+                raise ValueError(f"closes and {name} must have the same length")
         self.forming = forming
 
 
@@ -596,6 +603,8 @@ def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> Closes:
     try:
         closes = [float(r[4]) for r in rows]
         lows = [float(r[3]) for r in rows]
+        opens = [float(r[1]) for r in rows]
+        highs = [float(r[2]) for r in rows]
         last_close_time = int(rows[-1][6])
     except (TypeError, ValueError, IndexError) as exc:
         raise FetchError(f"malformed kline row: {exc}") from None
@@ -603,8 +612,10 @@ def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> Closes:
     if closed_only and forming:
         closes.pop()  # drop the still-forming candle
         lows.pop()
+        opens.pop()
+        highs.pop()
         forming = False
-    return Closes(closes, lows, forming)
+    return Closes(closes, lows, forming, opens, highs)
 
 
 def _gunzip_if_needed(raw: bytes) -> bytes:
@@ -1146,6 +1157,53 @@ def v1_scalping_state_key(watch: Watch, settings: Settings) -> str:
     return f"strategy:{V1_SCALPING}:{watch.key}:{settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
 
 
+# --- the "Smoothed Heiken Ashi Candles" TradingView indicator (jackvmk): the fifth V1 Scalping condition. A coin that follows
+# the four rules of v1_scalping_check() is listed as READY; when this candle is green on 1h AND 30m it is a BUY.
+SHA_LEN = 10          # the indicator's two inputs, Len and Len2
+SHA_LEN2 = 10
+SHA_MIN_CANDLES = 60  # fewer and the smoothing has not settled: the status is unknown
+
+
+def _pine_ema(values: Sequence[float], length: int) -> List[float]:
+    """Pine's ema(): the first value seeds it, then alpha = 2 / (length + 1)."""
+    alpha = 2.0 / (length + 1)
+    out: List[float] = []
+    for value in values:
+        out.append(value if not out else alpha * value + (1 - alpha) * out[-1])
+    return out
+
+
+def smoothed_ha_green(candles: Sequence[float]) -> Optional[bool]:
+    """The last candle of the indicator: True = green (lime), False = red, None = unknown (no open / high, or fewer than
+    SHA_MIN_CANDLES candles). Same steps as the Pine script: EMA(open, close, high, low), a Heiken Ashi of those
+    (haopen[i] = (haopen[i-1] + haclose[i-1]) / 2, seeded (o + c) / 2), each smoothed again with an EMA; the colour is red
+    when the smoothed open is above the smoothed close and lime otherwise, so equal counts as green. The colour needs
+    only the smoothed open and close, so the smoothed high and low are not computed."""
+    opens, highs, lows = getattr(candles, "opens", None), getattr(candles, "highs", None), getattr(candles, "lows", None)
+    n = len(candles)
+    if opens is None or highs is None or lows is None or n < SHA_MIN_CANDLES or not len(opens) == len(highs) == len(lows) == n:
+        return None
+    o, h, l, c = (_pine_ema(series, SHA_LEN) for series in (opens, highs, lows, list(candles)))
+    haclose = [(o[i] + h[i] + l[i] + c[i]) / 4 for i in range(n)]
+    haopen: List[float] = []
+    for i in range(n):
+        haopen.append((o[0] + c[0]) / 2 if i == 0 else (haopen[-1] + haclose[i - 1]) / 2)
+    smoothed_open, smoothed_close = _pine_ema(haopen, SHA_LEN2)[-1], _pine_ema(haclose, SHA_LEN2)[-1]
+    return not smoothed_open > smoothed_close
+
+
+def sha_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> Dict[str, Optional[bool]]:
+    """{"1h": green?, "30m": green?} for a coin (None = unknown). On the website `fetch` is the cycle's candle cache, which
+    already holds both, so this costs no Binance call."""
+    out: Dict[str, Optional[bool]] = {}
+    for interval in (V1_MAIN, V1_FAST):
+        try:
+            out[interval] = smoothed_ha_green(fetch(replace(watch, interval=interval), settings.use_closed_candle))
+        except FetchError:
+            out[interval] = None
+    return out
+
+
 # --------------------------------------------------------------------------- notify
 
 
@@ -1612,26 +1670,30 @@ class SnapshotRow:
 DIVERGENCE_ICON = "\U0001F7E2"  # green circle
 
 
-V1Hit = Tuple[Watch, float, float, Context]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain)
+V1Hit = Tuple[Watch, float, float, Context, bool]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain), BUY?
 
 
 def build_v1_scalping_message(hits: Sequence[V1Hit], settings: Settings,
                               now: Optional[datetime] = None) -> Tuple[str, str, str]:
-    """Returns (title, full_text, short_text) for the coins that follow every V1 Scalping rule (a BUY signal)."""
-    hits = sorted(hits, key=lambda h: h[1])  # lowest 1h RSI first
-    count = len(hits)
-    title = f"\u2705 V1 Scalping \u00B7 BUY SIGNAL \u00B7 {count} coin{'s' if count != 1 else ''}"
+    """Returns (title, full_text, short_text) for the coins that follow the four V1 Scalping rules: BUY when the smoothed
+    Heiken Ashi candle is also green on 1h and 30m, else READY. BUY coins first, then lowest 1h RSI first."""
+    hits = sorted(hits, key=lambda h: (not h[4], h[1]))
+    buys = sum(1 for h in hits if h[4])
+    parts = ([f"{buys} BUY"] if buys else []) + ([f"{len(hits) - buys} READY"] if len(hits) > buys else [])
+    icon = "\u2705" if buys else "\u23F3"  # (no backslash inside an f-string: Python 3.9 to 3.11 reject it)
+    title = f"{icon} V1 Scalping \u00B7 " + " \u00B7 ".join(parts)
     blocks: List[str] = []
-    for w, rsi, price, ctx in hits:
+    for w, rsi, price, ctx, buy in hits:
         lines = _coin_lines(w, rsi, price, ctx)
-        lines[0] += "  \u2705 BUY"
+        lines[0] += "  \u2705 BUY" if buy else "  \u23F3 READY"
         blocks.append("\n".join(lines))
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
     rules = (f"{TREND_ICONS[UPTREND]} {V1_MAIN} + {V1_HIGHER} uptrend\n"
              f"\U0001F3AF {V1_MAIN} RSI {settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
-             f" \u00B7 {V1_FAST} above {V1_MAIN}")
+             f" \u00B7 {V1_FAST} above {V1_MAIN}\n"
+             f"\U0001F7E2 BUY = Heiken Ashi green {V1_MAIN} + {V1_FAST}")
     body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
-    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _ in hits)
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _, _ in hits)
     return title, body, short
 
 
@@ -1798,6 +1860,11 @@ def run_check(
         closes = own_closes if interval == w.interval else candles_on(w, interval)
         return None if closes is None else own_trend(closes, settings)
 
+    def sha_on(w: Watch, interval: str, own_closes: Sequence[float]) -> Optional[bool]:
+        """The smoothed Heiken Ashi candle on `interval`: True green, False red, None unknown."""
+        candles = own_closes if interval == w.interval else candles_on(w, interval)
+        return None if candles is None else smoothed_ha_green(candles)
+
     def v1_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
         """None when every V1 Scalping rule holds, else why not."""
         return v1_scalping_check(settings, lambda: rsi_on(w, V1_MAIN, rsi), lambda: trend_on(w, V1_MAIN, closes),
@@ -1872,16 +1939,20 @@ def run_check(
 
         if settings.v1_scalping_push:
             skip = v1_skip(watch, rsi, closes)
-            active = skip is None  # every V1 Scalping rule holds: a BUY signal
-            log.info("%-28s V1 Scalping: %s", watch.label, "BUY SIGNAL" if active else f"skip, {skip}")
-            due = alert_due(active, v1_prev, limit)
+            active = skip is None  # the four V1 Scalping rules hold: READY, and BUY when the candle is green on 1h and 30m too
+            buy = active and sha_on(watch, V1_MAIN, closes) is True and sha_on(watch, V1_FAST, closes) is True
+            status = None if not active else ("buy" if buy else "ready")
+            log.info("%-28s V1 Scalping: %s", watch.label, status.upper() if status else f"skip, {skip}")
+            # READY turning into BUY (or back) is a new entry with its own push count, so the BUY moment is never silent
+            counted = v1_prev if v1_prev.get("status") == status else {}
+            due = alert_due(active, counted, limit)
             if due:
                 rsi_1h = rsi_on(watch, V1_MAIN, rsi)
                 ctx = Context(trend=UPTREND, trend_interval=V1_HIGHER, own_interval=V1_MAIN, own_trend=UPTREND,
                               leading_interval=V1_FAST, leading_rsi=rsi_on(watch, V1_FAST, rsi),
                               change_7d_pct=change_pct(closes, watch.interval, 7))
-                v1_hits.append((watch, rsi_1h, closes[-1], ctx))  # passed, so every value above is known
-            new_state[v1_key] = condition_state(active, v1_prev, due, rsi, now_iso)
+                v1_hits.append((watch, rsi_1h, closes[-1], ctx, buy))  # passed, so every value above is known
+            new_state[v1_key] = {**condition_state(active, counted, due, rsi, now_iso), "status": status}
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)

@@ -88,6 +88,8 @@
   // trend.ema, the same length for both) AND the 1h RSI is between rsi_low and rsi_high (both included)
   // AND the 30m RSI is above the 1h RSI. The 7-day gain is shown next to a signal but is not a rule.
   // Always read on 30m / 1h / 1d, whatever the coin's own timeframe is.
+  // These four rules make a coin READY. It becomes a BUY when the smoothed Heiken Ashi candle (the TradingView
+  // indicator, Len 10 / 10) is also green on 1h and on 30m; that fifth condition has no setting here.
   "v1_scalping": {
     "rsi_low": 50,
     "rsi_high": 55

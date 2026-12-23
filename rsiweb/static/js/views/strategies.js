@@ -16,6 +16,19 @@ function trendText(trend) {
   return h('b', { class: t.cls }, trend ? `${t.text} ${trend === 'up' ? 'Up' : 'Down'}` : 'No data');
 }
 
+// The smoothed Heiken Ashi candle of one timeframe, as the indicator colours it: lime = green, red = red.
+function haWord(green) {
+  if (green === true) return h('b', { class: 'up' }, '▲ Green');
+  if (green === false) return h('b', { class: 'down' }, '▼ Red');
+  return h('b', { class: 'muted' }, 'n/a');
+}
+
+function haBlock(coin) {
+  return h('div', { class: 'ha' },
+    h('div', { class: 'ha-title' }, 'Smoothed Heiken Ashi'),
+    h('div', { class: 's-cells' }, cell('1h candle', haWord(coin.ha1h)), cell('30m candle', haWord(coin.ha30m))));
+}
+
 function cell(label, ...value) {
   return h('div', { class: 's-cell' }, h('span', { class: 'tf' }, label), ...value);
 }
@@ -23,20 +36,24 @@ function cell(label, ...value) {
 function coinCard(coin, strategy, copySymbol) {
   const gain = change(coin.gain7d);
   const limit = strategy.limit ? String(strategy.limit) : '∞';
-  return h('article', { class: 'scard' },
+  const buy = coin.status === 'buy';
+  return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
     h('header', { class: 'cc-head' },
       h('h3', { class: 'cc-name' }, h('button', {
         class: 'cc-copy', type: 'button', title: `Click to copy ${coin.symbol}`, 'aria-label': `Copy ${coin.symbol}`,
         onclick: () => copySymbol(coin.symbol),
       }, coin.symbol.replace(/USDT$/, ''))),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(coin.price))),
-    h('span', { class: 'buy-badge', title: 'Every rule of this strategy holds right now' }, '✅ READY · BUY SIGNAL'),
+    buy
+      ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
+      : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
     h('div', { class: 's-cells' },
       cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
       cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
       cell('1h trend', trendText(coin.trend1h)),
       cell('1d trend', trendText(coin.trend1d)),
       cell('7d gain', h('b', { class: `num ${gain.cls}` }, gain.arrow ? `${gain.arrow} ${gain.text}` : gain.text))),
+    haBlock(coin),
     coin.pushes > 0 ? h('p', { class: 'muted s-pushes', title: 'Pushes already sent to your phone for this coin while the signal holds' },
       `Pushes sent: ${coin.pushes}/${limit}`) : null);
 }
@@ -47,7 +64,7 @@ export const strategiesView = {
   mount(root, ctx) {
     const body = h('div');
     root.append(
-      h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow all of its rules right now. A coin on a list is a buy signal. Turn on its phone push in Settings.'),
+      h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow its rules right now: READY when the main rules hold, a green BUY SIGNAL when every condition does. Turn on its phone push in Settings.'),
       body);
 
     async function copySymbol(symbol) {
@@ -58,6 +75,8 @@ export const strategiesView = {
       const { meta } = data;
       const state = pushState(strategy, meta);
       const n = strategy.coins.length;
+      const buys = strategy.coins.filter((c) => c.status === 'buy').length;
+      const tally = n ? ` (${buys} buy, ${n - buys} ready)` : '';
       const age = meta.updatedAt == null ? null : meta.now - meta.updatedAt;
       const empty = data.rows.length
         ? `No coin follows ${strategy.name} right now. The list is checked every time the table refreshes${meta.refreshMinutes ? ` (every ${meta.refreshMinutes} min)` : ''}.`
@@ -66,9 +85,10 @@ export const strategiesView = {
         h('header', { class: 'strat-head' },
           h('div', null,
             h('h2', null, strategy.name),
-            h('p', { class: 'muted s-count' }, `${n} coin${n === 1 ? '' : 's'} ready · table updated ${ago(age)}`)),
+            h('p', { class: 'muted s-count' }, `${n} coin${n === 1 ? '' : 's'}${tally} · table updated ${ago(age)}`)),
           h('a', { class: state.on ? 'push-state on' : 'push-state', href: '#settings', title: 'Open Settings' }, state.text)),
         h('ul', { class: 'rules', 'aria-label': `${strategy.name} rules, all must hold` }, strategy.rules.map((r) => h('li', null, r))),
+        strategy.note ? h('p', { class: 'muted s-note' }, strategy.note) : null,
         n ? h('div', { class: 'strat-grid' }, strategy.coins.map((c) => coinCard(c, strategy, copySymbol)))
           : h('p', { class: 'empty' }, empty));
     }

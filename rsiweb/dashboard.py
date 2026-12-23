@@ -67,6 +67,8 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "ok": v1.ok, "reason": v1.reason, "rsi1h": v1.rsi_1h, "rsi30m": v1.rsi_30m,
         "trend1h": v1.trend_1h, "trend1d": v1.trend_1d,
         "gain7d": ra.change_pct(candles, watch.interval, 7) if candles else None}}   # shown beside a signal, never a rule
+    sha = ra.sha_status(watch, settings, fetch) if v1.ok else {}   # the Heiken Ashi status, only for a coin on the list
+    strategies[ra.V1_SCALPING].update({"ha1h": sha.get(ra.V1_MAIN), "ha30m": sha.get(ra.V1_FAST)})
 
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
@@ -189,8 +191,9 @@ def fear_greed_dict(fg: ra.FearGreed) -> Dict[str, Any]:
 
 def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> List[Dict[str, Any]]:
     """The Strategies page: each strategy, its rules in words (with the current numbers) and the coins that follow
-    every rule right now, the biggest 7-day gain first. The verdict is the one `compute_row` took from the alert's own
-    rule function, so this page and the phone push can never disagree."""
+    the first four rules right now, BUY ones (the Heiken Ashi candle green on 1h and 30m too) first, then the biggest 7-day
+    gain. The verdict is the one `compute_row` took from the alert's own rule function, so this page and the phone push
+    can never disagree."""
     coins = []
     for row in rows:
         v1 = (row.get("strategies") or {}).get(ra.V1_SCALPING) or {}
@@ -198,15 +201,21 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
             coins.append({"symbol": row["symbol"], "price": row.get("price"), "rsi1h": v1.get("rsi1h"),
                           "rsi30m": v1.get("rsi30m"), "trend1h": v1.get("trend1h"), "trend1d": v1.get("trend1d"),
                           "gain7d": v1.get("gain7d"), "pushes": (row.get("alerts") or {}).get("v1Scalping", 0),
+                          "ha1h": v1.get("ha1h"), "ha30m": v1.get("ha30m"),
+                          "haConfirmed": v1.get("ha1h") is True and v1.get("ha30m") is True,
                           "updatedAt": row.get("updatedAt")})
-    coins.sort(key=lambda c: (c["gain7d"] is None, -(c["gain7d"] or 0), c["symbol"]))
+    for coin in coins:   # BUY = all five conditions, READY = the four rules without a green candle on both timeframes
+        coin["status"] = "buy" if coin["haConfirmed"] else "ready"
+    coins.sort(key=lambda c: (c["status"] != "buy", c["gain7d"] is None, -(c["gain7d"] or 0), c["symbol"]))   # BUY first
     ema = settings.trend_ema
     return [{
         "id": ra.V1_SCALPING, "name": "V1 Scalping",
         "rules": [f"{ra.V1_MAIN} trend is up (price above EMA {ema})",
                   f"{ra.V1_HIGHER} trend is up (price above EMA {ema})",
                   f"{ra.V1_MAIN} RSI is between {settings.v1_scalping_rsi_low:g} and {settings.v1_scalping_rsi_high:g}",
-                  f"{ra.V1_FAST} RSI is above the {ra.V1_MAIN} RSI"],
+                  f"{ra.V1_FAST} RSI is above the {ra.V1_MAIN} RSI",
+                  f"Smoothed Heiken Ashi candle is green on {ra.V1_MAIN} and {ra.V1_FAST}"],
+        "note": "A coin that follows rules 1 to 4 is READY. When rule 5 holds too it is a BUY.",
         "push": {"strategies": settings.strategies_enabled, "strategy": settings.v1_scalping_enabled,
                  "on": settings.v1_scalping_push},
         "limit": settings.max_alerts_per_entry,

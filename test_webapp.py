@@ -1175,6 +1175,15 @@ class SettingsTests(TempCase):
 
 # --------------------------------------------------------------------------- strategies: V1 Scalping
 
+def with_ohlc(closes):
+    """Candles around a close series (each opens at the previous close, a small wick either side), so the smoothed
+    Heiken Ashi status can be worked out."""
+    opens = [closes[0]] + list(closes[:-1])
+    highs = [max(o, c) * 1.001 for o, c in zip(opens, closes)]
+    lows = [min(o, c) * 0.999 for o, c in zip(opens, closes)]
+    return ra.Closes(closes, lows, False, opens, highs)
+
+
 V1_OK = {"1h": walk(127), "30m": RISING, "1d": RISING, "4h": walk(127)}   # 1h RSI 52.8 in an uptrend, 30m RSI 58.7, 1d up
 STRATEGY_ON = {"alerts": {"range": False, "level": False, "strategies": True, "v1_scalping": True, "notify": {"bark": True}}}
 
@@ -1227,6 +1236,19 @@ class StrategyRowTests(TempCase):
         self.assertTrue(v1["ok"])
         self.assertLess(v1["gain7d"], 0)
 
+    def test_heiken_ashi_status_is_shown_for_a_coin_on_the_list_and_never_decides_the_signal(self):
+        green_1h, red_30m = with_ohlc(walk(127)), with_ohlc(walk(101))   # 30m: RSI 60 (above the 1h RSI) but a red candle
+        self.assertIs(ra.smoothed_ha_green(green_1h), True)
+        self.assertIs(ra.smoothed_ha_green(red_30m), False)
+        v1 = self.row(dict(V1_OK, **{"1h": green_1h, "30m": red_30m}))["strategies"]["v1_scalping"]
+        self.assertEqual((v1["ok"], v1["ha1h"], v1["ha30m"]), (True, True, False))    # still a signal, status red on 30m
+        plain = self.row()["strategies"]["v1_scalping"]                                # no open / high in the candles
+        self.assertEqual((plain["ok"], plain["ha1h"], plain["ha30m"]), (True, None, None))
+
+    def test_no_status_is_worked_out_for_a_coin_that_is_not_on_the_list(self):
+        v1 = self.row(dict(V1_OK, **{"1d": with_ohlc(FALLING)}))["strategies"]["v1_scalping"]
+        self.assertEqual((v1["ok"], v1["ha1h"], v1["ha30m"]), (False, None, None))
+
     def test_the_coin_card_still_shows_only_the_usual_timeframes(self):
         self.assertEqual([f["interval"] for f in self.row()["frames"]], ["30m", "1h", "4h"])   # 1d was read, not shown
 
@@ -1257,13 +1279,33 @@ class StrategyPayloadTests(TempCase):
         (v1,) = payload["strategies"]
         self.assertEqual((v1["id"], v1["name"]), ("v1_scalping", "V1 Scalping"))
         self.assertEqual(v1["rules"], ["1h trend is up (price above EMA 20)", "1d trend is up (price above EMA 20)",
-                                       "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI"])
+                                       "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI",
+                                       "Smoothed Heiken Ashi candle is green on 1h and 30m"])
         self.assertEqual([c["symbol"] for c in v1["coins"]], ["BTCUSDT"])      # ETH fails the 1d rule
         coin = v1["coins"][0]
         self.assertEqual((coin["trend1h"], coin["trend1d"], coin["pushes"]), ("up", "up", 0))
         self.assertIsNotNone(coin["gain7d"])
         self.assertEqual((v1["push"], v1["limit"]), ({"strategies": False, "strategy": False, "on": False}, 3))
         json.dumps(payload)
+
+    def test_buy_needs_all_five_conditions_ready_is_the_four_rules_only(self):
+        both = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "30m": with_ohlc(RISING)})
+        red = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "30m": with_ohlc(walk(101))})
+        _, payload = self.payload(series={"BTCUSDT": both, "ETHUSDT": red})
+        v1 = payload["strategies"][0]
+        coins = {c["symbol"]: c for c in v1["coins"]}
+        self.assertEqual(sorted(coins), ["BTCUSDT", "ETHUSDT"])                         # both follow the four rules
+        self.assertEqual((coins["BTCUSDT"]["status"], coins["ETHUSDT"]["status"]), ("buy", "ready"))
+        self.assertEqual([c["symbol"] for c in v1["coins"]], ["BTCUSDT", "ETHUSDT"])    # BUY coins first
+        self.assertEqual((coins["BTCUSDT"]["ha1h"], coins["BTCUSDT"]["ha30m"], coins["BTCUSDT"]["haConfirmed"]), (True, True, True))
+        self.assertEqual((coins["ETHUSDT"]["ha1h"], coins["ETHUSDT"]["ha30m"], coins["ETHUSDT"]["haConfirmed"]), (True, False, False))
+        self.assertIn("READY", v1["note"])
+        self.assertEqual(len(v1["rules"]), 5)                                           # the candle is the fifth condition
+
+    def test_unknown_heiken_ashi_is_not_confirmed(self):
+        _, payload = self.payload()      # plain candles: no open / high, so the status is unknown
+        for coin in payload["strategies"][0]["coins"]:
+            self.assertEqual((coin["ha1h"], coin["ha30m"], coin["haConfirmed"], coin["status"]), (None, None, False, "ready"))
 
     def test_biggest_7_day_gain_first(self):
         series = {"BTCUSDT": dict(V1_OK, **{"1h": walk(154)}), "ETHUSDT": dict(V1_OK, **{"1h": walk(127)})}  # -5.9 % and +12.2 %
@@ -1342,7 +1384,7 @@ class EngineStrategyTests(TempCase):
         page = {c["symbol"]: c for c in payload["strategies"][0]["coins"]}
         self.assertEqual(sorted(page), ["AAAUSDT", "BBBUSDT"])
         (title, text, _), = self.pushes()
-        self.assertIn("2 coins", title)
+        self.assertEqual(title, "\u23F3 V1 Scalping \u00B7 2 READY")        # plain candles: the Heiken Ashi status is unknown
         for symbol in self.SERIES:
             self.assertEqual(symbol in text, symbol in page, symbol)
         for symbol, coin in page.items():
@@ -1350,6 +1392,20 @@ class EngineStrategyTests(TempCase):
             self.assertIn(f"7d {coin['gain7d']:+.1f}%", text)
         rows = {r["symbol"]: r["strategies"]["v1_scalping"]["ok"] for r in payload["rows"]}
         self.assertEqual({s for s, ok in rows.items() if ok}, set(page))
+
+    def test_buy_and_ready_are_the_same_on_the_page_and_on_the_phone(self):
+        buy = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "4h": with_ohlc(walk(127)), "30m": with_ohlc(RISING)})
+        ready = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "4h": with_ohlc(walk(213)), "30m": with_ohlc(walk(101))})  # red 30m candle
+        self.SERIES = {"AAAUSDT": ready, "BBBUSDT": buy}
+        self.config.write_text(strategy_config(strategies=True, v1_scalping=True).replace(
+            '"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": ["AAAUSDT", "BBBUSDT"]'))
+        payload = self.cycle()
+        page = {c["symbol"]: c["status"] for c in payload["strategies"][0]["coins"]}
+        self.assertEqual(page, {"AAAUSDT": "ready", "BBBUSDT": "buy"})
+        (title, text, _), = self.pushes()
+        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 1 BUY \u00B7 1 READY")
+        self.assertIn("BBBUSDT  \u2705 BUY", text)
+        self.assertIn("AAAUSDT  \u23F3 READY", text)
 
     def test_every_candle_is_read_once_and_no_extra_timeframes_are_needed(self):
         self.cycle()

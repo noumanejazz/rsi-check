@@ -2494,6 +2494,14 @@ class DivergenceRunTests(unittest.TestCase):
 
 # --------------------------------------------------------------------------- V1 Scalping strategy
 
+def _ohlc(closes):
+    """Candles around a close series: each opens at the previous close, with a small wick either side."""
+    opens = [closes[0]] + list(closes[:-1])
+    highs = [max(o, c) * 1.001 for o, c in zip(opens, closes)]
+    lows = [min(o, c) * 0.999 for o, c in zip(opens, closes)]
+    return ra.Closes(closes, lows, False, opens, highs)
+
+
 V1_1H = _walk(17)       # 1h: RSI 52.8 (inside 50-55), price above its EMA 200, 7d change +13.9 %
 V1_1H_RSI = ra.wilder_rsi(V1_1H, 14)
 V1_1H_DOWNTREND = _walk(61)  # 1h: RSI 51.0 (inside 50-55) but price below its EMA 200
@@ -2644,15 +2652,13 @@ class V1ScalpingRunTests(unittest.TestCase):
         n, state, fails = self.go(s)
         self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
         title, body = n.sent[0]
-        self.assertIn("V1 Scalping", title)
-        self.assertIn("BUY SIGNAL", title)
-        self.assertIn("1 coin", title)
+        self.assertEqual(title, "\u23F3 V1 Scalping \u00B7 1 READY")     # plain candles: the Heiken Ashi status is unknown
         self.assertIn("BTCUSDT", body)
         self.assertIn(f"RSI {V1_1H_RSI:.2f} \u2502 30m 100.00", body)       # the 1h RSI, then the 30m RSI
         self.assertIn("1h \U0001F4C8 \u2502 1d \U0001F4C8 \u2502 7d +13.9%", body)  # both trends and the 7-day gain
-        self.assertIn("\u2705 BUY", body)
+        self.assertIn("\u23F3 READY", body)
         entry = state[ra.v1_scalping_state_key(w, s)]
-        self.assertEqual((entry["inside"], entry["alerts"]), (True, 1))
+        self.assertEqual((entry["inside"], entry["alerts"], entry["status"]), (True, 1, "ready"))
 
     def test_nothing_is_sent_or_fetched_when_the_strategy_is_off(self):
         w = watch(low=0, high=10)
@@ -2700,8 +2706,72 @@ class V1ScalpingRunTests(unittest.TestCase):
         n, _, fails = self.go(self.settings(a, b), symbols={"AAAUSDT": {"1h": V1_1H_LOSING}})
         self.assertEqual((fails, len(n.sent)), (0, 1))
         title, body = n.sent[0]
-        self.assertIn("2 coins", title)
+        self.assertIn("2 READY", title)
         self.assertLess(body.index("AAAUSDT"), body.index("BBBUSDT"))   # 51.8 before 52.8
+
+    BUY_1H = _ohlc(V1_1H)                                # candles with open / high / low: the Heiken Ashi status can be worked out
+    BUY_30M = _ohlc([100.0 + i for i in range(100)])     # RSI 100 and a green smoothed candle
+    RED_30M = _ohlc(_walk(187))                          # RSI 58.2 (above the 1h RSI) but a red smoothed candle
+
+    def test_all_five_conditions_make_it_a_buy(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        self.assertIs(ra.smoothed_ha_green(self.BUY_1H), True)
+        self.assertIs(ra.smoothed_ha_green(self.BUY_30M), True)
+        n, state, fails = self.go(s, one_h=self.BUY_1H, thirty=self.BUY_30M)
+        self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 1 BUY")
+        self.assertIn("BTCUSDT  \u2705 BUY", body)
+        self.assertEqual(state[ra.v1_scalping_state_key(w, s)]["status"], "buy")
+
+    def test_a_red_30m_candle_keeps_it_ready_and_still_pushes(self):
+        self.assertIs(ra.smoothed_ha_green(self.RED_30M), False)
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, one_h=self.BUY_1H, thirty=self.RED_30M)
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        self.assertEqual(n.sent[0][0], "\u23F3 V1 Scalping \u00B7 1 READY")
+        self.assertEqual(state[ra.v1_scalping_state_key(w, s)]["status"], "ready")
+
+    def test_the_heiken_ashi_candle_is_never_a_reason_to_skip_the_coin(self):
+        w = watch(low=0, high=10)
+        n, _, fails = self.go(self.settings(w), one_h=_ohlc(V1_1H), thirty=_ohlc(_walk(187)))
+        self.assertEqual((fails, len(n.sent)), (0, 1))                  # red 30m candle: READY, not skipped
+
+    def test_ready_turning_into_buy_is_a_new_entry_with_its_own_push_count(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3):                                    # READY: the usual limit of 3
+            _, state, _ = self.go(s, state, n, one_h=self.BUY_1H, thirty=self.RED_30M)
+            self.assertEqual(len(n.sent), expected)
+        _, state, _ = self.go(s, state, n, one_h=self.BUY_1H, thirty=self.BUY_30M)   # the candle turns green: BUY
+        self.assertEqual(len(n.sent), 4)
+        self.assertEqual(n.sent[-1][0], "\u2705 V1 Scalping \u00B7 1 BUY")
+        entry = state[ra.v1_scalping_state_key(w, s)]
+        self.assertEqual((entry["status"], entry["alerts"]), ("buy", 1))
+        _, state, _ = self.go(s, state, n, one_h=self.BUY_1H, thirty=self.BUY_30M)
+        self.assertEqual(len(n.sent), 5)
+        _, state, _ = self.go(s, state, n, one_h=self.BUY_1H, thirty=self.BUY_30M)
+        self.assertEqual(len(n.sent), 6)
+        _, state, _ = self.go(s, state, n, one_h=self.BUY_1H, thirty=self.BUY_30M)
+        self.assertEqual(len(n.sent), 6)                                 # BUY has used its 3 too
+
+    def test_a_buy_and_a_ready_coin_share_one_push_buy_first(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=10), watch(symbol="BBBUSDT", low=0, high=10)
+        n, _, fails = self.go(self.settings(a, b), one_h=self.BUY_1H, thirty=self.BUY_30M,
+                              symbols={"AAAUSDT": {"30m": self.RED_30M}})   # AAA's 30m candle is red
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 1 BUY \u00B7 1 READY")
+        self.assertLess(body.index("BBBUSDT"), body.index("AAAUSDT"))    # the BUY coin comes first
+
+    def test_the_30m_candles_of_the_coin_with_another_timeframe_are_read_once(self):
+        w = watch(interval="4h", low=0, high=10)
+        calls = []
+        self.go(self.settings(w), calls=calls, one_h=self.BUY_1H, thirty=self.BUY_30M)
+        self.assertEqual(sorted(i for _, i in calls), ["1d", "1h", "30m", "4h"])   # the candle status reuses the same reads
 
     def test_pushes_per_coin_follow_the_usual_limit_and_restart_after_it_ends(self):
         w = watch(low=0, high=10)
@@ -2789,34 +2859,119 @@ class V1ScalpingRunTests(unittest.TestCase):
 
 
 class V1ScalpingMessageTests(unittest.TestCase):
-    def hit(self, symbol="SOLUSDT", rsi=52.3, price=120.5, gain=12.3, fast=54.1):
+    def hit(self, symbol="SOLUSDT", rsi=52.3, price=120.5, gain=12.3, fast=54.1, buy=True):
         ctx = ra.Context(trend=ra.UPTREND, trend_interval="1d", own_interval="1h", own_trend=ra.UPTREND,
                          leading_interval="30m", leading_rsi=fast, change_7d_pct=gain)
-        return (watch(symbol=symbol), rsi, price, ctx)
+        return (watch(symbol=symbol), rsi, price, ctx, buy)
 
     def settings(self):
         return ra.Settings(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
                            notify_telegram=False, notify_macos=False)
 
-    def test_title_body_and_short_text(self):
-        title, body, short = ra.build_v1_scalping_message([self.hit(), self.hit("ETHUSDT", rsi=51.0)], self.settings(),
-                                                          now=ra.datetime(2026, 1, 1, 15, 5))
-        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 BUY SIGNAL \u00B7 2 coins")
-        self.assertEqual(short, "ETHUSDT 51.0, SOLUSDT 52.3")
+    def test_title_body_and_short_text_with_buy_and_ready_coins(self):
+        hits = [self.hit("ETHUSDT", rsi=51.0, buy=False), self.hit(), self.hit("ADAUSDT", rsi=50.5, buy=False)]
+        title, body, short = ra.build_v1_scalping_message(hits, self.settings(), now=ra.datetime(2026, 1, 1, 15, 5))
+        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 1 BUY \u00B7 2 READY")
+        self.assertEqual(short, "SOLUSDT 52.3, ADAUSDT 50.5, ETHUSDT 51.0")     # BUY first, then the lowest 1h RSI
         self.assertIn("1h + 1d uptrend", body)
         self.assertIn("1h RSI 50-55 \u00B7 30m above 1h", body)
+        self.assertIn("BUY = Heiken Ashi green 1h + 30m", body)
         self.assertIn("SOLUSDT  \u2705 BUY", body)
+        self.assertIn("ETHUSDT  \u23F3 READY", body)
         self.assertIn("RSI 52.30 \u2502 30m 54.10   \U0001F4B5 $120.50", body)
         self.assertIn("1h \U0001F4C8 \u2502 1d \U0001F4C8 \u2502 7d +12.3%", body)
+        self.assertLess(body.index("SOLUSDT"), body.index("ADAUSDT"))
         self.assertTrue(body.endswith("Checked 3:05 PM"))
 
-    def test_one_coin_is_singular_and_lines_fit_a_phone(self):
-        title, body, _ = ra.build_v1_scalping_message([self.hit(price=95432.12)], self.settings())
-        self.assertIn("1 coin", title)
-        self.assertNotIn("1 coins", title)
+    def test_the_title_counts_only_what_is_there(self):
+        only_ready = ra.build_v1_scalping_message([self.hit(buy=False)], self.settings())[0]
+        only_buy = ra.build_v1_scalping_message([self.hit(), self.hit("ETHUSDT")], self.settings())[0]
+        self.assertEqual(only_ready, "\u23F3 V1 Scalping \u00B7 1 READY")
+        self.assertEqual(only_buy, "\u2705 V1 Scalping \u00B7 2 BUY")
+
+    def test_lines_fit_a_phone(self):
+        _, body, _ = ra.build_v1_scalping_message([self.hit(price=95432.12), self.hit("ETHUSDT", buy=False)], self.settings())
         for line in body.splitlines():
             self.assertLessEqual(len(line), 45, line)
 
+
+# --------------------------------------------------------------------------- smoothed Heiken Ashi status
+
+def _pine_smoothed_ha(opens, highs, lows, closes, len1=10, len2=10):
+    """A literal port of the TradingView script "Smoothed Heiken Ashi Candles" (jackvmk), bar by bar with na as None:
+    returns (o2, c2) of the last bar. Written independently of rsi_alert.smoothed_ha_green on purpose."""
+    def pine_ema(src, length):
+        out = []
+        for i, x in enumerate(src):
+            prev = out[i - 1] if i else None
+            out.append(x if prev is None else (2.0 / (length + 1)) * x + (1 - 2.0 / (length + 1)) * prev)
+        return out
+    o, h, l, c = (pine_ema(x, len1) for x in (opens, highs, lows, closes))
+    haclose = [(o[i] + h[i] + l[i] + c[i]) / 4 for i in range(len(c))]
+    haopen = []
+    for i in range(len(c)):
+        prev = haopen[i - 1] if i else None                       # haopen[1]
+        haopen.append((o[i] + c[i]) / 2 if prev is None else (prev + haclose[i - 1]) / 2)
+    return pine_ema(haopen, len2)[-1], pine_ema(haclose, len2)[-1]
+
+
+class SmoothedHeikenAshiTests(unittest.TestCase):
+    def test_it_matches_a_bar_by_bar_port_of_the_pine_script(self):
+        greens = reds = 0
+        for seed in range(1, 61):
+            candles = _ohlc(_walk(seed, 250))
+            o2, c2 = _pine_smoothed_ha(candles.opens, candles.highs, candles.lows, list(candles))
+            expected = not o2 > c2                                   # col = o2 > c2 ? red : lime
+            self.assertEqual(ra.smoothed_ha_green(candles), expected, seed)
+            greens, reds = greens + expected, reds + (not expected)
+        self.assertGreater(min(greens, reds), 5, "the walks should give both colours")
+
+    def test_a_rising_series_is_green_and_a_falling_one_is_red(self):
+        rising = _ohlc([100 * 1.01 ** i for i in range(120)])
+        falling = _ohlc([100 * 0.99 ** i for i in range(120)])
+        self.assertIs(ra.smoothed_ha_green(rising), True)
+        self.assertIs(ra.smoothed_ha_green(falling), False)
+
+    def test_an_equal_open_and_close_is_lime_like_the_script(self):
+        flat = ra.Closes([100.0] * 80, [100.0] * 80, False, [100.0] * 80, [100.0] * 80)
+        self.assertIs(ra.smoothed_ha_green(flat), True)              # o2 > c2 is false, so lime
+
+    def test_unknown_when_the_candles_are_too_few_or_have_no_open_and_high(self):
+        self.assertIsNone(ra.smoothed_ha_green(_ohlc(_walk(5, ra.SHA_MIN_CANDLES - 1))))
+        self.assertIsNotNone(ra.smoothed_ha_green(_ohlc(_walk(5, ra.SHA_MIN_CANDLES))))
+        self.assertIsNone(ra.smoothed_ha_green(_walk(5, 200)))       # a plain list of closes
+        self.assertIsNone(ra.smoothed_ha_green(ra.Closes(_walk(5, 200))))   # closes and lows only
+
+    def test_open_and_high_must_match_the_closes(self):
+        with self.assertRaises(ValueError):
+            ra.Closes([1.0, 2.0], opens=[1.0])
+        with self.assertRaises(ValueError):
+            ra.Closes([1.0, 2.0], highs=[1.0, 2.0, 3.0])
+
+    def test_klines_carry_open_and_high_and_drop_the_forming_candle_with_the_rest(self):
+        rows = [[0, "10", "12", "9", "11", "5", 59_999, "0", 1, "0", "0", "0"],
+                [60_000, "11", "14", "10", "13", "5", 119_999, "0", 1, "0", "0", "0"]]
+        raw = json.dumps(rows).encode()
+        full = ra.parse_klines(raw, False, now_ms=100_000)           # the second candle is still forming
+        self.assertEqual((list(full), full.opens, full.highs, full.lows, full.forming),
+                         ([11.0, 13.0], [10.0, 11.0], [12.0, 14.0], [9.0, 10.0], True))
+        closed = ra.parse_klines(raw, True, now_ms=100_000)
+        self.assertEqual((list(closed), closed.opens, closed.highs, closed.lows, closed.forming),
+                         ([11.0], [10.0], [12.0], [9.0], False))
+
+    def test_status_reads_1h_and_30m_and_a_failed_read_is_unknown(self):
+        w = watch(interval="4h")
+        s = ra.Settings(watches=(w,), use_closed_candle=True, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
+                        notify_telegram=False, notify_macos=False)
+        seen = []
+
+        def fetch(coin, closed):
+            seen.append((coin.interval, closed))
+            if coin.interval == "30m":
+                raise ra.FetchError("down")
+            return _ohlc([100 * 1.01 ** i for i in range(120)])
+        self.assertEqual(ra.sha_status(w, s, fetch), {"1h": True, "30m": None})
+        self.assertEqual(sorted(seen), [("1h", True), ("30m", True)])   # only those two, with the closed-candle setting
 
 
 if __name__ == "__main__":

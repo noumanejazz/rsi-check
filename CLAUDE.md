@@ -24,9 +24,15 @@ Pakistan time): by cron on GitHub Actions, by `trend.daily_list_times` on the ma
 Optional **strategy pushes** (`alerts.strategies` master switch + `alerts.v1_scalping` sub-switch; both must be on): one push
 listing every coin that follows **V1 Scalping**: 1h trend up AND 1d trend up (price above the EMA of `trend.ema`, the same
 length for both, owner's choice) AND 1h RSI inside `v1_scalping.rsi_low..rsi_high` (50..55, inclusive) AND 30m RSI strictly
-above the 1h RSI. The 7-day gain is shown, never a rule (owner's choice). The rule is always read on 30m / 1h / 1d, whatever
-the coin's own timeframe. The website's **Strategies** page lists the same coins (READY · BUY SIGNAL badge, RSIs, trends, 7d gain)
-with the push on or off. A strategy list (`strategies_payload()`) means a V2 is one more rule function + entry.
+above the 1h RSI. The 7-day gain is shown, never a rule (owner's choice). Those four rules make a coin **READY** (amber); a fifth condition
+makes it a **BUY** (green): the owner's TradingView indicator "Smoothed Heiken Ashi Candles" by jackvmk (Len 10 / Len2 10 as `SHA_LEN` / `SHA_LEN2`;
+red when the smoothed open is above the smoothed close, else lime, so equal is green) must be green on 1h AND 30m. Unknown (no open / high, under
+`SHA_MIN_CANDLES`) is not green. The fifth condition never removes a coin from the list or the push, it only picks BUY or READY (owner's choice:
+"the fifth rule is not a must"). `smoothed_ha_green()` needs candles with open / high / low, so `Closes` carries `opens` / `highs`; the website reads the 30m and 1h
+candles through the same cache (`sha_status()`, only for coins on the list). A READY coin turning BUY (or back) is a new entry in the state (`status`) with its own
+push count. The rule is always read on 30m / 1h / 1d, whatever
+the coin's own timeframe. The website's **Strategies** page lists the same coins (a green BUY SIGNAL or amber READY badge, RSIs, trends, 7d gain, the Heiken Ashi
+candle on 1h / 30m; BUY first), the push labels each coin BUY or READY the same way, with the push on or off on the page. A strategy list (`strategies_payload()`) means a V2 is one more rule function + entry.
 
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
 (`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
@@ -235,8 +241,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (203 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (129 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (217 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (134 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -367,7 +373,7 @@ Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tab
 `coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: purple divergence over orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
 search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` + `settings-fields.js` +
-`settings-coins.js`, `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per ready coin with the READY · BUY SIGNAL badge, 1h / 30m RSI, 1h / 1d trend, 7d gain). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
+`settings-coins.js`, `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
 range, orange = at the RSI level, purple = bullish divergence. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
 use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.

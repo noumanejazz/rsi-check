@@ -185,25 +185,39 @@ A coin is a **buy signal** when **all four** hold:
 3. the **1h RSI is between 50 and 55** (`v1_scalping.rsi_low` / `rsi_high`, both included);
 4. the **30m RSI is above the 1h RSI** (any lead counts, it only has to be higher; equal does not).
 
-The **7-day gain** is shown next to the signal but is not a rule. It always reads the 30m, 1h and 1d candles
+The **7-day gain** is shown next to the signal but is not a rule.
+
+A coin that follows these four rules is **READY** (amber). It becomes a **BUY** (green) when a fifth condition holds too:
+the **smoothed Heiken Ashi** candle, the "Smoothed Heiken Ashi Candles" indicator (jackvmk, Len 10 and Len2 10, the one on your
+TradingView chart), is **green on 1h and on 30m**. It is red when the smoothed open is above the smoothed close and lime
+otherwise, exactly as the script colours it (an unknown candle counts as not green). The fifth condition never hides a
+coin: a READY coin stays on the list and in the push, it is just not a BUY yet. It uses the 30m and 1h candles already
+read, so it costs no extra Binance calls. It always reads the 30m, 1h and 1d candles
 whatever the coin's own timeframe is (the coin's RSI length is used), so on the website it costs one extra Binance
 call per coin when your Trend timeframe is not 1d.
 
 ```
-✅ V1 Scalping · BUY SIGNAL · 1 coin
+✅ V1 Scalping · 1 BUY · 1 READY
 📈 1h + 1d uptrend
 🎯 1h RSI 50-55 · 30m above 1h
+🟢 BUY = Heiken Ashi green 1h + 30m
 
 📈 SOLUSDT  ✅ BUY
      RSI 52.30 │ 30m 54.10   💵 $120.50
      1h 📈 │ 1d 📈 │ 7d +12.3%
+
+📈 ADAUSDT  ⏳ READY
+     RSI 51.10 │ 30m 52.40   💵 $0.82
+     1h 📈 │ 1d 📈 │ 7d +4.0%
 ```
 
-- **Website:** the **Strategies** tab lists every coin that follows V1 Scalping, with a **READY · BUY SIGNAL** badge, its
-  1h and 30m RSI, both trends and the 7-day gain, biggest gain first, whether or not the phone push is on.
+- **Website:** the **Strategies** tab lists every coin that follows the four rules, each with a green **BUY SIGNAL** or an
+  amber **READY** badge, its 1h and 30m RSI, both trends, the 7-day gain and the Heiken Ashi candle on 1h and 30m. BUY coins
+  come first, then the biggest gain, whether or not the phone push is on.
 - **Phone push:** turn on **Strategy pushes** in Settings; the **V1 Scalping** switch appears under it. One combined
-  push per check, in its own Bark group, with the usual cap of `other.alerts_per_entry` pushes per coin while the
-  signal holds. **Pause** mutes it like the other pushes.
+  push per check, in its own Bark group, labelling each coin BUY or READY like the page, with the usual cap of
+  `other.alerts_per_entry` pushes per coin while the signal holds. A READY coin that turns BUY gets a fresh set of pushes,
+  so the BUY moment is never silent. **Pause** mutes it like the other pushes.
 
 ### coin_overrides
 

@@ -1,5 +1,6 @@
 /* The Strategies page: one card per strategy, its rules, and the coins that follow every rule (a buy signal).
-   Colour roles: green / red = price direction only (trend arrows, 7-day gain); the teal accent marks a ready coin. */
+   Colour roles: green / red = price direction (trend arrows, 7-day gain, the Heiken Ashi candle); a green card = BUY (every
+   condition holds), an amber one = READY (the four rules hold, the candle is not green on both timeframes). */
 
 .strat { padding: 16px 18px 18px; }
 .strat-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px 16px; }
@@ -17,15 +18,19 @@
 
 .strat-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: stretch; }
 .scard {
-  background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; padding: 12px 14px 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px 12px;
   display: flex; flex-direction: column; gap: 10px;
 }
+.scard.buy { border-color: var(--up); box-shadow: 0 0 0 1px var(--up); }   /* all five conditions: green */
+.scard.ready { border-color: var(--warn); }                                /* the four rules only: ready */
 .scard .cc-name { font-size: 18px; }
-.buy-badge {
-  align-self: flex-start; font-size: 12px; font-weight: 800; letter-spacing: .03em; padding: 4px 10px; border-radius: 8px;
-  background: var(--accent); color: var(--accent-text);
-}
+.status-badge { align-self: flex-start; font-size: 12px; font-weight: 800; letter-spacing: .03em; padding: 4px 10px; border-radius: 8px; }
+.buy-badge { background: var(--up); color: var(--accent-text); }
+.ready-badge { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
 .s-cells { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
 .s-cell { display: flex; flex-direction: column; gap: 1px; }
 .s-cell b { font-size: 15px; }
+.s-note { margin: -4px 0 14px; font-size: 13px; }
+.ha { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
+.ha-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .s-pushes { margin: 0; font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 8px; }

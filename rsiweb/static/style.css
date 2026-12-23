@@ -132,6 +132,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .row-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ovr { display: grid; grid-template-columns: 1.3fr 1fr 1fr 1fr 1fr auto; gap: 6px; margin-bottom: 6px; align-items: center; }
 .ovr input, .ovr select { width: 100%; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; min-height: 38px; }
+.sym-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sym-cell input { flex: 1; min-width: 0; }
 .ovr.head { color: var(--muted); font-size: 12px; font-weight: 600; }
 @media (max-width: 640px) { .ovr { grid-template-columns: 1fr 1fr; } .ovr.head { display: none; } }
 .btn { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 9px 16px; cursor: pointer; font-weight: 600; }
@@ -196,4 +198,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .intro { margin: 4px 0 12px; font-size: 13px; }
 a.tab { text-decoration: none; display: inline-block; }
+/* a coin's icon (js/coin-icon.js): a round badge, letters on a colour until the real icon has loaded */
+.coin-icon {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; overflow: hidden;
+  width: var(--ci-size, 22px); height: var(--ci-size, 22px); border-radius: 50%; background: var(--ci-bg, var(--muted));
+  color: #fff; font-weight: 800; line-height: 1; letter-spacing: -.02em; font-size: calc(var(--ci-size, 22px) * .42); vertical-align: middle;
+}
+.coin-icon img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.coin-icon.has-img { background: none; }
+.coin-icon.has-img .ci-letters { visibility: hidden; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }

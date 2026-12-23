@@ -1,5 +1,6 @@
 import { h } from '../dom.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
+import { coinIcon } from '../coin-icon.js';
 import { EXPAND, icon } from '../icons.js';
 
 // One coin as a card. Colour roles (see the legend): green / red are ONLY price direction (up / down);
@@ -93,8 +94,9 @@ function flags(row, meta) {
 
 // The coin's name (a button that copies the pair, like BTCUSDT) and, unless `withTag` is false, its TOP / CUSTOM tag.
 // `copy(symbol)` is called on a click (the page copies it and says so).
-function nameHeading(row, copy, withTag = true) {
+function nameHeading(row, copy, withTag = true, iconSize = 28) {
   return h('h3', { class: 'cc-name' },
+    coinIcon(row.symbol, iconSize),
     h('button', {
       class: 'cc-copy', type: 'button', title: `Click to copy ${row.symbol}`, 'aria-label': `Copy ${row.symbol}`,
       onclick: () => copy(row.symbol),
@@ -121,7 +123,7 @@ export function compactCard(row, meta, copy, open) {
   return h('article', { class: `coin-card compact${marks.length ? ` marked mark-${marks[0].cls}` : ''}`, title: said || null },
     marks.length ? h('span', { class: 'sr-only' }, `${said}. `) : null,
     h('header', { class: 'cc-head' },
-      nameHeading(row, copy, false),
+      nameHeading(row, copy, false, 22),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
     h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
       h('span', { class: 'tf' }, `${row.interval} RSI`),

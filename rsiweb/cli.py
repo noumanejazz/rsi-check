@@ -18,6 +18,7 @@ from .app import App
 from .auth import Auth, hash_password, parse_password_hash, write_env_value
 from .dashboard import DashboardStore, load_cache
 from .engine import Engine
+from .icons import IconStore
 from .server import make_server
 from .settings import load_for_web
 from .state import StateReader
@@ -121,13 +122,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.once:
         return run_once_and_report(store, stop, wake, dry=args.dry)
     load_cache(store)
-    app = App(auth=Auth(password_hash, sessions_path=config.SESSIONS_PATH), store=store, state=state, wake=wake)
+    icon_store = IconStore(config.ICON_DIR, lambda: [row["symbol"] for row in store.view()["rows"]])
+    app = App(auth=Auth(password_hash, sessions_path=config.SESSIONS_PATH), store=store, state=state, wake=wake,
+              icons=icon_store)
     try:
         server = make_server(app, build_router(), settings.web_port)
     except OSError as exc:
         log.error("could not listen on 127.0.0.1:%d: %s", settings.web_port, exc)
         return ra.EXIT_PARTIAL_FAILURE
     Engine(store, load_for_web, stop, wake).start()
+    threading.Thread(target=icon_store.run, args=(stop,), daemon=True, name="icons").start()
     tunnel: Optional[Tunnel] = None
     if not args.no_tunnel:
         tunnel = Tunnel(settings.web_port, lambda url: announce_url(url, config.URL_PATH, push_url), stop)

@@ -142,6 +142,8 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   for it. One login per device lasts a year (max 20 devices, the oldest login makes room); sessions live in `web-sessions.json`
   (0600, gitignored, only a SHA-256 of each token) so a restart keeps them, and changing the password discards them all. Wrong passwords: from the 6th per address (`CF-Connecting-IP`, validated as
   an IP, else the socket address) the wait doubles from 60 s to 1 h; 60 wrong an hour from everyone blocks all logins.
+- **Coin icons come from the Mac, never from a CDN:** the browser only loads images from this site (CSP `img-src 'self' data:`), so `icons.py`
+  downloads them server-side (a new outbound call to Binance's asset list and `bin.bnbstatic.com`, nothing sent but the coin names) and serves them itself.
 - **Security rules to keep:** loopback bind; cookie `HttpOnly; SameSite=Strict` (+ `Secure` when `X-Forwarded-Proto` is
   https); every POST/PUT needs `X-RSI-Web: 1` and a same-origin `Origin`; body cap 64 KB; static files only from
   `rsiweb/static` with known extensions (no hidden files, no traversal); CSP `default-src 'none'; script-src 'self'; ...`, so
@@ -242,7 +244,7 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
 | `test_rsi_alert.py` | unittest suite (217 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (134 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_webapp.py` | unittest suite for the website (151 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -358,6 +360,7 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `state.py` | `StateReader`: read-only, mtime-cached `state.json`, `last_check()` |
 | `dashboard.py` | `compute_row()` (one coin, incl. `strategies.v1_scalping` from the alert's own rule), `DashboardStore`, `RateGate`, `dashboard_payload()` (+ `strategies_payload()`: each strategy's rules, push state and the coins that follow it, biggest 7d gain first), cache file |
 | `engine.py` | `Engine` thread (the one run for alerts AND table), `CandleCache`, `RecordingNotifier` |
+| `icons.py` | `IconStore`: coin icons. A background thread (started in `cli.main()`, every 120 s) reads Binance's public asset list (`bapi/asset/v2/public/asset/asset/get-all-asset`, unofficial, once a day, kept in `icons/assets.json`) and saves the icon of each coin on the page into `icons/` (gitignored, safe to delete). Only `https://bin.bnbstatic.com/` addresses, at most 300 KB, and the bytes must be a real PNG / JPEG / WebP (never an SVG); the file name is the plain coin name `[A-Z0-9]{1,20}`; a miss is retried after a day, a failure after an hour. Served by `GET /api/coin-icon?s=BTC` (login needed, `Cache-Control: private, max-age=86400`, 404 until downloaded) |
 | `servermode.py` | `ServerMode`: runs `server-mode.sh ... --no-password`, parses `status --porcelain` |
 | `settings.py` | `FIELD_GROUPS` (what the page may change; a `Field(parent=...)` sub-switch is shown only while its parent switch is on), `describe_settings()`, `apply_changes()`, `load_for_web()` |
 | `app.py` | `App`: the services the handlers share (auth, store, state reader, wake event, paths, clock) |
@@ -368,7 +371,7 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `quota.py` | `QuotaGuard`: reads Binance's used-weight meter, says OK / SLOW / STOP |
 | `static/` | `index.html`, `style.css`, `favicon.svg`, `js/` ES modules (below) |
 
-Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, the pause and log out icon buttons), `icons.js` (inline-SVG line icons: bell / crossed bell for the pause button, log out; no icon font), `fear-greed.js` (the Fear & Greed meter in the top bar, right of the logo, on every page: number, name, a 0..100 bar in 5 bands whose edges are `fearClass()`'s, lit band + marker; hidden until there is data), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
+Front-end (`static/js/`, plain ES modules, no build step): `coin-icon.js` (`coinIcon(symbol, size)`: a round badge, letters on a colour from the coin's name, with the real icon from `/api/coin-icon` on top once it loads; remembers which loaded / failed because the cards are rebuilt on every refresh; used by the coin cards, the Strategies cards and the Settings coin lines), `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, the pause and log out icon buttons), `icons.js` (inline-SVG line icons: bell / crossed bell for the pause button, log out; no icon font), `fear-greed.js` (the Fear & Greed meter in the top bar, right of the logo, on every page: number, name, a 0..100 bar in 5 bands whose edges are `fearClass()`'s, lit band + marker; hidden until there is data), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
 `views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, the RSI zone bar, status line, search / sort, the grid) +
 `coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: purple divergence over orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and

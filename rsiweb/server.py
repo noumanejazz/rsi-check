@@ -40,6 +40,7 @@ class Request:
     token: Optional[str]                # the session cookie, if any
     read_body: Callable[[int], bytes]
     consumed: bool = False              # the body was read (json() was called)
+    query: Mapping[str, str] = field(default_factory=dict)   # ?name=value pairs of the URL
 
     def json(self) -> Dict[str, Any]:
         """The JSON object in the body; HttpError for anything else."""
@@ -170,7 +171,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (extra or {}):
+            self.send_header("Cache-Control", "no-store")
         for name, value in config.SECURITY_HEADERS.items():
             self.send_header(name, value)
         for name, value in (extra or {}).items():
@@ -211,7 +213,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         try:
-            path = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
             if not path.startswith("/api/"):
                 self._static(method, path)
                 return
@@ -221,7 +224,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             request = Request(method, path, self.headers, self._address(),
                               (self.headers.get("X-Forwarded-Proto") or "").lower() == "https",
-                              self._token(), self.rfile.read)
+                              self._token(), self.rfile.read,
+                              query=dict(urllib.parse.parse_qsl(parsed.query[:512])))
             try:
                 if method not in SAFE_METHODS and not self._same_origin():
                     raise HttpError(403, "cross-site request refused")

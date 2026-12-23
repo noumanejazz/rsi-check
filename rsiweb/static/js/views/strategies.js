@@ -1,4 +1,5 @@
 import { h, clear, copyText } from '../dom.js';
+import { coinIcon } from '../coin-icon.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
 
 // The Strategies page: each strategy with its rules, and the coins that follow every rule right now. A coin on the
@@ -39,7 +40,7 @@ function coinCard(coin, strategy, copySymbol) {
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
     h('header', { class: 'cc-head' },
-      h('h3', { class: 'cc-name' }, h('button', {
+      h('h3', { class: 'cc-name' }, coinIcon(coin.symbol, 26), h('button', {
         class: 'cc-copy', type: 'button', title: `Click to copy ${coin.symbol}`, 'aria-label': `Copy ${coin.symbol}`,
         onclick: () => copySymbol(coin.symbol),
       }, coin.symbol.replace(/USDT$/, ''))),

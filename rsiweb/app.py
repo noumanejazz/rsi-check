@@ -31,6 +31,7 @@ class App:
     clock: Callable[[], float] = time.time
     settings_lock: Any = field(default_factory=threading.Lock)  # one settings change at a time
     server_mode: Any = field(default_factory=ServerMode)         # lid-closed server mode (server-mode.sh)
+    icons: Any = None                                            # IconStore (coin icons), None = none served
     last_refresh: float = 0.0
 
     def load_settings(self) -> Tuple[ra.Settings, frozenset]:

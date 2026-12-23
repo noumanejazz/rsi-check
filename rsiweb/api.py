@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import rsi_alert as ra
 
-from . import config
+from . import config, icons
 from .app import App
 from .auth import LoginBlocked, hash_password, session_cookie, write_env_value
 from .dashboard import dashboard_payload
@@ -88,6 +88,18 @@ def dashboard(app: App, req: Request) -> Response:
     return ok(dashboard_payload(app.store, app.state, settings, error, app.clock()))
 
 
+def coin_icon(app: App, req: Request) -> Response:
+    """A coin's icon from the folder the icon job fills; 404 until it has one (the page then shows a letter badge)."""
+    base = (req.query.get("s") or "").upper()
+    if not icons.NAME_RE.match(base):
+        raise HttpError(400, "give a coin name, like ?s=BTC")
+    found = app.icons.read(base) if app.icons is not None else None
+    if found is None:
+        raise HttpError(404, "no icon yet")
+    body, content_type = found
+    return Response(200, body=body, content_type=content_type, headers={"Cache-Control": "private, max-age=86400"})
+
+
 def refresh(app: App, req: Request) -> Response:
     now = app.clock()
     if now - app.last_refresh < config.REFRESH_COOLDOWN_S:
@@ -166,6 +178,7 @@ def build_router() -> Router:
     router.add("POST", "/api/logout", logout)
     router.add("POST", "/api/password", change_password)
     router.add("GET", "/api/dashboard", dashboard)
+    router.add("GET", "/api/coin-icon", coin_icon)
     router.add("POST", "/api/refresh", refresh)
     router.add("GET", "/api/settings", get_settings)
     router.add("PUT", "/api/settings", put_settings)

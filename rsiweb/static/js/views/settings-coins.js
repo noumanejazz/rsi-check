@@ -1,4 +1,5 @@
 import { h, clear } from '../dom.js';
+import { coinIcon } from '../coin-icon.js';
 import { fieldRow } from './settings-fields.js';
 
 // "Your coins" (one box) and the per-coin overrides (one line per coin: its own timeframe / RSI band / length).
@@ -22,7 +23,18 @@ function overridesControl(field, intervals, id) {
     const high = number('RSI to', o.rsi_high, 0, 100);
     const period = number('RSI length', o.period, 2, 200);
     const remove = h('button', { class: 'link', type: 'button', 'aria-label': 'Remove this coin' }, 'Remove');
-    const el = h('div', { class: 'ovr' }, sym, interval, low, high, period, remove);
+    // the coin's icon beside its name, redrawn when the name is changed
+    const symCell = h('div', { class: 'sym-cell' }, sym);
+    let badge = null;
+    const showIcon = () => {
+      const name = sym.value.trim().toUpperCase();
+      if (badge) badge.remove();
+      badge = /^[A-Z0-9]{2,20}$/.test(name) ? coinIcon(name, 22) : null;
+      if (badge) symCell.prepend(badge);
+    };
+    sym.addEventListener('change', showIcon);
+    showIcon();
+    const el = h('div', { class: 'ovr' }, symCell, interval, low, high, period, remove);
     el.read = () => {
       const o2 = {};
       if (interval.value) o2.interval = interval.value;

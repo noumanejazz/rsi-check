@@ -31,6 +31,8 @@ from rsiweb.engine import CandleCache, Engine, RecordingNotifier
 from rsiweb.servermode import ServerMode, parse_porcelain, run_script
 from rsiweb.quota import OK, SLOW, STOP, QuotaGuard, read_used_weight
 from rsiweb.server import make_server, resolve_static
+from rsiweb import icons as icon_module
+from rsiweb.icons import IconStore
 from rsiweb.settings import (FIELD_GROUPS, FIELDS, apply_changes, describe_settings, flat_name, load_for_web)
 from rsiweb.state import StateReader
 from rsiweb.tunnel import Tunnel, announce_url
@@ -1461,6 +1463,177 @@ class StrategySettingsTests(TempCase):
         self.assertEqual(ra.load_settings(self.config, self.overlay).v1_scalping_rsi_low, 48.0)  # nothing was written
 
 
+# --------------------------------------------------------------------------- coin icons
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 40
+WEBP = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"\x00" * 20
+ICON_URL = "https://bin.bnbstatic.com/image/admin_mgs_image_upload/{}.png"
+
+
+def asset_list(**logos):
+    """Binance's get-all-asset answer for the given {coin: icon address or None}."""
+    return json.dumps({"code": "000000", "data": [{"assetCode": code, "assetName": code, "logoUrl": url}
+                                                   for code, url in logos.items()]}).encode()
+
+
+class FakeInternet:
+    """fetch(url, limit) for IconStore: the asset list and the icons, remembering every call."""
+
+    def __init__(self, listing, files=None, fail=()):
+        self.listing, self.files, self.fail, self.calls = listing, files or {}, set(fail), []
+
+    def __call__(self, url, limit):
+        self.calls.append(url)
+        if url in self.fail:
+            raise ra.FetchError("down")
+        if url == icon_module.ASSET_LIST_URL:
+            return self.listing
+        return self.files[url]
+
+
+class IconHelperTests(unittest.TestCase):
+    def test_a_symbol_becomes_a_plain_coin_name_or_nothing(self):
+        self.assertEqual([icon_module.base_asset(s) for s in ("BTCUSDT", "1000SATSUSDT", "ETHBTC", "BTC")],
+                         ["BTC", "1000SATS", "ETHBTC", "BTC"])
+        for bad in ("", "USDT", "../xUSDT", "a bUSDT", "btcUSDT", "A" * 30 + "USDT", "BTC\x00USDT"):
+            self.assertIsNone(icon_module.base_asset(bad), bad)
+
+    def test_only_real_png_jpeg_and_webp_images_pass(self):
+        self.assertEqual([icon_module.sniff(b) for b in (PNG, JPEG, WEBP)], ["png", "jpg", "webp"])
+        for bad in (b"", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>", b"<html>", b"GIF89a",
+                    b"RIFF\x10\x00\x00\x00WAVEfmt "):
+            self.assertIsNone(icon_module.sniff(bad), bad)
+
+    def test_the_asset_list_keeps_only_icons_on_binances_image_host(self):
+        raw = asset_list(BTC=ICON_URL.format("a"), EVIL="https://evil.example/x.png", PLAIN="http://bin.bnbstatic.com/x.png",
+                         NONE=None, **{"bad name": ICON_URL.format("b")})
+        self.assertEqual(icon_module.parse_asset_list(raw), {"BTC": ICON_URL.format("a")})
+        for junk in (b"", b"not json", b"[]", b'{"data": 5}', b'{"data": [5]}'):
+            with self.assertRaises(ra.FetchError):
+                icon_module.parse_asset_list(junk)
+
+
+class IconStoreTests(TempCase):
+    def store(self, internet, symbols=("BTCUSDT", "ETHUSDT"), clock=None):
+        self.now = [1000.0]
+        return IconStore(self.tmp / "icons", lambda: list(symbols), internet, clock or (lambda: self.now[0]), lambda s: None)
+
+    def internet(self, **kw):
+        listing = asset_list(BTC=ICON_URL.format("btc"), ETH=ICON_URL.format("eth"), DOGE=ICON_URL.format("doge"), NOLOGO=None)
+        files = {ICON_URL.format("btc"): PNG, ICON_URL.format("eth"): JPEG, ICON_URL.format("doge"): WEBP}
+        return FakeInternet(listing, files, **kw)
+
+    def test_it_downloads_the_icon_of_every_coin_on_the_page_once(self):
+        net = self.internet()
+        store = self.store(net)
+        self.assertEqual(store.sync(), 2)
+        self.assertEqual(store.read("BTC"), (PNG, "image/png"))
+        self.assertEqual(store.read("ETH"), (JPEG, "image/jpeg"))
+        self.assertIsNone(store.read("DOGE"))                       # not on the page
+        self.assertEqual(sorted(p.name for p in (self.tmp / "icons").iterdir()), ["BTC.png", "ETH.jpg", "assets.json"])
+        before = len(net.calls)
+        self.assertEqual(store.sync(), 0)
+        self.assertEqual(len(net.calls), before)                    # nothing left to fetch, not even the list
+
+    def test_nothing_is_fetched_when_no_coin_needs_an_icon(self):
+        net = self.internet()
+        self.assertEqual(self.store(net, symbols=()).sync(), 0)
+        self.assertEqual(net.calls, [])
+
+    def test_a_coin_without_a_logo_is_asked_again_only_after_a_day(self):
+        net = self.internet()
+        store = self.store(net, symbols=("NOLOGOUSDT", "NEWCOINUSDT"))
+        self.assertEqual(store.sync(), 0)
+        calls = len(net.calls)
+        self.now[0] += 3600
+        store.sync()
+        self.assertEqual(len(net.calls), calls)                     # still waiting, no new calls at all
+        self.now[0] += 24 * 3600
+        store.sync()
+        self.assertGreater(len(net.calls), calls)                   # a day later it looks again (and re-reads the list)
+
+    def test_a_failed_download_is_retried_after_an_hour(self):
+        net = self.internet(fail={ICON_URL.format("btc")})
+        store = self.store(net, symbols=("BTCUSDT",))
+        with self.assertLogs("rsi_alert", "WARNING"):
+            self.assertEqual(store.sync(), 0)
+        self.now[0] += 600
+        self.assertEqual(store.sync(), 0)
+        self.assertEqual(net.calls.count(ICON_URL.format("btc")), 1)    # too soon
+        net.fail.clear()
+        self.now[0] += 3600
+        self.assertEqual(store.sync(), 1)
+        self.assertEqual(store.read("BTC"), (PNG, "image/png"))
+
+    def test_a_download_that_is_not_an_image_is_refused(self):
+        svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+        for bad in (svg, b"<html>blocked</html>", b"", PNG + b"\x00" * icon_module.MAX_ICON_BYTES):
+            net = self.internet()
+            net.files[ICON_URL.format("btc")] = bad
+            store = self.store(net, symbols=("BTCUSDT",))
+            with self.assertLogs("rsi_alert", "WARNING"):
+                self.assertEqual(store.sync(), 0)
+            self.assertIsNone(store.read("BTC"))
+            self.assertFalse(list((self.tmp / "icons").glob("BTC.*")), bad[:20])
+
+    def test_the_list_is_kept_for_a_day_and_survives_a_restart(self):
+        net = self.internet()
+        self.store(net, symbols=("BTCUSDT",)).sync()
+        self.assertEqual(net.calls.count(icon_module.ASSET_LIST_URL), 1)
+        again = IconStore(self.tmp / "icons", lambda: ["ETHUSDT"], net, lambda: self.now[0], lambda s: None)   # a new process
+        self.now[0] += 3600
+        self.assertEqual(again.sync(), 1)
+        self.assertEqual(net.calls.count(icon_module.ASSET_LIST_URL), 1)     # read from icons/assets.json, not fetched
+        self.now[0] += 25 * 3600
+        again2 = IconStore(self.tmp / "icons", lambda: ["DOGEUSDT"], net, lambda: self.now[0], lambda s: None)
+        again2.sync()
+        self.assertEqual(net.calls.count(icon_module.ASSET_LIST_URL), 2)     # a day old: read again
+
+    def test_without_the_list_nothing_is_saved_and_a_later_pass_tries_again(self):
+        net = self.internet(fail={icon_module.ASSET_LIST_URL})
+        store = self.store(net, symbols=("BTCUSDT",))
+        with self.assertLogs("rsi_alert", "WARNING"):
+            self.assertEqual(store.sync(), 0)
+        net.fail.clear()
+        self.assertEqual(store.sync(), 1)
+
+    def test_an_old_list_still_works_when_binance_does_not_answer(self):
+        net = self.internet()
+        self.store(net, symbols=("BTCUSDT",)).sync()
+        self.now[0] += 30 * 3600
+        net.fail.add(icon_module.ASSET_LIST_URL)
+        store = IconStore(self.tmp / "icons", lambda: ["ETHUSDT"], net, lambda: self.now[0], lambda s: None)
+        with self.assertLogs("rsi_alert", "WARNING"):
+            self.assertEqual(store.sync(), 1)
+
+    def test_only_plain_names_are_looked_up_on_disk(self):
+        store = self.store(self.internet())
+        (self.tmp / "secret.png").write_bytes(PNG)
+        for bad in ("../secret", "..", "", "a/b", "btc"):
+            self.assertIsNone(store.find(bad), bad)
+            self.assertIsNone(store.read(bad), bad)
+
+    def test_no_temporary_file_is_left_behind(self):
+        self.store(self.internet()).sync()
+        self.assertEqual([p.name for p in (self.tmp / "icons").iterdir() if p.name.startswith(".")], [])
+
+    def test_the_background_loop_runs_a_pass_and_stops_when_asked(self):
+        net = self.internet()
+        store = self.store(net, symbols=("BTCUSDT",))
+        stop = threading.Event()
+        worker = threading.Thread(target=store.run, args=(stop,), daemon=True)
+        worker.start()
+        for _ in range(100):
+            if store.read("BTC"):
+                break
+            time.sleep(0.02)
+        stop.set()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(store.read("BTC"), (PNG, "image/png"))
+
+
 class StaticTests(TempCase):
     def test_only_known_files_inside_the_folder(self):
         static = self.tmp / "static"
@@ -1482,7 +1655,7 @@ class StaticTests(TempCase):
         self.assertNotIn("<style", index)
         self.assertEqual(index.count("<script"), 1)
         self.assertIn('<script type="module" src="/js/main.js">', index)
-        for url in ("/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js",
+        for url in ("/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js", "/js/coin-icon.js",
                     "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js", "/js/views/strategies.js",
                     "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
                     "/js/views/password-card.js"):
@@ -1557,6 +1730,30 @@ class HttpTests(TempCase):
         self.assertEqual(self.call("GET", "/api/session", cookie=False)[2], {"authenticated": False})
         self.cookie = "rsi_session=forged"
         self.assertEqual(self.call("GET", "/api/dashboard")[0], 401)
+
+    def test_a_coin_icon_is_served_to_a_logged_in_page_and_cached_by_the_browser(self):
+        self.app.icons = IconStore(self.tmp / "icons", lambda: [])
+        (self.tmp / "icons").mkdir()
+        (self.tmp / "icons" / "BTC.png").write_bytes(PNG)
+        self.assertEqual(self.call("GET", "/api/coin-icon?s=BTC", cookie=False)[0], 401)
+        self.login()
+        status, headers, body = self.call("GET", "/api/coin-icon?s=BTC")
+        self.assertEqual((status, body, headers["content-type"]), (200, PNG, "image/png"))
+        self.assertEqual((headers["cache-control"], headers["x-content-type-options"]), ("private, max-age=86400", "nosniff"))
+        self.assertEqual(self.call("GET", "/api/coin-icon?s=btc")[0], 200)          # any case
+        status, headers, body = self.call("GET", "/api/coin-icon?s=ETH")
+        self.assertEqual((status, body["error"], headers["cache-control"]), (404, "no icon yet", "no-store"))   # a miss is never cached
+
+    def test_a_coin_icon_only_answers_to_a_plain_coin_name(self):
+        self.app.icons = IconStore(self.tmp / "icons", lambda: [])
+        self.login()
+        for bad in ("", "?s=", "?s=..%2Fconfig", "?s=a%20b", "?s=" + "A" * 21, "?s=BTC%00", "?s=%2Fetc%2Fpasswd"):
+            self.assertEqual(self.call("GET", "/api/coin-icon" + bad)[0], 400, bad)
+
+    def test_no_icon_store_means_no_icons_not_an_error(self):
+        self.assertIsNone(self.app.icons)
+        self.login()
+        self.assertEqual(self.call("GET", "/api/coin-icon?s=BTC")[0], 404)
 
     def test_login_flow_and_cookie_flags(self):
         status, _, body = self.call("POST", "/api/login", {"password": "wrong password"}, cookie=False)

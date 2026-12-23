@@ -110,7 +110,8 @@
 .detail-dialog .coin-card, .detail-dialog .coin-card.in-range { border: 0; box-shadow: none; padding-top: 2px; }
 
 .cc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-.cc-name { margin: 0; font-size: 19px; line-height: 1.2; }
+.cc-name { margin: 0; font-size: 19px; line-height: 1.2; display: flex; align-items: center; gap: 8px; }
+.cc-name .tag { margin: 0; }
 .cc-copy { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: copy; border-radius: 4px; }
 .cc-copy:hover { text-decoration: underline dotted; text-underline-offset: 3px; }
 .cc-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }

@@ -21,8 +21,8 @@ export function makeLegend() {
         h('button', { class: 'close-btn', type: 'button', 'aria-label': 'Close', onclick: () => dialog.close() }, '×')),
       h('p', { class: 'muted legend-intro' },
         'Each card shows the coin, its price, and its RSI and trend on its own chart timeframe. Use the small expand icon on a card for the rest. ',
-        'A card is filled with colour when something is going on (see Alert colours below). If several are true the card takes ',
-        'purple over orange over blue; hover it to see them all.'),
+        'A card is filled with colour when something is going on (see Alert colours below). If both are true the card takes ',
+        'orange over blue; hover it to see both.'),
       h('div', { class: 'legend-grid' },
         h('div', { class: 'lg' },
           h('h4', null, 'RSI bar'), bar,
@@ -41,8 +41,7 @@ export function makeLegend() {
         h('div', { class: 'lg' },
           h('h4', null, 'Alert colours'),
           h('p', null, demo('swatch alert', ''), ' blue: RSI inside the alert range'),
-          h('p', null, demo('swatch level', ''), ' orange: RSI at your level (uptrend coins)'),
-          h('p', null, demo('swatch signal', ''), ' purple: bullish divergence')))));
+          h('p', null, demo('swatch level', ''), ' orange: RSI at your level (uptrend coins)')))));
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
 
   const button = h('button', {

@@ -38,7 +38,6 @@ FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
               "Coins are still checked and shown here, but nothing is pushed to your phone.", False),
         Field("alerts.range", "bool", "RSI range push", "Coins whose RSI is inside their range.", True),
         Field("alerts.level", "bool", "RSI level push", "Coins at the RSI level in an uptrend.", False),
-        Field("alerts.divergence", "bool", "Bullish divergence push", "Fresh bullish RSI divergence.", False),
         Field("alerts.daily_trend_list", "bool", "Uptrend list", "The list of uptrend coins at the times below.", False),
         Field("alerts.fear_greed", "bool", "Fear & Greed push", "The crypto Fear & Greed Index.", False),
         Field("other.alerts_per_entry", "int", "Pushes per coin",
@@ -48,9 +47,18 @@ FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
     ("Strategy notifications", (
         Field("alerts.strategies", "bool", "Strategy pushes",
               "A push when a coin follows one of the strategies. Turn it on to choose which ones.", False),
+        Field("alerts.smc", "bool", "SMC",
+              "1h RSI inside the SMC range below, and the latest 1h candle makes a real lower low while its RSI is higher than at the previous low and rising. BUY when the 30m RSI is above the 1h RSI, else READY.",
+              False, parent="alerts.strategies"),
         Field("alerts.v1_scalping", "bool", "V1 Scalping",
               "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the range below, 30m RSI above the 1h RSI.",
               False, parent="alerts.strategies"),
+    )),
+    ("SMC", (
+        Field("smc.rsi_low", "float", "1h RSI from", "Inclusive. The coin's 1h RSI must be inside this range to be a signal.", 30, 0, 100),
+        Field("smc.rsi_high", "float", "1h RSI to", "Inclusive.", 40, 0, 100),
+        Field("smc.min_drop_pct", "float", "Lower low by at least (%)",
+              "The new low must be this far under the lowest low since the previous swing, so an equal low does not count. 0 = any.", 0.3, 0, 10),
     )),
     ("V1 Scalping", (
         Field("v1_scalping.rsi_low", "float", "1h RSI from", "Inclusive. Shown on the Strategies page even with pushes off.", 50, 0, 100),
@@ -72,9 +80,6 @@ FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
         Field("rsi_level.min_gain_7d", "float", "Minimum 7-day gain (%)", "Strictly above this.", 10, -100, 1000),
         Field("leading_rsi.interval", "choice", "Leading RSI timeframe",
               "The level push needs this RSI above the main one.", "30m"),
-    )),
-    ("Bullish divergence", (
-        Field("divergence.max_age", "int", "Keep alerting for (candles)", "After it is confirmed.", 5, 1, ra.DIV_RANGE_MAX),
     )),
     ("Trend", (
         Field("trend.interval", "choice", "Trend timeframe", "Price above the EMA = uptrend.", "4h"),

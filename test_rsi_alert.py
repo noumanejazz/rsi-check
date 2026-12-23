@@ -58,12 +58,12 @@ class RsiTests(unittest.TestCase):
 
 
 class RsiPeriodTests(unittest.TestCase):
-    """Every RSI the tool computes (range, level, leading 30m, divergence, trend list) uses rsi.period."""
+    """Every RSI the tool computes (range, level, leading 30m, trend list) uses rsi.period."""
 
     def test_every_rsi_uses_the_configured_period(self):
         config = {
             "coins": ["BTCUSDT", "ETHUSDT"],
-            "alerts": {"range": True, "level": True, "divergence": True, "daily_trend_list": True,
+            "alerts": {"range": True, "level": True, "daily_trend_list": True,
                        "notify": {"bark": True}},
             "rsi": {"market": "spot", "interval": "1h", "period": 18},
             "rsi_range": {"rsi_low": 0, "rsi_high": 100},  # every coin alerts, so the 30m RSI is fetched
@@ -94,8 +94,8 @@ class RsiPeriodTests(unittest.TestCase):
             ra.run_check(s, FakeNotifier(), {}, fetch=fetch, sleep=NO_SLEEP)
             ra.collect_uptrend(s, fetch, NO_SLEEP)
         self.assertIn("30m", fetched)  # the leading RSI was really computed
-        # range + level, leading 30m, divergence per coin, then the trend list RSI per coin
-        self.assertGreaterEqual(len(seen), 4 * len(s.watches))
+        # range + level, leading 30m, then the trend list RSI per coin
+        self.assertGreaterEqual(len(seen), 3 * len(s.watches))
         self.assertEqual(set(seen), {18})
 
 
@@ -303,13 +303,12 @@ class ConfigTests(unittest.TestCase):
 
     SECTIONED = {
         "coins": ["btcusdt", "ETHUSDT"],
-        "alerts": {"range": False, "level": True, "divergence": True, "daily_trend_list": True,
+        "alerts": {"range": False, "level": True, "daily_trend_list": True,
                    "notify": {"bark": True, "macos": False}},
         "rsi": {"market": "spot", "interval": "1h", "period": 18},
         "rsi_range": {"rsi_low": 22, "rsi_high": 31},
         "coin_overrides": {"ETHUSDT": {"rsi_high": 25}},
         "rsi_level": {"level": 55, "tolerance": 0.8, "min_gain_7d": 12.5},
-        "divergence": {"max_age": 7},
         "trend": {"interval": "1d", "ema": 50, "daily_list_times": ["17:00", "21:20"]},
         "leading_rsi": {"interval": "15m"},
         "other": {"alert_once_per_entry": True, "use_closed_candle": True},
@@ -320,19 +319,18 @@ class ConfigTests(unittest.TestCase):
         btc, eth = s.watches
         self.assertEqual((btc.symbol, btc.interval, btc.period, btc.low, btc.high), ("BTCUSDT", "1h", 18, 22, 31))
         self.assertEqual(eth.high, 25)
-        self.assertEqual((s.range_enabled, s.level_enabled, s.divergence_enabled, s.daily_trend_enabled),
-                         (False, True, True, True))
-        self.assertEqual((s.rsi_level, s.rsi_level_tolerance, s.divergence_max_age), (55, 0.8, 7))
+        self.assertEqual((s.range_enabled, s.level_enabled, s.daily_trend_enabled), (False, True, True))
+        self.assertEqual((s.rsi_level, s.rsi_level_tolerance), (55, 0.8))
         self.assertEqual((s.leading_rsi_interval, s.rsi_level_min_gain_7d), ("15m", 12.5))
         self.assertEqual((s.trend_interval, s.trend_ema, s.daily_trend_times), ("1d", 50, ((17, 0), (21, 20))))
         self.assertEqual((s.repeat_alerts, s.use_closed_candle, s.notify_bark), (False, True, True))
 
     def test_sectioned_and_flat_layouts_give_the_same_settings(self):
         flat = {"coins": ["btcusdt", "ETHUSDT"], "range_alert": False, "level_alert": True,
-                "divergence_alert": True, "daily_trend_alert": True, "notify": {"bark": True, "macos": False},
+                "daily_trend_alert": True, "notify": {"bark": True, "macos": False},
                 "market": "spot", "interval": "1h", "period": 18, "rsi_low": 22, "rsi_high": 31,
                 "coin_overrides": {"ETHUSDT": {"rsi_high": 25}}, "rsi_level": 55, "rsi_level_tolerance": 0.8,
-                "divergence_max_age": 7, "trend_interval": "1d", "trend_ema": 50,
+                "trend_interval": "1d", "trend_ema": 50,
                 "daily_trend_times": ["17:00", "21:20"], "alert_once_per_entry": True, "use_closed_candle": True,
                 "leading_rsi_interval": "15m", "rsi_level_min_gain_7d": 12.5}
         self.assertEqual(self.load(flat), self.load(self.SECTIONED))
@@ -345,7 +343,6 @@ class ConfigTests(unittest.TestCase):
             ({"trend": {"ema": 1}}, "trend.ema must be an integer"),
             ({"other": {"use_closed_candle": "false"}}, "other.use_closed_candle must be true or false"),
             ({"rsi_level": {"level": 150}}, "rsi_level.level must satisfy"),
-            ({"divergence": {"max_age": 0}}, "divergence.max_age must be"),
             ({"leading_rsi": {"interval": "45m"}}, "leading_rsi.interval must be one of"),
             ({"leading_rsi": {"period": 14}}, "leading_rsi.period: unknown setting"),
             ({"rsi_level": {"min_gain_7d": "10"}}, "rsi_level.min_gain_7d must be a number"),
@@ -362,16 +359,13 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(s.watches)
         self.assertTrue(s.notify_bark)
 
-    def test_divergence_settings(self):
-        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_alert": True, "divergence_max_age": 8})
-        self.assertEqual((s.divergence_enabled, s.divergence_max_age), (True, 8))
-        d = self.load({**self.BASE, "coins": ["BTCUSDT"]})
-        self.assertEqual((d.divergence_enabled, d.divergence_max_age), (False, 5))
-        for bad in (0, 61, 2.5, "5", True):
-            with self.assertRaises(ra.ConfigError, msg=bad):
-                self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_max_age": bad})
-        with self.assertRaises(ra.ConfigError):
-            self.load({**self.BASE, "coins": ["BTCUSDT"], "divergence_alert": "true"})
+    def test_the_removed_divergence_settings_are_ignored_not_an_error(self):
+        base = {**self.BASE, "coins": ["BTCUSDT"]}
+        old = self.load({**base, "alerts": {"range": True, "divergence": True}, "divergence": {"max_age": 7}})
+        self.assertEqual(old, self.load({**base, "alerts": {"range": True}}))              # the old keys change nothing
+        self.assertEqual(self.load({**base, "divergence_alert": True, "divergence_max_age": 8}), self.load(base))
+        with self.assertRaisesRegex(ra.ConfigError, "alerts.nope: unknown setting"):      # other unknown keys are still refused
+            self.load({**base, "alerts": {"nope": True}})
 
     def test_trend_settings(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "daily_trend_alert": True,
@@ -1243,22 +1237,11 @@ class SnapshotTests(unittest.TestCase):
             return SNAP_UP
         rows, _, failed = ra.collect_snapshot(self.settings("BTCUSDT"), fetch, NO_SLEEP, _no_changes)
         self.assertEqual(failed, 0)
-        self.assertEqual((rows[0].price, rows[0].sort_rsi, rows[0].divergence), (None, None, False))
+        self.assertEqual((rows[0].price, rows[0].sort_rsi), (None, None))
         self.assertEqual(rows[0].changes, (("1h", None), ("4h", None), ("1d", None), ("7d", None)))
         lines = ra.build_snapshot_message(rows, 1, 0)[1].split("\n\n")[0].splitlines()
         self.assertEqual(lines[0], "BTCUSDT")
         self.assertEqual(lines[2], "1h n/a │ 4h n/a │ 1d n/a │ 7d n/a")
-
-    def test_bullish_divergence_is_flagged_from_the_1h_candles(self):
-        div = ra.Closes(DIV_CLOSES, DIV_LOWS)
-        self.assertIsNotNone(ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, 5))
-
-        def fetch(w, _closed):
-            if w.interval == "1h":
-                return div if w.symbol == "BTCUSDT" else ra.Closes(SNAP_UP, SNAP_UP)   # no swing lows
-            return SNAP_UP
-        rows, _, _ = ra.collect_snapshot(self.settings(), fetch, NO_SLEEP, _no_changes)
-        self.assertEqual({r.symbol: r.divergence for r in rows}, {"BTCUSDT": True, "ETHUSDT": False})
 
     def test_message_layout(self):
         R = ra.SnapshotRow
@@ -1266,13 +1249,13 @@ class SnapshotTests(unittest.TestCase):
         changes = (("1h", 0.42), ("4h", -1.25), ("1d", 12.4), ("7d", None))
         rows = [R("ETHUSDT", 1565.74, frames(50.0, 45.02, 38.9), changes, sort_rsi=45.02),
                 R("NEWUSDT", None, frames(None, None, 50.0), changes),
-                R("BTCUSDT", 87650.123, frames(30.0, 28.4, 41.2), changes, divergence=True, sort_rsi=28.4)]
+                R("BTCUSDT", 87650.123, frames(30.0, 28.4, 41.2), changes, sort_rsi=28.4)]
         fg = ra.FearGreed(25, "Fear", 30, 40)
         title, body, short = ra.build_snapshot_message(rows, 3, 0, fg, self.now())
         self.assertEqual(title, "\U0001F4CA Spot snapshot · 3 coins")
         self.assertEqual(body.split("\n\n"), [
-            "\U0001F61F Market is in Fear (25)\n\U0001F7E2 = bullish divergence",
-            "\U0001F7E2 BTCUSDT - $87,650.12\n"
+            "\U0001F61F Market is in Fear (25)",
+            "BTCUSDT - $87,650.12\n"
             "30m 30.00\U0001F4C8 │ 1h 28.40\U0001F4C9 │ 4h 41.20❔\n"
             "1h +0.4% │ 4h -1.2% │ 1d +12% │ 7d n/a",
             "ETHUSDT - $1,565.74\n"
@@ -1283,9 +1266,8 @@ class SnapshotTests(unittest.TestCase):
             "1h +0.4% │ 4h -1.2% │ 1d +12% │ 7d n/a",
             "\U0001F552 3:42 PM"])
         self.assertEqual(short, "BTCUSDT 28.4, ETHUSDT 45.0, NEWUSDT n/a")
-        # no Fear & Greed and no divergence: no header block at all
-        plain = [dataclasses.replace(r, divergence=False) for r in rows]
-        self.assertTrue(ra.build_snapshot_message(plain, 3, 0, None, self.now())[1].startswith("BTCUSDT - "))
+        # no Fear & Greed: no header block at all
+        self.assertTrue(ra.build_snapshot_message(rows, 3, 0, None, self.now())[1].startswith("BTCUSDT - "))
 
     def test_every_line_fits_a_phone(self):
         R = ra.SnapshotRow
@@ -1295,7 +1277,7 @@ class SnapshotTests(unittest.TestCase):
                 "SKYUSDT", "JSTUSDT", "DEXEUSDT", "DOTUSDT", "NEARUSDT", "ZECUSDT", "QNTUSDT"]
         worst = (("30m", 100.0, None), ("1h", 100.0, None), ("4h", 100.0, None))
         changes = (("1h", -9.99), ("4h", -9.99), ("1d", -999.0), ("7d", 1234.0))
-        rows = [R(sym, 123456.78, worst, changes, divergence=True, sort_rsi=1.0) for sym in real]
+        rows = [R(sym, 123456.78, worst, changes, sort_rsi=1.0) for sym in real]
         title, body, _ = ra.build_snapshot_message(rows, len(real), 0, ra.FearGreed(13, "Extreme Fear", 1, 1))
         for line in body.splitlines():
             self.assertLessEqual(len(line), 45, line)
@@ -1305,7 +1287,7 @@ class SnapshotTests(unittest.TestCase):
         for chunk in chunks:
             self.assertLessEqual(len(chunk), ra.BARK_MAX_CHARS)
             for block in chunk.split("\n\n"):
-                self.assertTrue(block.startswith(("\U0001F7E2 ", "\U0001F631", "\U0001F552")), block)
+                self.assertTrue(block.startswith(("\U0001F631", "\U0001F552")) or block.split(" - ")[0] in real, block)
         self.assertEqual("\n\n".join(chunks), body)
 
     def test_send_snapshot(self):
@@ -1625,12 +1607,12 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(ra._redact("bad bot123:abc url", "123:abc"), "bad bot*** url")
 
 
-def _walk(seed, n=300):
+def _walk(seed, n=300, drift=0.0):
     import random
     rnd = random.Random(seed)
     closes = [100.0]
     for _ in range(n - 1):
-        closes.append(closes[-1] * (1 + rnd.gauss(0, 0.01)))
+        closes.append(closes[-1] * (1 + drift + rnd.gauss(0, 0.01)))
     return closes
 
 
@@ -2284,214 +2266,6 @@ class BatteryMessageTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 45 for line in body.splitlines()))  # fits a phone
 
 
-def _candles(seed, n=400):
-    """Random-walk closes plus candle lows a little under min(previous close, close)."""
-    import random
-    rnd = random.Random(seed)
-    closes, lows = [100.0], [99.5]
-    for _ in range(n - 1):
-        close = closes[-1] * (1 + rnd.gauss(0, 0.01))
-        lows.append(min(closes[-1], close) * (1 - abs(rnd.gauss(0, 0.003))))
-        closes.append(close)
-    return closes, lows
-
-
-def _pine_bull_flags(closes, lows, period):
-    """Independent bar-by-bar port of TradingView's "RSI Divergence Indicator" (bullish part):
-    plFound = pivotlow(osc, 5, 5); bull = osc[5] > valuewhen(plFound, osc[5], 1)
-    and 5 <= barssince(plFound[1]) <= 60 and low[5] < valuewhen(plFound, low[5], 1).
-    Returns {bar t where the alert fires: the swing-low bar t-5}."""
-    osc = ra.rsi_series(closes, period)
-
-    def pivot_low(p):
-        if p < 5 or osc[p] is None:
-            return False
-        return all(osc[j] is not None and osc[j] > osc[p] for j in range(p - 5, p + 6) if j != p)
-
-    found = [t >= 10 and pivot_low(t - 5) for t in range(len(closes))]
-    flags, prev = {}, None
-    for t in range(len(closes)):
-        if not found[t]:
-            continue
-        if prev is not None:
-            bars_since = t - (prev + 1)  # barssince(plFound[1]) on bar t
-            if (osc[t - 5] > osc[prev - 5] and 5 <= bars_since <= 60
-                    and lows[t - 5] < lows[prev - 5]):
-                flags[t] = t - 5
-        prev = t
-    return flags
-
-
-DIV_CLOSES, DIV_LOWS = (x[:123] for x in _candles(0))  # a divergence is confirmed on the last candle
-
-
-class DivergenceTests(unittest.TestCase):
-    def test_matches_tradingview_indicator_bar_by_bar(self):
-        flagged = 0
-        for seed in range(15):
-            closes, lows = _candles(seed)
-            flags = _pine_bull_flags(closes, lows, 14)
-            for t in range(100, len(closes)):
-                got = ra.bullish_divergence(closes[:t + 1], lows[:t + 1], 14, max_age=1)
-                swing = flags.get(t)
-                expected = swing is not None and min(lows[swing + 1:t + 1]) >= lows[swing]  # not broken
-                self.assertEqual(got is not None, expected, f"seed {seed} bar {t}")
-                if got is not None:
-                    flagged += 1
-                    self.assertEqual(got.candles_ago, 5)
-                    self.assertGreater(got.rsi, got.prev_rsi)
-                    self.assertLess(got.low, got.prev_low)
-        self.assertGreaterEqual(flagged, 10)  # the comparison actually exercised divergences
-
-    def test_fixture_is_a_divergence(self):
-        d = ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, max_age=5)
-        self.assertIsNotNone(d)
-        self.assertEqual(d.low, DIV_LOWS[-6])
-
-    def test_reported_for_max_age_candles_then_dropped(self):
-        closes, lows = list(DIV_CLOSES), list(DIV_LOWS)
-        for age in range(1, 7):  # rising candles: no new swing low, no break
-            lows.append(closes[-1])
-            closes.append(closes[-1] * 1.01)
-            got = ra.bullish_divergence(closes, lows, 14, max_age=5)
-            self.assertEqual(got is not None, age < 5, f"age {age}")
-            if got is not None:
-                self.assertEqual(got.candles_ago, 5 + age)
-
-    def test_dropped_when_price_breaks_below_the_low(self):
-        d = ra.bullish_divergence(DIV_CLOSES, DIV_LOWS, 14, max_age=5)
-        closes, lows = DIV_CLOSES + [DIV_CLOSES[-1]], DIV_LOWS + [d.low * 0.999]
-        self.assertIsNone(ra.bullish_divergence(closes, lows, 14, max_age=5))
-        # the forming candle counts for the break...
-        self.assertIsNone(ra.bullish_divergence(closes, lows, 14, max_age=5, forming=True))
-        # ...but is otherwise ignored: a forming candle above the low changes nothing
-        closes, lows = DIV_CLOSES + [DIV_CLOSES[-1] * 0.9], DIV_LOWS + [d.low * 1.001]
-        self.assertEqual(ra.bullish_divergence(closes, lows, 14, max_age=5, forming=True), d)
-
-    def test_no_divergence_on_a_steady_trend_or_short_history(self):
-        falling = [100.0 - i * 0.5 for i in range(150)]
-        self.assertIsNone(ra.bullish_divergence(falling, falling, 14, max_age=5))
-        self.assertIsNone(ra.bullish_divergence(falling[:20], falling[:20], 14, max_age=5))
-        with self.assertRaises(ValueError):
-            ra.bullish_divergence([1.0] * 10, [1.0] * 10, 14, max_age=5)
-
-    def test_message_format(self):
-        from datetime import datetime
-        d = ra.Divergence(prev_rsi=24.1, rsi=29.83, prev_low=121.4, low=118.9, candles_ago=7)
-        tiny = ra.Divergence(prev_rsi=20.0, rsi=22.5, prev_low=0.00001234, low=0.0000111, candles_ago=6)
-        down = ra.Context(trend=ra.DOWNTREND, trend_interval="4h", own_interval="1h", own_trend=ra.DOWNTREND,
-                          leading_interval="30m", leading_rsi=28.4, change_7d_pct=-8.0)
-        hits = [(watch(symbol="SOLUSDT"), 34.2, 120.5, down, d),
-                (watch(symbol="PEPEUSDT"), 31.0, 0.0000115, ra.Context(trend=ra.UPTREND), tiny),
-                (watch(symbol="BTCUSDT", interval="4h"), 40.0, 99000.0, ra.Context(), d)]
-        title, body, short = ra.build_divergence_message(hits, now=datetime(2026, 12, 20, 15, 7))
-        self.assertEqual(title, "\U0001F500 Bullish divergence \u00B7 3 coins")
-        self.assertIn("\U0001F4C9 SOLUSDT", body)
-        self.assertIn("\U0001F4C8 PEPEUSDT", body)
-        self.assertIn("\u2754 BTCUSDT", body)
-        self.assertIn("RSI low 24.10 \u2192 29.83", body)
-        self.assertIn("Price low $121.40 \u2192 $118.90", body)
-        self.assertIn("Swing low 7 candles ago", body)
-        self.assertIn("RSI 34.20 \u2502 30m 28.40   \U0001F4B5 $120.50\n"
-                      "     1h \U0001F4C9 \u2502 4h \U0001F4C9 \u2502 7d -8.0%\n     RSI low", body)
-        self.assertEqual(body.count("RSI length 14"), 2)  # one header per (market, interval) group
-        self.assertIn("3:07 PM", body)
-        self.assertLess(body.index("PEPEUSDT"), body.index("SOLUSDT"))  # lowest RSI first
-        self.assertTrue(all(len(line) <= 45 for line in body.splitlines()), body)  # fits a phone
-        self.assertEqual(short, "PEPEUSDT 31.0, SOLUSDT 34.2, BTCUSDT 40.0")
-        self.assertEqual(ra.build_divergence_message(hits[:1])[0], "\U0001F500 Bullish divergence \u00B7 1 coin")
-
-
-class DivergenceRunTests(unittest.TestCase):
-    """The divergence push inside run_check: a third, separate push; any trend."""
-
-    def settings(self, *watches, repeat=True, enabled=True):
-        return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=repeat, notify_bark=True,
-                           notify_ntfy=False, notify_telegram=False, notify_macos=False,
-                           divergence_enabled=enabled)
-
-    @staticmethod
-    def fetcher(closes=None, trend=DOWN_4H, trend_calls=None):
-        series = ra.Closes(DIV_CLOSES, DIV_LOWS) if closes is None else closes
-
-        def fetch(w, _closed):
-            if w.interval == "4h":
-                if trend_calls is not None:
-                    trend_calls.append(w.symbol)
-                return trend
-            return series
-        return fetch
-
-    @staticmethod
-    def kinds(notifier):
-        return ["divergence" if t.startswith("\U0001F500") else "range" for t, _ in notifier.sent]
-
-    def test_sends_a_separate_push_in_any_trend(self):
-        w = watch(low=0, high=100)  # the range alert fires too
-        n = FakeNotifier()
-        state, fails = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual((fails, self.kinds(n)), (0, ["range", "divergence"]))
-        self.assertEqual(n.groups, ["rsi-range", "rsi-divergence"])
-        self.assertIn("\U0001F4C9 BTCUSDT", n.sent[1][1])  # downtrend coins are included, with their icon
-        self.assertTrue(state[ra.divergence_state_key(w)]["inside"])
-
-    def test_no_divergence_no_push(self):
-        w = watch(low=0, high=10)
-        n = FakeNotifier()
-        calls = []
-        state, _ = ra.run_check(self.settings(w), n, {}, fetch=self.fetcher(ra.Closes(WALK), trend_calls=calls),
-                                sleep=NO_SLEEP)
-        self.assertEqual((n.sent, calls), ([], []))  # and no trend fetch
-        self.assertFalse(state[ra.divergence_state_key(w)]["inside"])
-
-    def test_range_switch_off_silences_only_the_range_push(self):
-        w = watch(low=0, high=100)  # in range
-        n = FakeNotifier()
-        s = ra.Settings(watches=(w,), use_closed_candle=False, repeat_alerts=True, notify_bark=True,
-                        notify_ntfy=False, notify_telegram=False, notify_macos=False,
-                        divergence_enabled=True, range_enabled=False)
-        state, fails = ra.run_check(s, n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual((fails, self.kinds(n)), (0, ["divergence"]))
-        self.assertFalse(state[w.key]["inside"])  # turning it back on alerts at once, even in once mode
-        state, _ = ra.run_check(dataclasses.replace(s, repeat_alerts=False, range_enabled=True), n, state,
-                                fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual(self.kinds(n), ["divergence", "range"])  # divergence already sent once
-
-    def test_disabled_sends_nothing_and_saves_no_state(self):
-        w = watch(low=0, high=10)
-        n = FakeNotifier()
-        state, _ = ra.run_check(self.settings(w, enabled=False), n, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual((n.sent, list(state)), ([], [w.key]))
-
-    def test_repeats_three_runs_then_stops(self):
-        w = watch(low=0, high=10)
-        n, state = FakeNotifier(), {}
-        for _ in range(5):
-            state, _ = ra.run_check(self.settings(w), n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual(self.kinds(n), ["divergence"] * 3)
-
-    def test_once_mode_and_failed_notify_retry(self):
-        w = watch(low=0, high=10)
-        s = self.settings(w, repeat=False)
-        state, fails = ra.run_check(s, FakeNotifier(fail=True), {}, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual(fails, 1)
-        self.assertFalse(state[ra.divergence_state_key(w)]["inside"])  # not marked: retried next run
-        n = FakeNotifier()
-        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
-        state, _ = ra.run_check(s, n, state, fetch=self.fetcher(), sleep=NO_SLEEP)
-        self.assertEqual(self.kinds(n), ["divergence"])  # once, then quiet
-
-    def test_fetch_failure_keeps_last_state(self):
-        w = watch()
-        key = ra.divergence_state_key(w)
-
-        def broken(*_):
-            raise ra.FetchError("down")
-        state, fails = ra.run_check(self.settings(w), FakeNotifier(), {key: {"inside": True}}, fetch=broken,
-                                    sleep=NO_SLEEP)
-        self.assertEqual((fails, state[key]), (1, {"inside": True}))
-
-
 # --------------------------------------------------------------------------- V1 Scalping strategy
 
 def _ohlc(closes):
@@ -2891,6 +2665,371 @@ class V1ScalpingMessageTests(unittest.TestCase):
 
     def test_lines_fit_a_phone(self):
         _, body, _ = ra.build_v1_scalping_message([self.hit(price=95432.12), self.hit("ETHUSDT", buy=False)], self.settings())
+        for line in body.splitlines():
+            self.assertLessEqual(len(line), 45, line)
+
+
+# --------------------------------------------------------------------------- SMC strategy
+
+def _wicky(closes, seed):
+    """Candles with real-looking wicks (a low a random bit under the body), so one candle can make a clear new low and still
+    close higher, like the owner's ZEC candle. _ohlc() has no such wicks."""
+    import random
+    rnd = random.Random(seed * 7919 + 1)
+    opens = [closes[0]] + list(closes[:-1])
+    highs = [max(o, c) * (1 + abs(rnd.gauss(0, 0.003))) for o, c in zip(opens, closes)]
+    lows = [min(o, c) * (1 - abs(rnd.gauss(0, 0.004))) for o, c in zip(opens, closes)]
+    return ra.Closes(closes, lows, False, opens, highs)
+
+
+def _smc_series(seed):
+    return _wicky(_walk(seed, 300, -0.003), seed)
+
+
+SMC_OK = _smc_series(121)         # 1h: RSI 30.7, the latest candle is a clear lower low than the swing 17 candles back, RSI up
+SMC_OK_2 = _smc_series(284)       # RSI 36.0, the swing is 12 candles back
+SMC_RSI = ra.wilder_rsi(SMC_OK, 14)
+
+
+def smc_settings(**kw):
+    base = dict(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
+                notify_telegram=False, notify_macos=False)
+    base.update(kw)
+    return ra.Settings(**base)
+
+
+class SmcReadTests(unittest.TestCase):
+    """SMC: 1h RSI in 30-40, the latest candle a lower low than the previous RSI swing low, RSI higher than it was there."""
+
+    def test_a_lower_low_with_a_higher_rsi_inside_the_band_is_a_signal(self):
+        read = ra.smc_read(smc_settings(), SMC_OK, 14)
+        self.assertEqual((read.ok, read.reason), (True, None))
+        series = ra.rsi_series(list(SMC_OK), 14)
+        prev = len(SMC_OK) - 1 - read.prev_ago
+        self.assertEqual((read.rsi, read.prev_rsi), (series[-1], series[prev]))      # the RSI now and at that swing
+        self.assertEqual((read.low, read.prev_low), (SMC_OK.lows[-1], SMC_OK.lows[prev]))
+        self.assertTrue(read.low < read.prev_low and read.rsi > read.prev_rsi)       # price down, RSI up
+        self.assertTrue(30 <= read.rsi <= 40)
+        self.assertEqual(read.prev_ago, 17)
+        self.assertEqual(ra.smc_read(smc_settings(), SMC_OK_2, 14).prev_ago, 12)
+        self.assertGreater(read.rsi, series[-2])                                     # and the RSI is moving up on this very candle
+
+    def test_the_rsi_band_is_inclusive_and_follows_the_settings(self):
+        self.assertTrue(ra.smc_read(smc_settings(smc_rsi_low=SMC_RSI), SMC_OK, 14).ok)
+        self.assertTrue(ra.smc_read(smc_settings(smc_rsi_high=SMC_RSI), SMC_OK, 14).ok)
+        for kw in (dict(smc_rsi_low=SMC_RSI + 0.01), dict(smc_rsi_high=SMC_RSI - 0.01), dict(smc_rsi_low=40.0, smc_rsi_high=50.0)):
+            read = ra.smc_read(smc_settings(**kw), SMC_OK, 14)
+            self.assertFalse(read.ok, kw)
+            self.assertIn("not in", read.reason)
+
+    def test_each_failed_rule_says_why(self):
+        cases = [  # (a series, the start of the reason)
+            (_smc_series(1), "1h RSI 41.03 not in 30-40"),
+            (_smc_series(23), "price is not below the previous swing low"),
+            (_smc_series(19), "a candle since the swing went lower than this one"),
+            (_smc_series(16), "RSI 34.06 is not above 39.14 at the previous low"),
+            (_smc_series(37), "the new low is only 0.29% under the lowest low since the swing (needs 0.3%)"),
+            (_smc_series(41), "RSI is not rising on this candle (36.78 to 33.79)"),
+        ]
+        for candles, start in cases:
+            read = ra.smc_read(smc_settings(), candles, 14)
+            self.assertFalse(read.ok, start)
+            self.assertTrue(read.reason.startswith(start), (start, read.reason))
+
+    def test_the_new_low_must_be_a_real_one_and_the_margin_is_a_setting(self):
+        near = _smc_series(37)                                                      # 0.29 % under: an equal low, not a lower low
+        self.assertIn("the new low is only", ra.smc_read(smc_settings(), near, 14).reason)
+        self.assertNotIn("the new low is only", ra.smc_read(smc_settings(smc_min_drop_pct=0.2), near, 14).reason or "")
+        strict = ra.smc_read(smc_settings(smc_min_drop_pct=5.0), SMC_OK, 14)
+        self.assertFalse(strict.ok)
+        self.assertRegex(strict.reason, r"the new low is only \d\.\d\d% under the lowest low since the swing \(needs 5%\)")
+        self.assertTrue(ra.smc_read(smc_settings(smc_min_drop_pct=0.0), SMC_OK, 14).ok)
+
+    def test_the_rsi_must_be_moving_up_on_the_latest_candle(self):
+        falling = ra.smc_read(smc_settings(), _smc_series(41), 14)
+        self.assertEqual(falling.reason, "RSI is not rising on this candle (36.78 to 33.79)")
+        self.assertGreater(falling.rsi, falling.prev_rsi)                           # higher than the old low, but dropping now
+
+    def test_the_owners_zec_chart_has_exactly_one_signal_candle(self):
+        """Real ZECUSDT 1h candles, 22 Dec 2026. The owner circled the candle that opens at 18:00 UTC (23:00 Pakistan time). From
+        04:00 to 23:00 UTC the rule must flag that candle and no other: two candles are an equal low, one has the RSI dropping."""
+        import smc_fixture_zec as zec
+        settings = smc_settings(smc_rsi_low=27.0, smc_rsi_high=42.0)               # the owner's band
+        first = ra.datetime.strptime(zec.FIRST_CANDLE_UTC, "%Y-%m-%d %H:%M")
+        flagged, reasons = [], {}
+        for i in range(len(zec.CLOSES)):
+            hour = first + ra.timedelta(hours=i)
+            if not ra.datetime(2026, 12, 22, 4) <= hour <= ra.datetime(2026, 12, 22, 23):
+                continue
+            read = ra.smc_read(settings, ra.Closes(zec.CLOSES[:i + 1], zec.LOWS[:i + 1]), 14)
+            reasons[hour.strftime("%H:%M")] = read.reason
+            if read.ok:
+                flagged.append(hour.strftime("%H:%M"))
+        self.assertEqual(flagged, ["18:00"])
+        self.assertIn("the new low is only 0.07%", reasons["06:00"])
+        self.assertIn("the new low is only 0.08%", reasons["08:00"])
+        self.assertEqual(reasons["17:00"], "RSI is not rising on this candle (38.00 to 33.53)")
+        i = len(zec.CLOSES) - 6                                                     # the 18:00 candle itself
+        read = ra.smc_read(settings, ra.Closes(zec.CLOSES[:i + 1], zec.LOWS[:i + 1]), 14)
+        self.assertEqual((round(read.low, 1), round(read.prev_low, 1)), (588.3, 595.9))
+        self.assertGreater(read.rsi, read.prev_rsi)
+
+    def test_a_latest_low_above_the_swing_low_is_not_a_signal_even_when_the_rsi_is_higher(self):
+        self.assertTrue(ra.smc_read(smc_settings(), ra.Closes(list(SMC_OK), [low * 1.2 for low in SMC_OK.lows]), 14).ok)  # same shape, higher
+        lifted = SMC_OK.lows[:-1] + [SMC_OK.lows[-1] * 1.5]               # only the latest low lifted above the swing's
+        read = ra.smc_read(smc_settings(), ra.Closes(list(SMC_OK), lifted), 14)
+        self.assertEqual(read.reason, "price is not below the previous swing low")
+
+    def test_a_later_candle_that_went_lower_means_this_one_is_not_the_new_low(self):
+        lows = list(SMC_OK.lows)
+        lows[-3] = lows[-1] * 0.99                                                 # a candle just before went lower than the latest
+        read = ra.smc_read(smc_settings(), ra.Closes(list(SMC_OK), lows), 14)
+        self.assertEqual(read.reason, "a candle since the swing went lower than this one")
+
+    def test_no_earlier_swing_and_a_swing_too_far_back(self):
+        wide = smc_settings(smc_rsi_low=0.0, smc_rsi_high=100.0)
+        falling = [float(100 - i) for i in range(30)]
+        self.assertEqual(ra.smc_read(wide, falling, 14).reason, "no earlier RSI swing low to compare with")
+        climbing = _walk(3) + [_walk(3)[-1] * 1.004 ** i for i in range(1, 250)]    # a long steady climb: no new swing low
+        self.assertEqual(ra.smc_read(wide, climbing, 14).reason, "the previous RSI swing low is more than 60 candles back")
+
+    def test_too_few_candles_and_plain_lists(self):
+        self.assertEqual(ra.smc_read(smc_settings(), [1.0, 2.0, 3.0], 14).reason, "1h RSI unknown")
+        plain = list(SMC_OK)                                                        # no lows: the closes stand in for them
+        read = ra.smc_read(smc_settings(smc_rsi_low=0.0, smc_rsi_high=100.0), plain, 14)
+        self.assertIsInstance(read.ok, bool)
+
+    def test_status_reads_the_1h_candles_and_the_7_day_gain(self):
+        w = watch(interval="4h")
+        seen = []
+
+        def fetch(coin, closed):
+            seen.append((coin.interval, closed))
+            return SMC_OK
+        read, gain = ra.smc_status(w, smc_settings(use_closed_candle=True), fetch)
+        self.assertEqual((read.ok, seen), (True, [("1h", True)]))
+        self.assertEqual(gain, ra.change_pct(SMC_OK, "1h", 7))
+        read, gain = ra.smc_status(w, smc_settings(), lambda *_: (_ for _ in ()).throw(ra.FetchError("down")))
+        self.assertEqual((read.ok, gain, read.reason), (False, None, "1h candles unavailable"))
+
+
+class SmcConfigTests(unittest.TestCase):
+    def load(self, **sections):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"coins": ["BTCUSDT"], "rsi": {"interval": "1h", "period": 14},
+                                        "rsi_range": {"rsi_low": 25, "rsi_high": 30}, **sections}))
+            return ra.load_settings(path, Path(d) / "none.json")
+
+    def test_off_by_default_with_a_30_40_band_and_it_needs_both_switches(self):
+        s = self.load()
+        self.assertEqual((s.smc_enabled, s.smc_push, s.smc_rsi_low, s.smc_rsi_high, s.smc_min_drop_pct), (False, False, 30.0, 40.0, 0.3))
+        self.assertFalse(self.load(alerts={"smc": True}).smc_push)
+        self.assertFalse(self.load(alerts={"strategies": True}).smc_push)
+        self.assertTrue(self.load(alerts={"strategies": True, "smc": True}).smc_push)
+
+    def test_band_keys_are_read_and_validated(self):
+        s = self.load(smc={"rsi_low": 25, "rsi_high": 41.5})
+        self.assertEqual((s.smc_rsi_low, s.smc_rsi_high), (25.0, 41.5))
+        self.assertEqual(self.load(smc={"min_drop_pct": 0}).smc_min_drop_pct, 0.0)
+        for bad in ({"rsi_low": 40, "rsi_high": 30}, {"rsi_low": 30, "rsi_high": 30}, {"rsi_low": -1}, {"rsi_high": 101},
+                    {"rsi_low": "30"}, {"rsi_high": True}, {"min_drop_pct": -0.1}, {"min_drop_pct": 11}, {"min_drop_pct": "1"}):
+            with self.assertRaises(ra.ConfigError, msg=bad):
+                self.load(smc=bad)
+        with self.assertRaisesRegex(ra.ConfigError, "smc.rsi_low must be below smc.rsi_high"):
+            self.load(smc={"rsi_low": 50})
+        with self.assertRaisesRegex(ra.ConfigError, "smc.nope: unknown setting"):
+            self.load(smc={"nope": 1})
+        with self.assertRaises(ra.ConfigError):
+            self.load(alerts={"smc": "true"})
+
+
+class SmcRunTests(unittest.TestCase):
+    """run_check: one combined SMC push, with the usual per-coin limit; V1 Scalping stays separate."""
+
+    def settings(self, *watches, on=True, master=True, repeat=True, **kw):
+        return smc_settings(watches=watches, strategies_enabled=master, smc_enabled=on, repeat_alerts=repeat, **kw)
+
+    @staticmethod
+    def fetcher(series=SMC_OK, per_symbol=None, calls=None, per_interval=None):
+        """`per_symbol` maps a symbol, or a (symbol, interval) pair, to a series; `per_interval` an interval (not 1h) to one."""
+        def fetch(w, _closed):
+            if calls is not None:
+                calls.append((w.symbol, w.interval))
+            found = (per_symbol or {}).get((w.symbol, w.interval), (per_interval or {}).get(
+                w.interval, (per_symbol or {}).get(w.symbol, series)))
+            if isinstance(found, Exception):
+                raise found
+            return found
+        return fetch
+
+    def go(self, s, state=None, notifier=None, **fetch_kw):
+        n = notifier or FakeNotifier()
+        new_state, fails = ra.run_check(s, n, state or {}, fetch=self.fetcher(**fetch_kw), sleep=NO_SLEEP)
+        return n, new_state, fails
+
+    def test_a_coin_with_a_signal_gets_one_push_in_the_strategy_group(self):
+        w = watch(low=0, high=10)                 # the range alert never matches
+        s = self.settings(w)
+        n, state, fails = self.go(s)
+        self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\u23F3 SMC \u00B7 1 READY")      # the 30m candles here are the same series: not above the 1h RSI
+        self.assertIn("\u23F3 READY  BTCUSDT", body)
+        self.assertIn(f"1h RSI {SMC_RSI:.2f} (was ", body)
+        self.assertIn("Price low ", body)
+        self.assertIn("Previous low 17 candles ago", body)
+        entry = state[ra.smc_state_key(w, s)]
+        self.assertEqual((entry["inside"], entry["alerts"], entry["status"]), (True, 1, "ready"))
+
+    BUY_30M = _ohlc([100.0 + i for i in range(100)])                    # 30m RSI 100: above any 1h RSI
+
+    def test_the_30m_rsi_above_the_1h_rsi_makes_it_a_buy_else_it_is_ready(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, per_interval={"30m": self.BUY_30M})
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY")
+        self.assertIn("\u2705 BUY  BTCUSDT", body)
+        self.assertIn("\u2502 30m 100.0", body)
+        self.assertIn("BUY = 30m RSI above 1h RSI", body)
+        self.assertEqual(state[ra.smc_state_key(w, s)]["status"], "buy")
+        n, state, _ = self.go(s, per_interval={"30m": _ohlc([200.0 - i for i in range(100)])})     # 30m RSI 0: below the 1h RSI
+        self.assertEqual(n.sent[0][0], "\u23F3 SMC \u00B7 1 READY")
+        self.assertEqual(state[ra.smc_state_key(w, s)]["status"], "ready")
+
+    def test_an_unreadable_30m_is_ready_not_a_failure(self):
+        n, _, fails = self.go(self.settings(watch(low=0, high=10)), per_interval={"30m": ra.FetchError("down")})
+        self.assertEqual((fails, n.sent[0][0]), (0, "\u23F3 SMC \u00B7 1 READY"))
+        self.assertIn("30m n/a", n.sent[0][1])
+
+    def test_ready_turning_into_buy_is_a_new_entry_with_its_own_push_count(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3):                                       # READY: the usual limit of 3
+            _, state, _ = self.go(s, state, n)
+            self.assertEqual(len(n.sent), expected)
+        _, state, _ = self.go(s, state, n, per_interval={"30m": self.BUY_30M})
+        self.assertEqual((len(n.sent), n.sent[-1][0]), (4, "\u2705 SMC \u00B7 1 BUY"))
+        entry = state[ra.smc_state_key(w, s)]
+        self.assertEqual((entry["status"], entry["alerts"]), ("buy", 1))
+
+    def test_a_buy_and_a_ready_coin_share_one_push_buy_first(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=10), watch(symbol="BBBUSDT", low=0, high=10)
+        n, _, fails = self.go(self.settings(a, b), per_interval={"30m": self.BUY_30M},
+                              per_symbol={("AAAUSDT", "30m"): SMC_OK})            # AAA's 30m is not above its 1h RSI
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 1 READY")
+        self.assertLess(body.index("BBBUSDT"), body.index("AAAUSDT"))
+
+    def test_nothing_is_sent_or_asked_for_when_it_is_off(self):
+        w = watch(low=0, high=10)
+        for kwargs in (dict(on=False, master=True), dict(on=True, master=False), dict(on=False, master=False)):
+            calls = []
+            n, state, fails = self.go(self.settings(w, **kwargs), calls=calls)
+            self.assertEqual((fails, n.sent), (0, []), kwargs)
+            self.assertEqual(calls, [("BTCUSDT", "1h")], kwargs)
+            self.assertFalse([k for k in state if k.startswith("strategy:smc")], kwargs)
+
+    def test_a_coin_without_a_signal_is_skipped_not_a_failure(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        for series in (_smc_series(19), _smc_series(23), _smc_series(1)):
+            n, state, fails = self.go(s, series=series)
+            self.assertEqual((fails, n.sent), (0, []))
+            self.assertFalse(state[ra.smc_state_key(w, s)]["inside"])
+
+    def test_two_coins_share_one_push_lowest_rsi_first(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=10), watch(symbol="BBBUSDT", low=0, high=10)
+        n, _, fails = self.go(self.settings(a, b), per_symbol={"AAAUSDT": SMC_OK_2})      # RSI 37.7 vs 33.1
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        title, body = n.sent[0]
+        self.assertIn("2 READY", title)
+        self.assertLess(body.index("BBBUSDT"), body.index("AAAUSDT"))
+
+    def test_the_usual_push_limit_and_a_failed_push_is_not_counted(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3):
+            _, state, _ = self.go(s, state, n)
+            self.assertEqual(len(n.sent), expected)
+        bad = FakeNotifier(fail=True)
+        _, state2, fails = self.go(s, None, bad)
+        self.assertEqual(fails, 1)
+        entry = state2[ra.smc_state_key(w, s)]
+        self.assertEqual((entry["alerts"], entry["inside"]), (0, False))
+
+    def test_a_coin_with_another_timeframe_is_judged_on_its_1h_candles(self):
+        w = watch(interval="4h", low=0, high=10)
+        calls = []
+        n, _, fails = self.go(self.settings(w), calls=calls)
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        self.assertEqual(sorted(i for _, i in calls), ["1h", "30m", "4h"])      # its own 4h, the 1h candles, and the 30m for BUY
+
+    def test_smc_and_v1_scalping_are_separate(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w, v1_scalping_enabled=True)
+        n, _, _ = self.go(s)
+        self.assertEqual(len(n.sent), 1)                                            # V1 needs 1h RSI 50-55, so only SMC speaks
+        self.assertIn("SMC", n.sent[0][0])
+
+    def test_paused_tracks_it_but_sends_nothing_and_old_state_is_kept_on_a_failed_read(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        state, fails = ra.run_check(s, None, {}, fetch=self.fetcher(), sleep=NO_SLEEP)
+        self.assertEqual(fails, 0)
+        self.assertTrue(state[ra.smc_state_key(w, s)]["inside"])
+        again, fails = ra.run_check(s, FakeNotifier(), state, fetch=self.fetcher(series=ra.FetchError("x")), sleep=NO_SLEEP)
+        self.assertEqual(fails, 1)
+        self.assertEqual(again[ra.smc_state_key(w, s)], state[ra.smc_state_key(w, s)])
+
+    def test_prepare_run_keeps_the_state_only_while_the_push_is_on_and_a_new_band_is_a_clean_slate(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            _, state, _ = self.go(s)
+            ra.save_state(state, path)
+            self.assertIn(ra.smc_state_key(w, s), ra.prepare_run(s, path, fetch_top=lambda: []).state)
+            self.assertNotIn(ra.smc_state_key(w, s), ra.prepare_run(self.settings(w, on=False), path, fetch_top=lambda: []).state)
+        self.assertNotEqual(ra.smc_state_key(w, s), ra.smc_state_key(w, self.settings(w, smc_rsi_low=25.0)))
+
+
+class SmcMessageTests(unittest.TestCase):
+    def hit(self, symbol="SOLUSDT", rsi=34.2, prev_rsi=24.1, price=120.5, prev_low=121.4, low=118.9, ago=9, gain=-8.0,
+            rsi_30m=36.0, buy=True):
+        read = ra.SmcRead(True, None, rsi, prev_rsi, prev_low, low, ago)
+        return (watch(symbol=symbol), price, read, gain, rsi_30m, buy)
+
+    def test_title_body_and_short_text_with_buy_and_ready_coins(self):
+        hits = [self.hit("ETHUSDT", rsi=36.0, rsi_30m=35.0, buy=False), self.hit(), self.hit("ADAUSDT", rsi=31.0, buy=False)]
+        title, body, short = ra.build_smc_message(hits, smc_settings(), now=ra.datetime(2026, 1, 1, 15, 5))
+        self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 2 READY")
+        self.assertEqual(short, "SOLUSDT 34.2, ADAUSDT 31.0, ETHUSDT 36.0")        # BUY first, then the lowest 1h RSI
+        self.assertIn("1h RSI 30-40", body)
+        self.assertIn("lower low, RSI higher and rising", body)
+        self.assertIn("BUY = 30m RSI above 1h RSI", body)
+        self.assertIn("\u2705 BUY  SOLUSDT   \U0001F4B5 $120.50", body)
+        self.assertIn("\u23F3 READY  ETHUSDT", body)
+        self.assertIn("1h RSI 34.20 (was 24.10) \u2502 30m 36.0", body)
+        self.assertIn("Price low $121.40 \u2192 $118.90", body)
+        self.assertIn("Previous low 9 candles ago \u2502 7d -8.0%", body)
+        self.assertLess(body.index("SOLUSDT"), body.index("ADAUSDT"))
+        self.assertTrue(body.endswith("Checked 3:05 PM"))
+
+    def test_the_title_counts_only_what_is_there(self):
+        self.assertEqual(ra.build_smc_message([self.hit(buy=False)], smc_settings())[0], "\u23F3 SMC \u00B7 1 READY")
+        self.assertEqual(ra.build_smc_message([self.hit(), self.hit("ETHUSDT")], smc_settings())[0], "\u2705 SMC \u00B7 2 BUY")
+
+    def test_no_gain_an_unknown_30m_and_lines_fit_a_phone(self):
+        _, body, _ = ra.build_smc_message([self.hit(gain=None, price=95432.12, prev_low=95800.5, low=94980.0, rsi_30m=None, buy=False)],
+                                          smc_settings())
+        self.assertIn("\u2502 30m n/a", body)
+        self.assertIn("Previous low 9 candles ago\n", body)
         for line in body.splitlines():
             self.assertLessEqual(len(line), 45, line)
 

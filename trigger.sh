@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # iPhone trigger for the macOS launchd deployment: send "notify" from the iPhone, get a Bark "Spot snapshot":
-# Fear & Greed, then every coin's price, 30m/1h/4h RSI + trend, 1h/4h/1d/7d change and bullish divergence. The iPhone posts the word to a secret ntfy.sh topic (NTFY_TRIGGER_TOPIC in
+# Fear & Greed, then every coin's price, 30m/1h/4h RSI + trend, 1h/4h/1d/7d change. The iPhone posts the word to a secret ntfy.sh topic (NTFY_TRIGGER_TOPIC in
 # .env); the LaunchAgent com.chnoumanejaz.rsitrigger runs `rsi_alert.py --listen`, which waits on that topic.
 # Usage: ./trigger.sh on|off|status
 #   on     check .env, send one snapshot as a test, start the listener now and at every login

@@ -11,16 +11,13 @@ per coin (plus an optional market-wide Fear & Greed push):
 2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 55)
    **and** whose trend is up **and** whose leading RSI (30m) is above that RSI **and** whose price rose more than
    10 % in 7 days. Coins that miss any of these are skipped.
-3. **Bullish divergence** (optional): a third push for coins where price made a lower low but RSI made a higher
-   low, a sign the selling is weakening (a possible buy, not a guarantee). Any trend; each coin shows 📈 / 📉.
-   **Strategies** (optional): a push for the coins that follow a whole strategy. The first one is **V1 Scalping**
-   (below); the website's **Strategies** page lists those coins with or without the push.
+3. **Strategies** (optional): a push for the coins that follow a whole strategy: **V1 Scalping** and **SMC** (both
+   below). Each coin is labelled READY or BUY. The website's **Strategies** page lists those coins with or without the push.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
    choose, every day or every 2 to 7 days.
 6. **Spot snapshot on demand** (optional, Mac only): send "notify" from your iPhone (one tap or "Hey Siri") and get
-   the Fear & Greed mood plus every coin's price, 30m/1h/4h RSI with trends, 1h/4h/1d/7d change and a 🟢 on coins with
-   a bullish divergence. See [iPhone trigger](#iphone-trigger-snapshot-on-demand).
+   the Fear & Greed mood plus every coin's price, 30m/1h/4h RSI with trends and 1h/4h/1d/7d change. See [iPhone trigger](#iphone-trigger-snapshot-on-demand).
 7. **Website** (the main program, Mac only): every coin with its RSI, trend and alert status, a settings page, the
    switch that mutes every push, and the switch for lid-closed server mode. Nothing to install on the phone or laptop you
    open it from. See [Website](#website-the-main-program).
@@ -54,7 +51,7 @@ Alerts are sent as Time Sensitive. To get them during Focus/Do Not Disturb:
 Settings → Bark → Notifications → turn on **Time Sensitive Notifications**.
 
 Each kind of push has its own Bark group, so iOS stacks them separately and Bark's history can be filtered:
-`rsi-range`, `rsi-level`, `rsi-divergence`, `rsi-strategy`, `rsi-trend` (twice-daily list), `mac-battery`, `rsi-test`.
+`rsi-range`, `rsi-level`, `rsi-strategy`, `rsi-trend` (twice-daily list), `mac-battery`, `rsi-test`.
 
 ### What a coin looks like in a push
 
@@ -72,7 +69,7 @@ Each kind of push has its own Bark group, so iOS stacks them separately and Bark
 - 1h trend and 7d come from candles the check already downloads. The 4h trend and the leading RSI cost one
   Binance call each, made only for coins that are in a push or at the RSI level. If one fails, the push still
   goes out with ❔ or `30m n/a`.
-- Range, level and divergence pushes all use this layout. The twice-daily uptrend list stays one line per coin.
+- Range and level pushes use this layout. The twice-daily uptrend list stays one line per coin.
 
 ## 3. Set your coins and range in `config.json`
 
@@ -86,7 +83,7 @@ Short version:
   "top_coins":  { "enabled": false, "total": 100, "exclude": [] },
 
   "alerts": {
-    "range": true, "level": true, "divergence": true, "daily_trend_list": true, "fear_greed": true,
+    "range": true, "level": true, "daily_trend_list": true, "fear_greed": true,
     "strategies": false, "v1_scalping": false,
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
   },
@@ -95,7 +92,6 @@ Short version:
   "coin_overrides": {},
   "rsi_level":  { "level": 55, "tolerance": 0.5, "min_gain_7d": 10 },
   "leading_rsi": { "interval": "30m" },
-  "divergence": { "max_age": 5 },
   "v1_scalping": { "rsi_low": 50, "rsi_high": 55 },
   "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
   "fear_greed": { "times": ["23:00"], "every_days": 1, "start_date": "2026-12-20" },
@@ -107,15 +103,14 @@ Short version:
 |---|---|
 | `coins` | Any number of symbols, any case |
 | **top_coins** | |
-| `top_coins.enabled` | `true`: also check the most traded Binance coins. Your `coins` come first, then the Binance spot **USDT** pairs with the highest 24h trading volume (in USDT) are added until `total` is reached. Skipped automatically: stablecoins (anything with `USD` in the name, `U`, `DAI`, `FRAX`), euro, gold (`PAXG`, `XAUT`), wrapped or staked copies (`WBTC`, `WBETH`, `BETH`, `BNSOL`) and Binance's tokenized stocks and ETFs (`NVDAB`, `TSLAB`, `QQQB` ...). Added coins use the `rsi` and `rsi_range` defaults, or their `coin_overrides` entry. Used by the range, level and divergence pushes and the uptrend list; the iPhone **Spot snapshot keeps to `coins`**. The ranking is fetched once an hour on the Mac (kept in `state.json`, reused if Binance fails) and on every run on GitHub. Default `false` |
+| `top_coins.enabled` | `true`: also check the most traded Binance coins. Your `coins` come first, then the Binance spot **USDT** pairs with the highest 24h trading volume (in USDT) are added until `total` is reached. Skipped automatically: stablecoins (anything with `USD` in the name, `U`, `DAI`, `FRAX`), euro, gold (`PAXG`, `XAUT`), wrapped or staked copies (`WBTC`, `WBETH`, `BETH`, `BNSOL`) and Binance's tokenized stocks and ETFs (`NVDAB`, `TSLAB`, `QQQB` ...). Added coins use the `rsi` and `rsi_range` defaults, or their `coin_overrides` entry. Used by the range, level and strategy pushes and the uptrend list; the iPhone **Spot snapshot keeps to `coins`**. The ranking is fetched once an hour on the Mac (kept in `state.json`, reused if Binance fails) and on every run on GitHub. Default `false` |
 | `top_coins.total` | Coins checked in all, yours included, `1`-`300`, default `100`. If `coins` already has that many, nothing is added. A check of 100 coins takes about 1-2 minutes |
 | `top_coins.exclude` | Coins never added automatically, e.g. `["PEPEUSDT"]` (it does not remove a coin listed in `coins`) |
 | **alerts** | |
 | `alerts.range` | `true` (default): the RSI range push |
 | `alerts.level` | `true`: the RSI level push (default `false`) |
-| `alerts.divergence` | `true`: the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
 | `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `alerts.strategies` / `alerts.v1_scalping` | Strategy pushes (both default `false`). `strategies` is the master switch; `v1_scalping` (the sub-switch, shown on the website only while the master is on) picks the V1 Scalping push. The push is sent only when **both** are on. See [V1 Scalping](#v1-scalping-strategy) |
+| `alerts.strategies` / `alerts.v1_scalping` / `alerts.smc` | Strategy pushes (all default `false`). `strategies` is the master switch; `v1_scalping` and `smc` (the sub-switches, shown on the website only while the master is on) pick the V1 Scalping and the SMC push. A push is sent only when the master **and** its sub-switch are on. See [V1 Scalping](#v1-scalping-strategy) and [SMC](#smc-strategy) |
 | `alerts.fear_greed` | `true`: the Fear & Greed Index push at `fear_greed.times` (default `false`) |
 | `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 | **rsi** (shared by every alert) | |
@@ -132,10 +127,11 @@ Short version:
 | | The level push also needs: the leading RSI (`leading_rsi.interval`) above the coin's RSI (1h at 55.5 → 30m must be above 55.5), and an uptrend on `trend.interval` (price above the `trend.ema` EMA). The 1h trend is shown but not checked |
 | **leading_rsi** | |
 | `leading_rsi.interval` | Timeframe of the second, faster RSI shown next to the main RSI in every push (`30m` default, any interval listed under `rsi.interval`). Same RSI length as the coin |
-| **divergence** | |
-| `divergence.max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
 | **v1_scalping** | |
 | `v1_scalping.rsi_low` / `.rsi_high` | The 1h RSI band of the V1 Scalping strategy, both included. Default `50` / `55` (`rsi_low` must be below `rsi_high`) |
+| **smc** | |
+| `smc.rsi_low` / `.rsi_high` | The 1h RSI band of the SMC strategy, both included. Default `30` / `40` (`rsi_low` must be below `rsi_high`) |
+| `smc.min_drop_pct` | How far (in %) the SMC signal candle's low must be under the lowest low since the previous swing, default `0.3`. `0` = any amount (an equal low then counts too) |
 | **trend** | |
 | `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
@@ -145,36 +141,13 @@ Short version:
 | `fear_greed.start_date` | `"YYYY-MM-DD"`, the first day it sends; `every_days` counts from here. With `2` and `"2026-12-20"`: Dec 20, 22, 24 ... |
 | | The push shows today's index with its class (😱 Extreme Fear, 😟 Fear, 😐 Neutral, 🙂 Greed, 🤑 Extreme Greed) and yesterday's and last week's value. It is alternative.me's index (mostly Bitcoin, updated once a day), not CoinMarketCap's, so the two numbers differ |
 | **other** | |
-| `other.alerts_per_entry` | `3` (default): a coin is pushed on the first 3 checks while it stays in the range (or at the level, or in a divergence; each counted on its own), then it is quiet until it leaves and comes back, which starts a new 3. A failed push does not count. `0` = every check. Mac only: GitHub keeps no state, so there every check pushes |
+| `other.alerts_per_entry` | `3` (default): a coin is pushed on the first 3 checks while it stays in the range (or at the level; each counted on its own), then it is quiet until it leaves and comes back, which starts a new 3. A failed push does not count. `0` = every check. Mac only: GitHub keeps no state, so there every check pushes |
 | `other.alert_once_per_entry` | `false` (default): use `alerts_per_entry`. `true`: one push when it starts, then quiet until it ends and comes back |
 | `other.use_closed_candle` | `false` (default): live candle, matches what TradingView shows now. `true`: closed candles only |
 
 Booleans are `true` / `false` without quotes. A misspelled setting inside a section is reported as an error
 naming it (for example `trend.emma: unknown setting`). The old flat layout (`"interval": "1h"`,
 `"trend_ema": 200`, `"level_alert": true` ... at the top level) still loads.
-
-### Bullish divergence
-
-```
-🔀 Bullish divergence · 1 coin
-📊 Spot  ·  ⏱ 1h  ·  RSI length 18
-
-📉 SOLUSDT
-     RSI 34.20 │ 30m 28.40   💵 $120.50
-     1h 📉 │ 4h 📉 │ 7d -8.0%
-     RSI low 24.10 → 29.83
-     Price low $121.40 → $118.90
-     Swing low 7 candles ago
-```
-
-- A **swing low** is a candle whose RSI is lower than the 5 candles before it and the 5 closed candles after it.
-  The newest swing low is compared with the one before it: price lower, RSI higher = bullish divergence.
-- Because 5 candles must close after the low, **the push comes 5 candles after the bottom** (5 hours on 1h).
-  That is the same delay as TradingView's indicator.
-- It repeats every check for `divergence.max_age` candles, then stops. It stops sooner if any later candle
-  (the live one too) trades below the divergence low, because then that low was not the bottom.
-- Only closed candles form swing lows, whatever `other.use_closed_candle` says. The `RSI`, 💵, trend and 7d values are the current ones.
-- It uses the candles the range check already downloads, so it costs no extra Binance calls.
 
 ### V1 Scalping (strategy)
 
@@ -219,6 +192,51 @@ call per coin when your Trend timeframe is not 1d.
   `other.alerts_per_entry` pushes per coin while the signal holds. A READY coin that turns BUY gets a fresh set of pushes,
   so the BUY moment is never silent. **Pause** mutes it like the other pushes.
 
+### SMC (strategy)
+
+A coin is an **SMC signal** when all three hold:
+
+1. its **1h RSI is between 30 and 40** (`smc.rsi_low` / `rsi_high`, both included);
+2. its **latest 1h candle makes a real lower low** than the previous RSI swing low while the **RSI is higher** than it was
+   at that low: price down, RSI up, the picture you drew with the two blue lines (textbooks call this a *regular* bullish
+   divergence);
+3. on that very candle the **RSI is moving up** (higher than on the candle before).
+
+Those three make the coin **READY** (amber). It becomes a **BUY** (green) when a fourth, optional condition holds too: the
+**30m RSI is above the 1h RSI**. A READY coin stays on the list and in the push; it is just not a BUY yet.
+
+The previous swing low is the nearest one before the latest candle (an RSI lower than the 5 candles before and the 5 after
+it, found among candles that all came before the latest one, 5 to 60 candles back). "Real" means the new low is lower than every candle since that
+swing by at least `smc.min_drop_pct` (0.3 %), so an equal low a few cents under the last one is not a lower low. On the ZEC
+chart of 22 Dec this leaves exactly one signal, the candle you circled (18:00 UTC), and drops three look-alikes: two equal lows
+and one candle where the RSI was still falling. **SMC speaks on the low
+candle itself** instead of waiting for five more candles to confirm it: earlier, but nobody can know yet that this low is the
+bottom, so price can still fall. It judges the live candle, or the last closed one if you turn on
+`other.use_closed_candle` ("Closed candles only" in Settings).
+
+```
+✅ SMC · 1 BUY · 1 READY
+🎯 1h RSI 30-40
+📉 lower low, RSI higher and rising
+🟢 BUY = 30m RSI above 1h RSI
+
+✅ BUY  SOLUSDT   💵 $120.50
+     1h RSI 34.20 (was 24.10) │ 30m 36.0
+     Price low $121.40 → $118.90
+     Previous low 9 candles ago │ 7d -8.0%
+
+⏳ READY  ADAUSDT   💵 $0.82
+     1h RSI 31.10 (was 22.40) │ 30m 29.8
+     Price low $0.84 → $0.82
+     Previous low 12 candles ago │ 7d -3.1%
+```
+
+- **Website:** an **SMC** card on the **Strategies** tab lists those coins (BUY first, then the lowest RSI) with a green
+  BUY SIGNAL or amber READY badge, the 1h and 30m RSI, both RSI lows, both price lows, how far back the previous low was
+  and the 7-day gain, whether or not the push is on.
+- **Phone push:** turn on **Strategy pushes** in Settings, then **SMC** under it (off by default). One combined push per
+  check in the same Bark group as V1 Scalping, with the usual cap of `other.alerts_per_entry` pushes per coin.
+
 ### coin_overrides
 
 Change any of `interval`, `rsi_low`, `rsi_high`, `period` for specific coins; everything else uses the defaults.
@@ -246,10 +264,10 @@ notifications, server mode on and off, the password) is on the website, see [Web
 The first `./start.sh` asks in the terminal for a website password (once) and, on a MacBook, for your Mac password (once).
 
 - **One run does it all.** Each run (every `web.refresh_minutes`, 5 by default, set on the page) reads all coins in
-  parallel, then checks the range, level and divergence alerts and the trend list and Fear & Greed pushes on those same
+  parallel, then checks the range, level and strategy alerts and the trend list and Fear & Greed pushes on those same
   candles, saves `state.json`, and refreshes the table. A manual `python3 rsi_alert.py` waits for the website's run and
   never overlaps it (they share a lock), so you can never get a double alert.
-- **Pushes per coin are capped.** While a coin stays in range, at the level or in a divergence it is pushed on the first
+- **Pushes per coin are capped.** While a coin stays in range or at the level it is pushed on the first
   `other.alerts_per_entry` runs (3), then quiet until it leaves and comes back. Set `other.alert_once_per_entry` to
   `true` for just 1.
 
@@ -260,9 +278,8 @@ Tap a Shortcut (or say "Hey Siri, RSI") at any time and get the market mood and 
 ```
 📊 Spot snapshot · 31 coins (1/2)
 😱 Market is in Extreme Fear (13)
-🟢 = bullish divergence
 
-🟢 DEXEUSDT - $0.885
+DEXEUSDT - $0.885
 30m 40.39📉 │ 1h 39.24📈 │ 4h 50.55📉
 1h +0.6% │ 4h -0.7% │ 1d -2.5% │ 7d +1.6%
 
@@ -272,8 +289,6 @@ TRXUSDT - $0.2814
 ...                (lowest 1h RSI first)
 ```
 
-- 🟢 before a coin: a bullish divergence on 1h right now, the same rule as the divergence push (a possible buy
-  signal, not a guarantee). No 🟢 = none.
 - RSI and the 📈 / 📉 trend (price above / below EMA `trend.ema`) on 30m (`leading_rsi.interval`), the coin's own
   interval and `trend.interval`.
 - Price changes are Binance's rolling 1h / 4h / 24h / 7d figures (as in the Binance app); if that call fails they are
@@ -315,7 +330,7 @@ stopping the website does not stop the trigger.
 
 `./start.sh` starts it. It reads **every coin** (yours and the top coins) once per run and uses that one reading for
 two things: your phone alerts and the dashboard. The dashboard shows each coin's RSI on its timeframe, the 30m / 1h / 4h
-RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
+RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range or at the RSI level, and
 how many pushes have gone out for it. Each coin card has two small buttons beside its RSI: **open the coin's TradingView chart** (Binance, in a new tab) and **copy
 the link** (`https://www.tradingview.com/chart/?symbol=BINANCE:BTCUSDT`); the details card and the Strategies cards have them too.
 Every coin shows its **icon** wherever it appears (the cards, the Strategies page, the coin lines in Settings): the Mac downloads
@@ -488,7 +503,7 @@ Notes:
 - The Fear & Greed push follows `config.json` (`fear_greed.times`, `every_days`, `start_date`), no cron edit
   needed. Its hourly workflow does nothing on the other hours. If GitHub skips a run, that push is missed
   (nothing is saved between runs, so it can't catch up).
-- The RSI level and divergence pushes run inside the every-5-minutes RSI check, so they need no extra workflow. Every check pushes here while a coin matches (see below).
+- The RSI level push runs inside the every-5-minutes RSI check, so they need no extra workflow. Every check pushes here while a coin matches (see below).
 - The Mac website's refresh time (`web.refresh_minutes`) is for the Mac only. GitHub's shortest schedule is 5 minutes.
 - The crons run at :02 and :03 instead of :00 and :05 on purpose: GitHub delays or drops scheduled runs at the busy top-of-hour minutes. Changing a cron line and pushing re-registers the schedule.
 - The 🕒 time shown in each push is UTC when sent from GitHub.

@@ -80,8 +80,8 @@ def run_once_and_report(store: DashboardStore, stop: threading.Event, wake: thre
     print(f"cycle: {len(rows)} coins, {view['failed']} failed, took {view['tookS'] or 0:.0f} s, "
           f"Binance weight peak {engine.quota.peak} of {engine.quota.limit}")
     print(f"in alert range: {sum(1 for r in rows if r['inRange'])} | at level: "
-          f"{sum(1 for r in rows if r['level'] and r['level']['atLevel'])} | divergence: "
-          f"{sum(1 for r in rows if r['divergence'])} | uptrend: {sum(1 for r in rows if r['trend'] == 'up')}")
+          f"{sum(1 for r in rows if r['level'] and r['level']['atLevel'])} | SMC: "
+          f"{sum(1 for r in rows if r['strategies']['smc']['ok'])} | uptrend: {sum(1 for r in rows if r['trend'] == 'up')}")
     if dry:
         print(f"pushes that WOULD have been sent: {len(engine.last_pushes)}")
         for title, text in engine.last_pushes:

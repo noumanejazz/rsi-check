@@ -6,16 +6,13 @@ Guidance for Claude Code when working in this repository.
 
 A personal RSI alert tool for **Binance spot** crypto. Every run (every 5 min on GitHub Actions; every
 `web.refresh_minutes`, 1 to 60 min, on the Mac) it computes RSI for a list of coins and pushes
-up to four iPhone notifications (via Bark):
+up to three iPhone notifications (via Bark; the SMC strategy below is a fourth):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
 2. **RSI level** (optional, `alerts.level`): one push listing every coin whose RSI is within
    `rsi_level ± rsi_level_tolerance` AND whose 7-day gain is above `rsi_level.min_gain_7d` (strict) AND whose
    leading RSI (`leading_rsi.interval`, 30m) is above that RSI (strict) AND whose trend is up. Any unknown → skipped.
-3. **Bullish divergence** (optional, `alerts.divergence`): one push listing every coin whose newest RSI swing
-   low is higher than the previous one while the candle low is lower, like TradingView's built-in
-   "RSI Divergence Indicator" with default settings. Any trend (icon shown).
-4. **V1 Scalping strategy** (optional, `alerts.strategies` + `alerts.v1_scalping`): one push listing every coin that
+3. **V1 Scalping strategy** (optional, `alerts.strategies` + `alerts.v1_scalping`): one push listing every coin that
    follows all four V1 rules (below).
 
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
@@ -34,6 +31,22 @@ push count. The rule is always read on 30m / 1h / 1d, whatever
 the coin's own timeframe. The website's **Strategies** page lists the same coins (a green BUY SIGNAL or amber READY badge, RSIs, trends, 7d gain, the Heiken Ashi
 candle on 1h / 30m; BUY first), the push labels each coin BUY or READY the same way, with the push on or off on the page. A strategy list (`strategies_payload()`) means a V2 is one more rule function + entry.
 
+Optional **SMC** strategy (`alerts.smc` sub-switch under the same master `alerts.strategies`): a coin is a signal when its 1h RSI is inside
+`smc.rsi_low..rsi_high` (30..40, inclusive) AND its latest 1h candle makes a lower low than the previous RSI swing low while its RSI is higher than at
+that swing (price down, RSI up = what the owner draws on TradingView and calls "hidden bullish"; it is a *regular* bullish divergence). The swing is
+`_is_rsi_swing_low` (RSI lower than the 5 candles before and the 5 after, 5..60 back, `SWING_*` constants; the separate confirmed-divergence alert that
+used this definition was REMOVED at the owner's request, SMC replaces it). It judges the LATEST candle, so it fires on the low itself instead of 5 candles
+after it (early, cannot know the bottom). The latest candle must be a REAL new low (lower than every candle since the swing by at least
+`smc.min_drop_pct` = 0.3 %: equal lows are not lower lows) AND the RSI must be rising on it (above the previous candle's RSI): the owner's ZEC example (22 Dec 2026,
+only the 18:00 UTC candle is a signal) needed both, three look-alikes were two equal lows and one candle with the RSI still falling; a test pins it on real
+candles (`smc_fixture_zec.py`). Hour times in the owner's TradingView are UTC (Pakistan time is +5 h). It follows `use_closed_candle`
+(the owner chose that over "always closed"). `smc_read()` is the one rule (pure, on the 1h candles), `smc_status()` reads those candles through the
+cache for the website, `run_check` calls `smc_read` with the coin's own candles when they are 1h, else `candles_on(w, "1h")`; push `build_smc_message()`
+in the `rsi-strategy` group; state key `strategy:smc:<watch.key>:<low>-<high>`; the Strategies page has an SMC card (`smc_strategy()` in `dashboard.py`).
+Those conditions make a coin READY (amber); an optional fourth makes it a BUY (green): the 30m RSI strictly above the 1h RSI (owner's words: "if that is also
+green that means buy else ready"). READY stays on the page and in the push; BUY coins sort first; the state entry has `status` and a READY turning BUY is a
+new entry with its own push count (same as V1). No trend filter (the owner did not ask for one).
+
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
 (`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
 `fear_greed.times` (Pakistan time, `PKT` = fixed UTC+5) on send days: day offset from `fear_greed.start_date`
@@ -41,11 +54,11 @@ divisible by `fear_greed.every_days` (1..7), so no state is needed for the day r
 
 Optional **iPhone trigger** (macOS launchd deployment only): an iPhone Shortcut sends `notify` to a secret ntfy.sh topic
 (`NTFY_TRIGGER_TOPIC` in `.env`) and the Mac answers with a **Spot snapshot**: Fear & Greed on top, then per coin
-🟢 (only with a regular bullish divergence on its own interval, owner's choice: not hidden divergence) + symbol + price,
+symbol + price (the 🟢 bullish-divergence marker was removed with the divergence feature),
 RSI + trend on 30m / 1h / 4h, and 1h / 4h / 1d / 7d price change. Owner's choices: the Mac does it, **not GitHub Actions**.
 
 **The website is the main program** (macOS; the owner runs only `./start.sh` and `./stop.sh`, everything else is on the website). One run, inside the website process, reads every coin in parallel
-and uses that one reading for BOTH the phone alerts (range / level / divergence, trend list, Fear & Greed, `state.json`) and the
+and uses that one reading for BOTH the phone alerts (range / level / strategies, trend list, Fear & Greed, `state.json`) and the
 dashboard (RSI, 30m/1h/4h trend, price changes, alert status, pushes sent), so they can never disagree. It also has a
 settings page, a switch that mutes every push, and the Server page that switches lid-closed server mode. Owner's choices:
 the audience is the owner alone (one password, no accounts), reached through a free Cloudflare quick tunnel (random address
@@ -72,7 +85,7 @@ TradingView's RSI and EMA exactly (same length, source = close, chart timeframe)
   pushes only appear when the app is open. Keep those notifiers but leave them off.
 - **Never commit secrets.** `.env` is gitignored. On GitHub the Bark key is the `BARK_KEY` repository
   secret, read from the environment by `load_env()`.
-- **One combined message per alert type per run** (range, level, divergence), never one push per coin.
+- **One combined message per alert type per run** (range, level, V1 Scalping, SMC), never one push per coin.
 - RSI must stay **Wilder RSI** (RMA seeded by SMA) and EMA must stay **SMA-seeded**, matching
   TradingView's `ta.rsi` / `ta.ema`. Tests pin both against independent references.
 
@@ -99,7 +112,7 @@ Facts that shape the code:
   rather than the in-process `due_trend_slot()` logic (which needs `state.json` and is macOS-only).
 - `--no-daily` skips both scheduled pushes (trend list and Fear & Greed). Without it, a stateless GitHub run
   would send the Fear & Greed push on every run after its time.
-- The RSI level and divergence alerts need no workflow of their own: they run inside `rsi.yml`'s `run_check()`.
+- The RSI level alert needs no workflow of its own: they run inside `rsi.yml`'s `run_check()`.
 - The 🕒 time in each push comes from `datetime.now()`, which is UTC on a GitHub runner.
 - GitHub may start scheduled runs 5 to 15 minutes late. 5 minutes is the minimum cron interval.
 - Scheduled workflows pause after 60 days without a commit on a public repo.
@@ -168,7 +181,7 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
   price changes from the candles (`change_minutes`) and uses the ticker only when `fetch_changes` is passed; and
   `ProcessType: Background` in the LaunchAgent made a run 1.7x slower (16 s instead of 10 s), so `start.sh` sets none. The
-  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`),
+  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `v1_scalping_read`, `smc_status`),
   and `EngineAlertTests` pins that the coins pushed to the phone are exactly the coins the page marks in range, with the
   same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
@@ -243,8 +256,9 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (217 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (151 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (232 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (158 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `smc_fixture_zec.py` | 200 real ZECUSDT 1h candles (closes and lows, 14 to 22 Dec 2026) for the SMC regression test; plain numbers, no code |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -272,7 +286,7 @@ Top to bottom:
    week_ago). `parse_klines()` returns `Closes`, a `list` of close prices that also carries `.lows`
    and `.forming` (last candle still open). It drops the forming candle when `use_closed_candle`.
    `fetch_closes()` (endpoint fallback list per market, 1000 candles). Fake fetches in tests may return a
-   plain list; the divergence code then uses the closes as lows. Top coins: `fetch_top_coins()` = `exchangeInfo`
+   plain list; the SMC code then uses the closes as lows. Top coins: `fetch_top_coins()` = `exchangeInfo`
    (`permissions=SPOT&symbolStatus=TRADING`, weight 20, 6 MB plain so `_binance_json()` asks for gzip) + `ticker/24hr`
    (`type=MINI`, weight 80); `parse_top_coins()` keeps TRADING `<A-Z0-9>USDT` pairs, drops bases containing `USD`,
    `NOT_CRYPTO_BASES` and tokenized stocks (base ends in `B` AND `STOCK_TOKEN_GROUP` `TRD_GRP_261` in `permissionSets`:
@@ -289,15 +303,10 @@ Top to bottom:
    days)` (from the coin's own closes, `None` above 1d or too little history),
    `get_rsi()` (RSI on the watch's interval/period, `None` on failure; used by the daily list and, on
    `leading_rsi_interval`, for the leading RSI).
-   `bullish_divergence()`: TradingView "RSI Divergence Indicator" rules (`DIV_PIVOT_LEFT/RIGHT` 5,
-   `DIV_RANGE_MIN/MAX` 5..60 for `barssince(plFound[1])`), swing lows on closed candles only, reported for
-   `divergence_max_age` candles after confirmation, dropped when any later candle (forming one too) has a
-   lower low. A test ports the Pine logic bar by bar and compares on random walks. `divergence_of()`
-   wraps it for a `Closes` (no extra klines call).
 5. **Notify**: `Notifier.from_settings()` validates credentials per enabled channel;
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only; `group` from
-   `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`, `rsi-divergence`,
+   `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`,
    `rsi-strategy`, `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-web`, `rsi-test`; iOS stacks notifications per group),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`; for Bark by `_chunk_blocks()`
@@ -308,16 +317,15 @@ Top to bottom:
    `RSI x │ 30m y   💵 price`, then `1h 📉 │ 4h 📈 │ 7d +a%`; parts set to `None` in the `Context` are left out,
    a failed leading-RSI fetch shows `30m n/a`, an unknown trend `❔`). `build_message()` groups coins by (market, interval, range, period), shows the shared
    header once, lowest RSI first, blank line between coins. `build_level_message()` is the same shape for
-   the level alert (all coins are 📈). `build_divergence_message()` adds the RSI-low and price-low lines and
-   "Swing low N candles ago". `build_trend_message()` for the trend list: one
+   the level alert (all coins are 📈). `build_trend_message()` for the trend list: one
    `📈 SYM   RSI nn.nn` line per uptrend coin, lowest RSI first, `RSI n/a` last. `build_fear_greed_message()`: title `😱 Fear & Greed 13 · Extreme Fear` (icon from alternative.me's class),
    `Yesterday n │ Last week n`. `build_battery_message()` for the
    Mac battery alert (`🪫 Mac battery N%`). `build_snapshot_message()` for the on-demand snapshot: title
-   `📊 Spot snapshot · N coins`, a header block `😟 Market is in Fear (25)` (+ `🟢 = bullish divergence` when any coin has
-   one), then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `🟢 SYM - $price`,
+   `📊 Spot snapshot · N coins`, a header block `😟 Market is in Fear (25)`,
+   then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `SYM - $price`,
    `30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉`, `1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%` (`_fmt_change`: no decimals from 10 %).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
-   `inside: false`), then the level push, then the divergence push, then the V1 Scalping push
+   `inside: false`), then the level push, then the V1 Scalping push, then the SMC push
    (V1: `v1_scalping_check()` takes lazy fetchers and returns None or why not, cheapest rule first: 1h RSI band, 1h trend, 30m RSI above,
    1d trend; the website calls the same function through `v1_scalping_read(settings, frames)`; `run_check`'s `candles_on()` reads each interval
    once per coin and derives RSI and trend from it; `V1_INTERVALS` = 30m / 1h / 1d; `snapshot_intervals()` / `snapshot_frames()` take `extra=` so only
@@ -329,7 +337,7 @@ Top to bottom:
    `level_skip_reason()` (module level, shared with the website; `run_check`'s `level_skip` passes it lazy fetchers) checks
    the level rules cheapest first (7d, then leading RSI, then 4h trend) and says which one failed; the level RSI is the range alert's RSI, so no extra klines call; level state keys are
    `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"; every range,
-   level and divergence state entry also has `alerts`, the pushes sent since the condition began: `alert_due()` sends
+   level, V1 and SMC state entry also has `alerts`, the pushes sent since the condition began: `alert_due()` sends
    while it is below `max_alerts_per_entry`, `condition_state()` resets it to 0 when the condition ends, `_unmark_alert()`
    takes a failed push back, and an entry without it that is `inside` counts as 1 (`alerts_sent()`)), `collect_uptrend()` (returns `(symbol, rsi)` pairs; one extra klines call per
    uptrend coin for the RSI, a failed RSI does not count as a failed coin), `due_trend_slot()` (returns the
@@ -338,7 +346,7 @@ Top to bottom:
    `fear_greed_day()`, `fear_greed_due_this_hour()` (GitHub, stateless), `due_fear_greed_slot()` (Mac, state key
    `__fear_greed__`, shares `_due_slot()` with the trend list), `send_fear_greed()`. Snapshot: `collect_snapshot()`
    (`snapshot_frames()` per coin, shared with the website: one klines call per `snapshot_intervals()` = {`leading_rsi_interval`, own, `trend_interval`} per unique coin, each
-   giving RSI + trend; price, `divergence_of()` and the fallback `change_minutes()` from the own-interval candles; the
+   giving RSI + trend; price and the fallback `change_minutes()` from the own-interval candles; the
    changes come from `fetch_rolling_changes()`: Binance `/api/v3/ticker?symbols=[...]&windowSize=1h|4h|1d|7d&type=MINI`,
    one call per window per batch of at most `TICKER_MAX_SYMBOLS` = 100 spot coins, Binance's limit (one bad symbol fails its whole batch, whose coins then use candles); a coin fails only
    when every RSI is missing), `send_snapshot()` (also fetches Fear & Greed, left out on failure; sends even when every
@@ -373,12 +381,12 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 
 Front-end (`static/js/`, plain ES modules, no build step): `tradingview.js` (`chartLinks()`: an "open in TradingView" link (new tab, `rel="noopener noreferrer"`) and a "copy link" button for a coin, `https://www.tradingview.com/chart/?symbol=BINANCE:<SYMBOL>` (`.P` for a futures pair); on the small cards beside the RSI, as labelled buttons on the details card, on the Strategies cards; the page passes `copyLink` from `copyChartLink(toast, ...)`), `coin-icon.js` (`coinIcon(symbol, size)`: a round badge, letters on a colour from the coin's name, with the real icon from `/api/coin-icon` on top once it loads; remembers which loaded / failed because the cards are rebuilt on every refresh; used by the coin cards, the Strategies cards and the Settings coin lines), `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, the pause and log out icon buttons), `icons.js` (inline-SVG line icons: bell / crossed bell for the pause button, log out; no icon font), `fear-greed.js` (the Fear & Greed meter in the top bar, right of the logo, on every page: number, name, a 0..100 bar in 5 bands whose edges are `fearClass()`'s, lit band + marker; hidden until there is data), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
 `views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, the RSI zone bar, status line, search / sort, the grid) +
-`coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: purple divergence over orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
+`coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
 search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` + `settings-fields.js` +
 `settings-coins.js`, `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
-range, orange = at the RSI level, purple = bullish divergence. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
+range, orange = at the RSI level. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
 use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.
 The Fear & Greed meter is the one older exception: it keeps its red (fear) to green (greed) scale, and its words repeat it. A view exports
 `{ id, label, mount(root, ctx) -> { update?(dashboard), destroy?() } }`.
@@ -408,7 +416,7 @@ commented in `config.json`.
 |---|---|---|
 | `coins` | `coins` | symbol strings, case-insensitive, duplicates ignored |
 | `top_coins.enabled` / `.total` / `.exclude` | `top_coins_enabled` (default false) / `top_coins_total` (1..300, default 100) / `top_coins_exclude` (symbols) | add the most traded Binance spot USDT pairs after `coins` up to `total`; needs `rsi.market` spot; owner's choice: ranked by Binance 24h quote volume (not market cap), USDT pairs only, snapshot keeps to `coins` |
-| `alerts.range` / `.level` / `.divergence` / `.daily_trend_list` | `range_alert` (default true) / `level_alert` / `divergence_alert` / `daily_trend_alert` (default false) | on/off per push |
+| `alerts.range` / `.level` / `.daily_trend_list` | `range_alert` (default true) / `level_alert` / `daily_trend_alert` (default false) | on/off per push (`alerts.divergence` and the `divergence` section were removed; an old file that still has them loads, they are ignored: `REMOVED_SETTINGS`) |
 | `alerts.notify` | `notify` | `bark`, `ntfy`, `telegram`, `macos` booleans; at least one true |
 | `rsi.market` / `.interval` / `.period` | `market` / `interval` / `period` | defaults for every coin (`spot`, RSI length) |
 | `rsi_range.rsi_low` / `.rsi_high` | `rsi_low` / `rsi_high` | inclusive range |
@@ -416,12 +424,14 @@ commented in `config.json`.
 | `rsi_level.level` / `.tolerance` | `rsi_level` (0..100) / `rsi_level_tolerance` (>0, <=10, default 0.5) | inclusive band, coin's own interval/period, uptrend only |
 | `rsi_level.min_gain_7d` | `rsi_level_min_gain_7d` (-100..1000, default 10) | level push needs 7-day change strictly above this |
 | `leading_rsi.interval` | `leading_rsi_interval` (default `30m`) | second RSI in every push; level push needs it strictly above the coin's RSI |
-| `divergence.max_age` | `divergence_max_age` | whole candles 1..60, default 5 |
 | `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; `trend_ema` on the coin's own candles also gives the push's 1h trend |
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
 | `alerts.fear_greed` | `fear_greed_alert` (default false) | Fear & Greed push on/off |
 | `alerts.strategies` / `alerts.v1_scalping` | `strategies_alert` / `v1_scalping_alert` (default false) | master switch / V1 Scalping sub-switch; `Settings.v1_scalping_push` needs both; the website shows the sub-switch (`Field.parent`) only while the master is on |
 | `v1_scalping.rsi_low` / `.rsi_high` | `v1_scalping_rsi_low` / `v1_scalping_rsi_high` (0..100, low < high, default 50 / 55) | the 1h RSI band, inclusive |
+| `alerts.smc` | `smc_alert` (default false) | the SMC sub-switch; `Settings.smc_push` needs `alerts.strategies` too |
+| `smc.rsi_low` / `.rsi_high` | `smc_rsi_low` / `smc_rsi_high` (0..100, low < high, default 30 / 40) | the SMC 1h RSI band, inclusive |
+| `smc.min_drop_pct` | `smc_min_drop_pct` (0..10, default 0.3) | % the SMC signal candle's low must undercut the lowest low since the previous swing |
 | `alerts.paused` | `notifications_paused` (default false) | mute every scheduled push; set by the website's switch (see Pause) |
 | `web.port` / `web.refresh_minutes` | `web_port` (1024..65535, default 8765) / `web_refresh_minutes` (1..60, default 5) | the website's loopback port and how often it recomputes its table; `web.port` is not editable on the website |
 | `fear_greed.times` / `.every_days` / `.start_date` | `fear_greed_times` (default `["23:00"]`, PKT) / `fear_greed_every_days` (1..7, default 1) / `fear_greed_start_date` (`YYYY-MM-DD`, default 2026-01-01) | send days = start_date + k * every_days |

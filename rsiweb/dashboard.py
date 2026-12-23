@@ -33,7 +33,7 @@ def _frame(frames: Sequence[ra.Frame], interval: str) -> Tuple[Optional[float], 
 def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
                 fetch: Callable[[ra.Watch, bool], List[float]], sleep: Callable[[float], None],
                 changes: Dict[str, Dict[str, float]], now: float) -> Optional[Dict[str, Any]]:
-    """One coin's row, from the same RSI, trend, level and divergence code the alerts use.
+    """One coin's row, from the same RSI, trend and level code the alerts use.
     `source` is "coin" (in config), "override" (has coin_overrides) or "top" (auto-added).
     None when no RSI could be computed at all (the coin then keeps its previous row)."""
     # The strategies read 30m / 1h / 1d whatever the coin's own timeframe is, so those are read too; the coin card
@@ -57,11 +57,6 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
                                           lambda: lead, lambda: trend)
         level = {"atLevel": at, "ok": at and reason is None, "reason": reason}
 
-    div = ra.divergence_of(candles, watch, settings) if candles else None
-    divergence = None if div is None else {
-        "prevRsi": div.prev_rsi, "rsi": div.rsi, "prevLow": div.prev_low, "low": div.low,
-        "candlesAgo": div.candles_ago}
-
     v1 = ra.v1_scalping_read(settings, frames)
     strategies = {ra.V1_SCALPING: {
         "ok": v1.ok, "reason": v1.reason, "rsi1h": v1.rsi_1h, "rsi30m": v1.rsi_30m,
@@ -69,6 +64,11 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "gain7d": ra.change_pct(candles, watch.interval, 7) if candles else None}}   # shown beside a signal, never a rule
     sha = ra.sha_status(watch, settings, fetch) if v1.ok else {}   # the Heiken Ashi status, only for a coin on the list
     strategies[ra.V1_SCALPING].update({"ha1h": sha.get(ra.V1_MAIN), "ha30m": sha.get(ra.V1_FAST)})
+    smc, smc_gain = ra.smc_status(watch, settings, fetch)   # SMC reads the coin's 1h candles (in the cycle's cache already)
+    rsi_30m = _frame(frames, ra.V1_FAST)[0]
+    strategies[ra.SMC] = {"ok": smc.ok, "reason": smc.reason, "rsi1h": smc.rsi, "rsi30m": rsi_30m, "prevRsi": smc.prev_rsi,
+                          "prevLow": smc.prev_low, "low": smc.low, "prevAgo": smc.prev_ago, "gain7d": smc_gain,
+                          "buy": bool(smc.ok and rsi_30m is not None and smc.rsi is not None and rsi_30m > smc.rsi)}
 
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
@@ -88,7 +88,6 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "changes": moves,
         "inRange": in_range,
         "level": level,
-        "divergence": divergence,
         "updatedAt": now,
     }
 
@@ -210,6 +209,7 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
     ema = settings.trend_ema
     return [{
         "id": ra.V1_SCALPING, "name": "V1 Scalping",
+
         "rules": [f"{ra.V1_MAIN} trend is up (price above EMA {ema})",
                   f"{ra.V1_HIGHER} trend is up (price above EMA {ema})",
                   f"{ra.V1_MAIN} RSI is between {settings.v1_scalping_rsi_low:g} and {settings.v1_scalping_rsi_high:g}",
@@ -220,7 +220,36 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
                  "on": settings.v1_scalping_push},
         "limit": settings.max_alerts_per_entry,
         "coins": coins,
-    }]
+    }, smc_strategy(rows, settings)]
+
+
+def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
+    """The SMC entry of the Strategies page: the coins whose 1h RSI is in the band and whose latest 1h candle makes a real lower low
+    than the previous swing low while the RSI is higher than it was there and rising (READY), BUY ones (the 30m RSI above the 1h RSI
+    too) first, then the lowest 1h RSI."""
+    coins = []
+    for row in rows:
+        smc = (row.get("strategies") or {}).get(ra.SMC) or {}
+        if smc.get("ok"):
+            coins.append({"symbol": row["symbol"], "price": row.get("price"), "rsi1h": smc.get("rsi1h"),
+                          "rsi30m": smc.get("rsi30m"), "status": "buy" if smc.get("buy") else "ready",
+                          "prevRsi": smc.get("prevRsi"), "prevLow": smc.get("prevLow"), "low": smc.get("low"),
+                          "prevAgo": smc.get("prevAgo"), "gain7d": smc.get("gain7d"),
+                          "pushes": (row.get("alerts") or {}).get("smc", 0), "updatedAt": row.get("updatedAt")})
+    coins.sort(key=lambda c: (c["status"] != "buy", c["rsi1h"] is None, c["rsi1h"] or 0, c["symbol"]))   # BUY first
+    return {
+        "id": ra.SMC, "name": "SMC",
+        "rules": [f"{ra.SMC_INTERVAL} RSI is between {settings.smc_rsi_low:g} and {settings.smc_rsi_high:g}",
+                  f"Price makes a real lower low (at least {settings.smc_min_drop_pct:g}% under the lowest low since the previous swing low)",
+                  "RSI is higher than at that previous low, and rising on this candle",
+                  f"{ra.V1_FAST} RSI is above the {ra.SMC_INTERVAL} RSI (for BUY)"],
+        "note": ("A coin that follows rules 1 to 3 is READY. When rule 4 holds too it is a BUY. A signal shows on the candle "
+                 "that makes the lower low, not 5 candles later, so it is early: price can still fall further. "
+                 "It follows your \"closed candles only\" setting."),
+        "push": {"strategies": settings.strategies_enabled, "strategy": settings.smc_enabled, "on": settings.smc_push},
+        "limit": settings.max_alerts_per_entry,
+        "coins": coins,
+    }
 
 
 def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optional[ra.Settings],
@@ -238,8 +267,8 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
             row["alerts"] = {
                 "range": ra.alerts_sent(data.get(watch.key, {})),
                 "level": ra.alerts_sent(data.get(ra.level_state_key(watch, settings), {})),
-                "divergence": ra.alerts_sent(data.get(ra.divergence_state_key(watch), {})),
-                "v1Scalping": ra.alerts_sent(data.get(ra.v1_scalping_state_key(watch, settings), {}))}
+                "v1Scalping": ra.alerts_sent(data.get(ra.v1_scalping_state_key(watch, settings), {})),
+                "smc": ra.alerts_sent(data.get(ra.smc_state_key(watch, settings), {}))}
         rows.append(row)
     last = state.last_check()
     meta: Dict[str, Any] = {
@@ -253,7 +282,7 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
     if settings is not None:
         meta.update({"paused": settings.paused, "refreshMinutes": settings.web_refresh_minutes,
                      "alertLimit": settings.max_alerts_per_entry, "rangeAlert": settings.range_enabled,
-                     "levelAlert": settings.level_enabled, "divergenceAlert": settings.divergence_enabled,
+                     "levelAlert": settings.level_enabled,
                      "level": settings.rsi_level, "tolerance": settings.rsi_level_tolerance,
                      "trendInterval": settings.trend_interval, "trendEma": settings.trend_ema,
                      "leadingInterval": settings.leading_rsi_interval})

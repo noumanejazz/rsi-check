@@ -18,7 +18,6 @@ const FILTERS = [
     sub: (m) => (m.levelAlert === false ? 'level alert is off' : `RSI ${m.level} ± ${m.tolerance}`),
     test: (r) => !!(r.level && r.level.atLevel),
   },
-  { id: 'div', label: 'Bullish divergence', accent: 'signal', sub: () => 'lower low, higher RSI low', test: (r) => !!r.divergence },
   { id: 'up', label: 'Uptrend', accent: 'up', sub: (m) => `price above EMA ${m.trendEma || 200} on ${m.trendInterval || '4h'}`, test: (r) => r.trend === 'up' },
 ];
 

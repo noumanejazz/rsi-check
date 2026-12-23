@@ -35,17 +35,52 @@ function cell(label, ...value) {
   return h('div', { class: 's-cell' }, h('span', { class: 'tf' }, label), ...value);
 }
 
-function coinCard(coin, strategy, copySymbol, copyLink) {
-  const gain = change(coin.gain7d);
+function head(coin, copySymbol) {
+  return h('header', { class: 'cc-head' },
+    h('h3', { class: 'cc-name' }, coinIcon(coin.symbol, 26), h('button', {
+      class: 'cc-copy', type: 'button', title: `Click to copy ${coin.symbol}`, 'aria-label': `Copy ${coin.symbol}`,
+      onclick: () => copySymbol(coin.symbol),
+    }, coin.symbol.replace(/USDT$/, ''))),
+    h('div', { class: 'cc-price num', title: 'Last price' }, price(coin.price)));
+}
+
+function pushes(coin, strategy) {
   const limit = strategy.limit ? String(strategy.limit) : '∞';
+  return coin.pushes > 0 ? h('p', { class: 'muted s-pushes', title: 'Pushes already sent to your phone for this coin while the signal holds' },
+    `Pushes sent: ${coin.pushes}/${limit}`) : null;
+}
+
+function gainCell(value) {
+  const gain = change(value);
+  return cell('7d gain', h('b', { class: `num ${gain.cls}` }, gain.arrow ? `${gain.arrow} ${gain.text}` : gain.text));
+}
+
+// SMC: the 1h RSI is in its band and the latest 1h candle made a real lower low while the RSI is higher than at the previous low
+// and rising. READY on those; a green BUY SIGNAL when the 30m RSI is above the 1h RSI as well.
+function smcCard(coin, strategy, copySymbol, copyLink) {
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
-    h('header', { class: 'cc-head' },
-      h('h3', { class: 'cc-name' }, coinIcon(coin.symbol, 26), h('button', {
-        class: 'cc-copy', type: 'button', title: `Click to copy ${coin.symbol}`, 'aria-label': `Copy ${coin.symbol}`,
-        onclick: () => copySymbol(coin.symbol),
-      }, coin.symbol.replace(/USDT$/, ''))),
-      h('div', { class: 'cc-price num', title: 'Last price' }, price(coin.price))),
+    head(coin, copySymbol),
+    h('div', { class: 's-top' },
+      buy
+        ? h('span', { class: 'status-badge buy-badge', title: 'Lower low with a rising RSI, and the 30m RSI is above the 1h RSI' }, '✅ BUY SIGNAL')
+        : h('span', { class: 'status-badge ready-badge', title: 'Lower low with a rising RSI; the 30m RSI is not above the 1h RSI yet' }, '⏳ READY'),
+      chartLinks(coin.symbol, 'spot', copyLink)),
+    h('div', { class: 's-cells' },
+      cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
+      cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
+      cell('Previous low', h('b', null, `${coin.prevAgo} candles ago`)),
+      cell('RSI low', h('b', { class: 'num', title: 'RSI at the previous low, then now' }, `${rsi(coin.prevRsi, 1)} → ${rsi(coin.rsi1h, 1)}`)),
+      cell('Price low', h('b', { class: 'num', title: 'Candle low at the previous low, then now' }, `${price(coin.prevLow)} → ${price(coin.low)}`)),
+      gainCell(coin.gain7d)),
+    pushes(coin, strategy));
+}
+
+function coinCard(coin, strategy, copySymbol, copyLink) {
+  if (strategy.id === 'smc') return smcCard(coin, strategy, copySymbol, copyLink);
+  const buy = coin.status === 'buy';
+  return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
+    head(coin, copySymbol),
     h('div', { class: 's-top' },
       buy
         ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
@@ -56,10 +91,9 @@ function coinCard(coin, strategy, copySymbol, copyLink) {
       cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
       cell('1h trend', trendText(coin.trend1h)),
       cell('1d trend', trendText(coin.trend1d)),
-      cell('7d gain', h('b', { class: `num ${gain.cls}` }, gain.arrow ? `${gain.arrow} ${gain.text}` : gain.text))),
+      gainCell(coin.gain7d)),
     haBlock(coin),
-    coin.pushes > 0 ? h('p', { class: 'muted s-pushes', title: 'Pushes already sent to your phone for this coin while the signal holds' },
-      `Pushes sent: ${coin.pushes}/${limit}`) : null);
+    pushes(coin, strategy));
 }
 
 export const strategiesView = {
@@ -68,7 +102,7 @@ export const strategiesView = {
   mount(root, ctx) {
     const body = h('div');
     root.append(
-      h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow its rules right now: READY when the main rules hold, a green BUY SIGNAL when every condition does. Turn on its phone push in Settings.'),
+      h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow its rules right now. V1 Scalping shows READY when its main rules hold and a green BUY SIGNAL when every condition does; SMC shows READY on the candle that makes the lower low and a green BUY SIGNAL when the 30m RSI is above the 1h RSI too. Turn on a strategy\'s phone push in Settings.'),
       body);
 
     const copyLink = (symbol, url) => copyChartLink(ctx.toast, symbol, url);
@@ -82,7 +116,7 @@ export const strategiesView = {
       const state = pushState(strategy, meta);
       const n = strategy.coins.length;
       const buys = strategy.coins.filter((c) => c.status === 'buy').length;
-      const tally = n ? ` (${buys} buy, ${n - buys} ready)` : '';
+      const tally = n && strategy.coins[0].status !== undefined ? ` (${buys} buy, ${n - buys} ready)` : '';
       const age = meta.updatedAt == null ? null : meta.now - meta.updatedAt;
       const empty = data.rows.length
         ? `No coin follows ${strategy.name} right now. The list is checked every time the table refreshes${meta.refreshMinutes ? ` (every ${meta.refreshMinutes} min)` : ''}.`

@@ -27,7 +27,6 @@
   "alerts": {
     "range": true,             // RSI range push (settings in rsi_range)
     "level": false,             // RSI level push, uptrend coins only (settings in rsi_level)
-    "divergence": true,        // bullish divergence push (settings in divergence)
     "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
     "fear_greed": true,        // crypto Fear & Greed Index push (settings in fear_greed)
     // Strategy pushes: one push listing the coins that follow a strategy. "strategies" is the master switch, the
@@ -35,6 +34,7 @@
     // lists the coins either way.
     "strategies": false,
     "v1_scalping": false,      // V1 Scalping (settings in v1_scalping)
+    "smc": false,              // SMC (settings in smc)
     // Channels. Bark is the only one that works reliably in Pakistan.
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false },
     // true = mute everything: coins are still checked (and shown on the website) but no push is sent,
@@ -76,13 +76,6 @@
     "interval": "30m"
   },
 
-  // ─── Bullish divergence ─────────────────────────────────────────────────
-  // Price makes a lower low while RSI makes a higher low (TradingView's
-  // "RSI Divergence Indicator" rules). Arrives 5 candles after the low.
-  "divergence": {
-    "max_age": 1               // candles it keeps alerting after it is confirmed
-  },
-
   // ─── V1 Scalping (strategy) ─────────────────────────────────────────────
   // A BUY signal when ALL of these hold: the 1h trend is up AND the 1d trend is up (price above the EMA of
   // trend.ema, the same length for both) AND the 1h RSI is between rsi_low and rsi_high (both included)
@@ -93,6 +86,20 @@
   "v1_scalping": {
     "rsi_low": 50,
     "rsi_high": 55
+  },
+
+  // ─── SMC (strategy) ─────────────────────────────────────────────────────
+  // A signal when the coin's 1h RSI is between rsi_low and rsi_high (both included) AND its latest 1h candle makes a
+  // LOWER low than the previous RSI swing low while the RSI is HIGHER than it was at that low (price down, RSI up: a
+  // bullish divergence). It speaks on the low candle itself, not 5 candles after it, so it is early and cannot know the low
+  // is the bottom. Two more conditions keep it to the one clear candle: the new low must be a REAL
+  // lower low (min_drop_pct below the lowest low since the previous swing, so an equal low does not count) and the RSI must
+  // be moving up on that very candle (higher than on the candle before). Those make the coin READY; it is a BUY when the
+  // 30m RSI is also above the 1h RSI (no setting for that). Follows other.use_closed_candle (false = live candle).
+  "smc": {
+    "rsi_low": 27,             // widened from the 30 default
+    "rsi_high": 42,            // widened from the 40 default
+    "min_drop_pct": 0.3        // % the new low must undercut the lowest low since the previous swing (0 = any amount)
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────
@@ -125,7 +132,7 @@
 
   // ─── Other ──────────────────────────────────────────────────────────────
   "other": {
-    "alerts_per_entry": 2,          // pushes per coin while it stays in range / at level / in a divergence,
+    "alerts_per_entry": 2,          // pushes per coin while it stays in range / at level / in a strategy signal,
                                     // then quiet until it leaves and comes back. 0 = every run (Mac only:
                                     // GitHub keeps no state, so there it pushes every run anyway)
     "alert_once_per_entry": false,  // true = only 1 push per entry (overrides alerts_per_entry)

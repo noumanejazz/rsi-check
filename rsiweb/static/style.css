@@ -20,9 +20,6 @@
   --level: #9a4505;          /* RSI at the level */
   --level-bg: #fdeadb;
   --level-fill: #fbd9bd;
-  --signal: #7c3aed;         /* bullish divergence */
-  --signal-bg: #efe7fd;
-  --signal-fill: #e1d4fb;
   /* RSI zones: one teal hue, fainter at low RSI and stronger at high RSI (green / red stay for price direction) */
   --z0: #99f6e4; --z1: #5eead4; --z2: #2dd4bf; --z3: #14b8a6; --z4: #0d9488; --z5: #0f766e; --z6: #115e59;
   --radius: 12px;
@@ -51,9 +48,6 @@
     --level: #fb923c;
     --level-bg: #33200f;
     --level-fill: #4d2e12;
-    --signal: #a78bfa;
-    --signal-bg: #251b40;
-    --signal-fill: #3a2a66;
     --z0: #134e4a; --z1: #115e59; --z2: #0f766e; --z3: #0d9488; --z4: #14b8a6; --z5: #2dd4bf; --z6: #5eead4;
   }
 }

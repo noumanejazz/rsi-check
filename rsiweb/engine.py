@@ -3,7 +3,7 @@
 Every `web.refresh_minutes` the Engine does one cycle:
   1. reads the settings (config.json + config.web.json) and the top-coin ranking
   2. reads every coin's candles IN PARALLEL into one CandleCache (rate-gated, quota-guarded) and builds each coin's table row
-  3. runs the alerts (rsi_alert.run_once: range / level / divergence pushes, trend list, Fear & Greed, state.json) on that
+  3. runs the alerts (rsi_alert.run_once: range / level / strategy pushes, trend list, Fear & Greed, state.json) on that
      SAME cache, so no second network read and no chance of a different answer
 So what the page shows is exactly what the alerts decided on, from the same candles at the same moment."""
 

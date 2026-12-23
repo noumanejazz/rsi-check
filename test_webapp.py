@@ -51,18 +51,6 @@ def walk(seed, n=400, drift=0.0):
     return ra.Closes(closes)
 
 
-def candles(seed, n=400):
-    """Random-walk closes plus candle lows a little under min(previous close, close)."""
-    rnd = random.Random(seed)
-    closes, lows = [100.0], [99.5]
-    for _ in range(n - 1):
-        close = closes[-1] * (1 + rnd.gauss(0, 0.01))
-        lows.append(min(closes[-1], close) * (1 - abs(rnd.gauss(0, 0.003))))
-        closes.append(close)
-    return closes, lows
-
-
-DIV_CLOSES, DIV_LOWS = (x[:123] for x in candles(0))  # a bullish divergence confirmed on the last candle
 RISING = walk(1, drift=0.004)   # uptrend, a big 7-day gain
 FALLING = walk(2, drift=-0.004)
 
@@ -347,19 +335,6 @@ class ComputeRowTests(TempCase):
         faster = {"30m": walk(5, drift=0.02), "1h": RISING, "4h": RISING}
         self.assertGreater(ra.wilder_rsi(faster["30m"], 14), rsi)
         self.assertEqual(self.row(faster, settings=settings)["level"], {"atLevel": True, "ok": True, "reason": None})
-
-    def test_divergence_is_reported_with_its_numbers(self):
-        settings = settings_for(self.tmp)
-        series = ra.Closes(DIV_CLOSES, DIV_LOWS)
-        expected = ra.divergence_of(series, settings.watches[0], settings)
-        self.assertIsNotNone(expected)  # the fixture is a divergence confirmed on its last candle
-        row = self.row(series, settings=settings)
-        self.assertEqual(row["divergence"], {"prevRsi": expected.prev_rsi, "rsi": expected.rsi,
-                                             "prevLow": expected.prev_low, "low": expected.low,
-                                             "candlesAgo": expected.candles_ago})
-        self.assertLess(row["divergence"]["low"], row["divergence"]["prevLow"])
-        self.assertGreater(row["divergence"]["rsi"], row["divergence"]["prevRsi"])
-        self.assertIsNone(self.row(RISING, settings=settings)["divergence"])
 
     def test_unreadable_intervals_leave_gaps_and_no_data_at_all_is_none(self):
         settings = settings_for(self.tmp)
@@ -1034,17 +1009,16 @@ def ra_limit():
 
 class PayloadTests(TempCase):
     def test_alert_counters_come_from_state_json_at_request_time(self):
-        settings = settings_for(self.tmp, MINIMAL_CONFIG.replace('"level": false', '"level": true, "divergence": true'))
+        settings = settings_for(self.tmp, MINIMAL_CONFIG.replace('"level": false', '"level": true'))
         store = DashboardStore()
         watch = settings.watches[0]
         store.put(compute_row(watch, settings, "coin", fake_fetch(), lambda s: None, {}, 10.0))
         state = StateReader(self.tmp / "state.json")
         (self.tmp / "state.json").write_text(json.dumps({
             watch.key: {"inside": True, "alerts": 2, "checked_at": "2026-12-23T10:00:00+00:00"},
-            ra.level_state_key(watch, settings): {"inside": True, "alerts": 1},
-            ra.divergence_state_key(watch): {"inside": False, "alerts": 3}}))
+            ra.level_state_key(watch, settings): {"inside": True, "alerts": 1}}))
         payload = dashboard_payload(store, state, settings, None, 20.0)
-        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "divergence": 0, "v1Scalping": 0})
+        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "v1Scalping": 0, "smc": 0})
         meta = payload["meta"]
         self.assertEqual((meta["now"], meta["paused"], meta["levelAlert"], meta["alertLimit"]), (20.0, False, True, 3))
         self.assertEqual(meta["engineLastRun"], 1798020000.0)  # 2026-12-23 10:00 UTC
@@ -1135,17 +1109,18 @@ class SettingsTests(TempCase):
 
     def test_every_field_matches_the_alert_tools_own_default(self):
         settings = settings_for(self.tmp)
-        attr = {"alerts.range": "range_enabled", "alerts.level": "level_enabled", "alerts.divergence": "divergence_enabled",
+        attr = {"alerts.range": "range_enabled", "alerts.level": "level_enabled",
                 "alerts.daily_trend_list": "daily_trend_enabled", "alerts.fear_greed": "fear_greed_enabled",
                 "alerts.paused": "paused", "other.alerts_per_entry": "alerts_per_entry",
                 "other.use_closed_candle": "use_closed_candle", "rsi_level.level": "rsi_level",
                 "rsi_level.tolerance": "rsi_level_tolerance", "rsi_level.min_gain_7d": "rsi_level_min_gain_7d",
-                "leading_rsi.interval": "leading_rsi_interval", "divergence.max_age": "divergence_max_age",
+                "leading_rsi.interval": "leading_rsi_interval",
                 "trend.interval": "trend_interval", "trend.ema": "trend_ema", "fear_greed.every_days": "fear_greed_every_days",
                 "top_coins.enabled": "top_coins_enabled", "top_coins.total": "top_coins_total",
                 "web.refresh_minutes": "web_refresh_minutes", "alerts.strategies": "strategies_enabled",
                 "alerts.v1_scalping": "v1_scalping_enabled", "v1_scalping.rsi_low": "v1_scalping_rsi_low",
-                "v1_scalping.rsi_high": "v1_scalping_rsi_high"}
+                "v1_scalping.rsi_high": "v1_scalping_rsi_high", "alerts.smc": "smc_enabled", "smc.rsi_low": "smc_rsi_low",
+                "smc.rsi_high": "smc_rsi_high", "smc.min_drop_pct": "smc_min_drop_pct"}
         explicit = {"alerts.range", "rsi.interval", "rsi.period", "rsi_range.rsi_low", "rsi_range.rsi_high",
                     "leading_rsi.interval", "trend.interval", "trend.ema"}  # set in MINIMAL_CONFIG
         for key, name in attr.items():
@@ -1278,7 +1253,7 @@ class StrategyPayloadTests(TempCase):
 
     def test_the_page_lists_v1_scalping_with_its_rules_and_the_coins_that_follow_them(self):
         _, payload = self.payload(series={"BTCUSDT": V1_OK, "ETHUSDT": dict(V1_OK, **{"1d": FALLING})})
-        (v1,) = payload["strategies"]
+        v1, _smc = payload["strategies"]
         self.assertEqual((v1["id"], v1["name"]), ("v1_scalping", "V1 Scalping"))
         self.assertEqual(v1["rules"], ["1h trend is up (price above EMA 20)", "1d trend is up (price above EMA 20)",
                                        "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI",
@@ -1435,6 +1410,152 @@ class EngineStrategyTests(TempCase):
         self.assertEqual(len(payload["strategies"][0]["coins"]), 2)
 
 
+def with_wicks(closes, seed):
+    """Candles with real-looking wicks (a low a random bit under the body) so a candle can make a clear new low and still close higher."""
+    rnd = random.Random(seed * 7919 + 1)
+    opens = [closes[0]] + list(closes[:-1])
+    highs = [max(o, c) * (1 + abs(rnd.gauss(0, 0.003))) for o, c in zip(opens, closes)]
+    lows = [min(o, c) * (1 - abs(rnd.gauss(0, 0.004))) for o, c in zip(opens, closes)]
+    return ra.Closes(closes, lows, False, opens, highs)
+
+
+def smc_candles(seed):
+    return with_wicks(walk(seed, 300, -0.003), seed)
+
+
+SMC_1H = smc_candles(121)      # 1h: RSI 30.7, the latest candle is a clear lower low than the swing 17 candles back, RSI moving up
+SMC_1H_2 = smc_candles(284)    # RSI 36.0, 12 candles back
+SMC_NONE = smc_candles(19)     # RSI in the band, but a candle since the swing went lower
+
+
+class SmcRowAndPayloadTests(TempCase):
+    def settings(self, **alerts):
+        return settings_for(self.tmp, strategy_config(**alerts))
+
+    def row(self, one_h, settings=None, series=None):
+        settings = settings or self.settings()
+        return compute_row(settings.watches[0], settings, "coin", fake_fetch(dict(V1_OK, **{"1h": one_h}, **(series or {}))),
+                           lambda s: None, {}, 1.0)
+
+    def test_a_coin_with_a_signal_has_its_numbers_in_the_row_with_the_pushes_off_too(self):
+        row = self.row(SMC_1H)
+        smc = row["strategies"]["smc"]
+        self.assertFalse(self.settings().smc_push)
+        self.assertEqual((smc["ok"], smc["reason"], smc["prevAgo"]), (True, None, 17))
+        self.assertAlmostEqual(smc["rsi1h"], ra.wilder_rsi(SMC_1H, 14))
+        self.assertLess(smc["prevRsi"], smc["rsi1h"])
+        self.assertLess(smc["low"], smc["prevLow"])
+        self.assertAlmostEqual(smc["gain7d"], ra.change_pct(SMC_1H, "1h", 7))
+        self.assertAlmostEqual(smc["rsi30m"], ra.wilder_rsi(RISING, 14))             # the 30m candles of V1_OK
+        self.assertTrue(smc["buy"])                                                  # 30m RSI 58.7 is above the 1h RSI 30.7
+        self.assertFalse(self.row(SMC_1H, series={"30m": FALLING})["strategies"]["smc"]["buy"])   # below it: only READY
+        self.assertFalse(row["strategies"]["v1_scalping"]["ok"])        # 1h RSI 33 is nowhere near V1's 50-55
+        json.dumps(row)
+
+    def test_a_coin_without_a_signal_says_why(self):
+        smc = self.row(SMC_NONE)["strategies"]["smc"]
+        self.assertEqual((smc["ok"], smc["reason"]), (False, "a candle since the swing went lower than this one"))
+        self.assertFalse(self.row(smc_candles(1))["strategies"]["smc"]["ok"])
+
+    def test_the_page_lists_smc_with_its_rules_lowest_rsi_first_and_the_pushes_sent(self):
+        settings = self.settings(strategies=True, smc=True)
+        store = DashboardStore()
+        for symbol, one_h, thirty in (("BTCUSDT", SMC_1H_2, FALLING), ("ETHUSDT", SMC_1H, RISING)):   # BTC's 30m RSI is low: READY
+            watch = next(w for w in settings.watches if w.symbol == symbol)
+            store.put(compute_row(watch, settings, "coin", fake_fetch(dict(V1_OK, **{"1h": one_h, "30m": thirty})), lambda s: None, {}, 10.0))
+        eth = next(w for w in settings.watches if w.symbol == "ETHUSDT")
+        (self.tmp / "state.json").write_text(json.dumps({ra.smc_state_key(eth, settings): {"inside": True, "alerts": 2}}))
+        payload = dashboard_payload(store, StateReader(self.tmp / "state.json"), settings, None, 20.0)
+        smc = payload["strategies"][1]
+        self.assertEqual((smc["id"], smc["name"]), ("smc", "SMC"))
+        self.assertEqual(smc["rules"], [
+            "1h RSI is between 30 and 40",
+            "Price makes a real lower low (at least 0.3% under the lowest low since the previous swing low)",
+            "RSI is higher than at that previous low, and rising on this candle",
+            "30m RSI is above the 1h RSI (for BUY)"])
+        self.assertIn("early", smc["note"])
+        self.assertIn("READY", smc["note"])
+        self.assertEqual([c["symbol"] for c in smc["coins"]], ["ETHUSDT", "BTCUSDT"])           # the BUY coin first
+        self.assertEqual([c["status"] for c in smc["coins"]], ["buy", "ready"])
+        self.assertEqual([c["pushes"] for c in smc["coins"]], [2, 0])
+        coin = smc["coins"][0]
+        self.assertEqual((coin["prevAgo"], coin["symbol"]), (17, "ETHUSDT"))
+        self.assertAlmostEqual(coin["rsi30m"], ra.wilder_rsi(RISING, 14))
+        self.assertEqual(smc["push"], {"strategies": True, "strategy": True, "on": True})
+        self.assertEqual(smc["limit"], 3)
+        json.dumps(payload)
+
+    def test_the_band_and_the_switches_follow_the_settings(self):
+        text = strategy_config(strategies=True, smc=True).replace('"rsi_range": {', '"smc": {"rsi_low": 25, "rsi_high": 45},\n  "rsi_range": {')
+        settings = settings_for(self.tmp, text)
+        store = DashboardStore()
+        store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(dict(V1_OK, **{"1h": SMC_1H})), lambda s: None, {}, 1.0))
+        smc = dashboard_payload(store, StateReader(self.tmp / "none.json"), settings, None, 2.0)["strategies"][1]
+        self.assertIn("1h RSI is between 25 and 45", smc["rules"])
+        lonely = settings_for(self.tmp, strategy_config(smc=True))        # the sub-switch alone does not turn the push on
+        smc = dashboard_payload(store, StateReader(self.tmp / "none.json"), lonely, None, 2.0)["strategies"][1]
+        self.assertEqual(smc["push"], {"strategies": False, "strategy": True, "on": False})
+
+
+class EngineSmcTests(TempCase):
+    """The page and the phone name the same SMC coins, from one reading."""
+
+    SERIES = {"AAAUSDT": SMC_1H, "BBBUSDT": SMC_1H_2, "CCCUSDT": SMC_NONE, "DDDUSDT": smc_candles(23),
+              "EEEUSDT": smc_candles(1)}
+    THIRTY = {}      # a coin's own 30m series; without one its 30m candles are the same series (not above the 1h RSI: READY)
+
+    def setUp(self):
+        super().setUp()
+        coins = ", ".join(f'"{c}"' for c in self.SERIES)
+        self.config.write_text(strategy_config(strategies=True, smc=True).replace('"coins": ["BTCUSDT", "ETHUSDT"]', f'"coins": [{coins}]'))
+        self.push, self.store = PushLog(), DashboardStore()
+
+    def cycle(self):
+        engine = Engine(self.store, lambda: load_for_web(self.config, self.overlay), threading.Event(), threading.Event(),
+                        fetch=lambda w, c: self.THIRTY.get(w.symbol) if w.interval == "30m" and w.symbol in self.THIRTY else self.SERIES[w.symbol],
+                        fetch_fear_greed=fear_greed, sleep=lambda s: None, cache_path=None,
+                        request_gap_s=0.0, quota=QuotaGuard(read=lambda: 120), workers=3, run_alerts=True,
+                        make_notifier=lambda settings: self.push, state_path=self.tmp / "state.json", lock_path=self.tmp / "lock")
+        engine.run_cycle()
+        settings, _ = load_for_web(self.config, self.overlay)
+        return dashboard_payload(self.store, StateReader(self.tmp / "state.json"), settings, None, 50.0)
+
+    def test_buy_and_ready_are_the_same_on_the_page_and_on_the_phone(self):
+        self.THIRTY = {"AAAUSDT": RISING}                                   # AAA's 30m RSI is above its 1h RSI: BUY; BBB's is not: READY
+        payload = self.cycle()
+        page = {c["symbol"]: c["status"] for c in payload["strategies"][1]["coins"]}
+        self.assertEqual(page, {"AAAUSDT": "buy", "BBBUSDT": "ready"})
+        (title, text, _), = [p for p in self.push.sent if "SMC" in p[0]]
+        self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 1 READY")
+        self.assertIn("\u2705 BUY  AAAUSDT", text)
+        self.assertIn("\u23F3 READY  BBBUSDT", text)
+
+    def test_the_phone_and_the_page_list_the_same_coins(self):
+        payload = self.cycle()
+        page = {c["symbol"]: c for c in payload["strategies"][1]["coins"]}
+        self.assertEqual(sorted(page), ["AAAUSDT", "BBBUSDT"])
+        pushes = [p for p in self.push.sent if p[2] == ra.BARK_GROUP_STRATEGY and "SMC" in p[0]]
+        (title, text, _), = pushes
+        self.assertEqual(title, "\u23F3 SMC \u00B7 2 READY")
+        for symbol in self.SERIES:
+            self.assertEqual(symbol in text, symbol in page, symbol)
+        for symbol, coin in page.items():
+            self.assertIn(f"1h RSI {coin['rsi1h']:.2f} (was {coin['prevRsi']:.2f})", text)
+            self.assertIn(f"Previous low {coin['prevAgo']} candles ago", text)
+
+    def test_pushes_stop_at_the_limit_and_paused_sends_nothing(self):
+        for _ in range(5):
+            payload = self.cycle()
+        smc_pushes = [p for p in self.push.sent if "SMC" in p[0]]
+        self.assertEqual(len(smc_pushes), 3)
+        self.assertEqual([c["pushes"] for c in payload["strategies"][1]["coins"]], [3, 3])
+        self.overlay.write_text(json.dumps({"alerts": {"paused": True}}))
+        before = len(self.push.sent)
+        payload = self.cycle()
+        self.assertEqual(len(self.push.sent), before)
+        self.assertEqual(len(payload["strategies"][1]["coins"]), 2)
+
+
 class StrategySettingsTests(TempCase):
     def test_the_sub_switch_is_a_child_of_the_strategy_switch(self):
         self.assertEqual(FIELDS["alerts.v1_scalping"].parent, "alerts.strategies")
@@ -1452,6 +1573,18 @@ class StrategySettingsTests(TempCase):
                 if f.parent:
                     self.assertIn(f.parent, keys)
                     self.assertEqual((f.kind, keys[f.parent].kind), ("bool", "bool"))
+
+    def test_smc_is_a_second_child_of_the_strategy_switch_with_a_30_40_band(self):
+        self.assertEqual(FIELDS["alerts.smc"].parent, "alerts.strategies")
+        data = describe_settings(self.config, self.overlay)
+        fields = {f["key"]: f for g in data["groups"] for f in g["fields"]}
+        self.assertEqual((fields["smc.rsi_low"]["value"], fields["smc.rsi_high"]["value"]), (30, 40))
+        self.assertEqual(fields["smc.min_drop_pct"]["value"], 0.3)
+        apply_changes({"alerts.strategies": True, "alerts.smc": True, "smc.rsi_low": 28, "smc.rsi_high": 42}, [], self.config, self.overlay)
+        s = ra.load_settings(self.config, self.overlay)
+        self.assertEqual((s.smc_push, s.smc_rsi_low, s.smc_rsi_high), (True, 28.0, 42.0))
+        with self.assertRaisesRegex(ra.ConfigError, "smc.rsi_low must be below smc.rsi_high"):
+            apply_changes({"smc.rsi_low": 50}, [], self.config, self.overlay)
 
     def test_saving_the_switches_and_the_band_works_and_a_bad_band_is_refused(self):
         apply_changes({"alerts.strategies": True, "alerts.v1_scalping": True, "v1_scalping.rsi_low": 48,

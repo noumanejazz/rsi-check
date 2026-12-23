@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), RSI bullish divergence, a
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), the V1 Scalping and SMC strategies, a
 twice-daily uptrend list and a scheduled crypto Fear & Greed Index push.
 
 Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
@@ -76,11 +76,11 @@ USER_AGENT = "rsi-alert/1.0"
 FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=8"
 PKT = timezone(timedelta(hours=5), "PKT")  # Pakistan time (no daylight saving): fear_greed.times use it
 
-# Bullish divergence: the defaults of TradingView's built-in "RSI Divergence Indicator".
-DIV_PIVOT_LEFT = 5    # an RSI swing low is lower than this many candles before it...
-DIV_PIVOT_RIGHT = 5   # ...and this many closed candles after it (so it is confirmed 5 candles late)
-DIV_RANGE_MIN = 5     # bars between the previous swing's confirmation and this one: 5..60
-DIV_RANGE_MAX = 60
+# RSI swing lows (the SMC strategy compares the latest candle with the previous one): the defaults of TradingView's
+# built-in "RSI Divergence Indicator".
+SWING_LEFT = 5        # an RSI swing low is lower than this many candles before it...
+SWING_RIGHT = 5       # ...and this many candles after it
+SWING_RANGE_MAX = 60  # the previous swing low is at most this many candles back
 
 EXIT_OK = 0
 EXIT_PARTIAL_FAILURE = 1
@@ -138,8 +138,6 @@ class Settings:
     level_enabled: bool = False
     rsi_level: float = 30.0
     rsi_level_tolerance: float = 0.5
-    divergence_enabled: bool = False
-    divergence_max_age: int = 5  # candles a confirmed divergence keeps alerting
     range_enabled: bool = True
     leading_rsi_interval: str = "30m"  # second, faster RSI shown in every push
     rsi_level_min_gain_7d: float = 10.0  # level push needs a 7-day price change above this (%)
@@ -160,6 +158,15 @@ class Settings:
     v1_scalping_enabled: bool = False  # alerts.v1_scalping: the V1 Scalping push (also needs strategies_enabled)
     v1_scalping_rsi_low: float = 50.0  # V1 Scalping: the 1h RSI must be inside [low, high] ...
     v1_scalping_rsi_high: float = 55.0
+    smc_enabled: bool = False          # alerts.smc: the SMC push (also needs strategies_enabled)
+    smc_rsi_low: float = 30.0          # SMC: the 1h RSI must be inside [low, high]
+    smc_rsi_high: float = 40.0
+    smc_min_drop_pct: float = 0.3      # SMC: the new low must undercut the lowest low since the previous swing by this many %
+
+    @property
+    def smc_push(self) -> bool:
+        """True when the SMC push is on: the Strategy notifications switch AND its SMC sub-switch."""
+        return self.strategies_enabled and self.smc_enabled
 
     @property
     def v1_scalping_push(self) -> bool:
@@ -311,15 +318,16 @@ def strip_json_comments(text: str) -> str:
 # config.json sections -> the flat keys the rest of the code reads. A flat key at the top level (the old
 # layout) still works; setting the same thing in both places is an error.
 CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
-    "alerts": {"range": "range_alert", "level": "level_alert", "divergence": "divergence_alert",
+    "alerts": {"range": "range_alert", "level": "level_alert",
                "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify",
-               "paused": "notifications_paused", "strategies": "strategies_alert", "v1_scalping": "v1_scalping_alert"},
+               "paused": "notifications_paused", "strategies": "strategies_alert", "v1_scalping": "v1_scalping_alert",
+               "smc": "smc_alert"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
     "leading_rsi": {"interval": "leading_rsi_interval"},
-    "divergence": {"max_age": "divergence_max_age"},
     "v1_scalping": {"rsi_low": "v1_scalping_rsi_low", "rsi_high": "v1_scalping_rsi_high"},
+    "smc": {"rsi_low": "smc_rsi_low", "rsi_high": "smc_rsi_high", "min_drop_pct": "smc_min_drop_pct"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
@@ -328,6 +336,10 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
               "use_closed_candle": "use_closed_candle"},
     "web": {"port": "web_port", "refresh_minutes": "web_refresh_minutes"},
 }
+
+
+# Settings that no longer exist. An old config.json / config.web.json that still has one loads fine: the key is ignored.
+REMOVED_SETTINGS: Dict[str, frozenset] = {"alerts": frozenset({"divergence"})}  # (a top-level "divergence" section is ignored too)
 
 
 def flatten_config(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str]]:
@@ -346,6 +358,8 @@ def flatten_config(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str]
     for section, values in sections.items():
         mapping = CONFIG_SECTIONS[section]
         for key, value in values.items():
+            if key in REMOVED_SETTINGS.get(section, ()):
+                continue
             if key not in mapping:
                 raise ConfigError(f"{section}.{key}: unknown setting; allowed in {section}: {sorted(mapping)}")
             target = mapping[key]
@@ -461,16 +475,19 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
     if isinstance(per_entry, bool) or not isinstance(per_entry, int) or not 0 <= per_entry <= MAX_ALERTS_PER_ENTRY:
         raise ConfigError(f"{name('alerts_per_entry')} must be a whole number 0..{MAX_ALERTS_PER_ENTRY} "
                           f"(0 = no limit, got {per_entry!r})")
-    max_age = data.get("divergence_max_age", 5)
-    if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= DIV_RANGE_MAX:
-        raise ConfigError(f"{name('divergence_max_age')} must be a whole number of candles 1..{DIV_RANGE_MAX} "
-                          f"(got {max_age!r})")
 
     v1_low = _get_number(data, "v1_scalping_rsi_low", 50.0, 0, 100, label=name("v1_scalping_rsi_low"))
     v1_high = _get_number(data, "v1_scalping_rsi_high", 55.0, 0, 100, label=name("v1_scalping_rsi_high"))
     if not v1_low < v1_high:
         raise ConfigError(f"{name('v1_scalping_rsi_low')} must be below {name('v1_scalping_rsi_high')} "
                           f"(got {v1_low:g} and {v1_high:g})")
+
+    smc_low = _get_number(data, "smc_rsi_low", 30.0, 0, 100, label=name("smc_rsi_low"))
+    smc_high = _get_number(data, "smc_rsi_high", 40.0, 0, 100, label=name("smc_rsi_high"))
+    if not smc_low < smc_high:
+        raise ConfigError(f"{name('smc_rsi_low')} must be below {name('smc_rsi_high')} (got {smc_low:g} and {smc_high:g})")
+
+    smc_min_drop = _get_number(data, "smc_min_drop_pct", 0.3, 0, 10, label=name("smc_min_drop_pct"))
 
     return Settings(
         watches=tuple(watches),
@@ -488,8 +505,6 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         rsi_level=_get_number(data, "rsi_level", 30.0, 0, 100, label=name("rsi_level")),
         rsi_level_tolerance=_get_number(data, "rsi_level_tolerance", 0.5, 0, 10, low_inclusive=False,
                                         label=name("rsi_level_tolerance")),
-        divergence_enabled=_get_bool(data, "divergence_alert", False, name("divergence_alert")),
-        divergence_max_age=max_age,
         range_enabled=_get_bool(data, "range_alert", True, name("range_alert")),
         leading_rsi_interval=leading_interval,
         rsi_level_min_gain_7d=_get_number(data, "rsi_level_min_gain_7d", 10.0, -100, 1000,
@@ -512,6 +527,10 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         v1_scalping_enabled=_get_bool(data, "v1_scalping_alert", False, name("v1_scalping_alert")),
         v1_scalping_rsi_low=v1_low,
         v1_scalping_rsi_high=v1_high,
+        smc_enabled=_get_bool(data, "smc_alert", False, name("smc_alert")),
+        smc_rsi_low=smc_low,
+        smc_rsi_high=smc_high,
+        smc_min_drop_pct=smc_min_drop,
     )
 
 
@@ -574,8 +593,8 @@ def http_request(req: urllib.request.Request, sleep: Callable[[float], None] = t
 
 
 class Closes(list):
-    """Close prices, oldest first. A plain list of floats to every caller, plus what the divergence
-    alert needs: each candle's low (`lows`, same length) and whether the last candle is still forming.
+    """Close prices, oldest first. A plain list of floats to every caller, plus each candle's
+    low (`lows`, same length) and whether the last candle is still forming.
     `opens` and `highs` (same length, None when not known) are for the smoothed Heiken Ashi status."""
 
     def __init__(self, closes: Sequence[float] = (), lows: Optional[Sequence[float]] = None,
@@ -1016,80 +1035,15 @@ def level_state_key(watch: Watch, settings: Settings) -> str:
     return f"level:{watch.key}:{settings.rsi_level:g}+-{settings.rsi_level_tolerance:g}"
 
 
-@dataclass(frozen=True)
-class Divergence:
-    prev_rsi: float     # RSI at the previous swing low
-    rsi: float          # RSI at the newest swing low (higher)
-    prev_low: float     # candle low at the previous swing low
-    low: float          # candle low at the newest swing low (lower)
-    candles_ago: int    # newest swing low, counted back from the last closed candle
-
-
 def _is_rsi_swing_low(rsi: Sequence[Optional[float]], i: int) -> bool:
     centre = rsi[i]
     if centre is None:
         return False
-    for j in range(i - DIV_PIVOT_LEFT, i + DIV_PIVOT_RIGHT + 1):
+    for j in range(i - SWING_LEFT, i + SWING_RIGHT + 1):
         other = rsi[j]
         if j != i and (other is None or other <= centre):
             return False
     return True
-
-
-def bullish_divergence(closes: Sequence[float], lows: Sequence[float], period: int, max_age: int,
-                       forming: bool = False) -> Optional[Divergence]:
-    """Regular bullish divergence, as TradingView's built-in "RSI Divergence Indicator" flags it:
-    the newest RSI swing low (lower than the 5 candles before and the 5 closed candles after it) is
-    HIGHER than the swing low before it, while the candle low at that swing is LOWER, and the two
-    swings are 5..60 bars apart (TradingView's barssince(plFound[1]) range).
-
-    The swing is confirmed DIV_PIVOT_RIGHT candles after it. It is reported from then on for
-    `max_age` candles, and dropped as soon as any later candle (the forming one too) trades below the
-    swing's candle low, because then that low was not the bottom.
-    `forming=True` means the last candle is still forming: it is never used as a swing or as a
-    confirming candle, only for the price-break check."""
-    if len(closes) != len(lows):
-        raise ValueError("closes and lows must have the same length")
-    closed = len(closes) - (1 if forming else 0)
-    rsi = rsi_series(closes[:closed], period)
-
-    swings: List[int] = []  # newest first; only the newest two matter
-    for i in range(closed - 1 - DIV_PIVOT_RIGHT, DIV_PIVOT_LEFT - 1, -1):
-        if _is_rsi_swing_low(rsi, i):
-            swings.append(i)
-            if len(swings) == 1 and (closed - 1) - (i + DIV_PIVOT_RIGHT) >= max_age:
-                return None  # newest swing was confirmed too long ago
-            if len(swings) == 2:
-                break
-    if len(swings) < 2:
-        return None
-    new, prev = swings
-    new_rsi, prev_rsi = rsi[new], rsi[prev]
-    assert new_rsi is not None and prev_rsi is not None
-    if not DIV_RANGE_MIN <= new - prev - 1 <= DIV_RANGE_MAX:
-        return None
-    if not (new_rsi > prev_rsi and lows[new] < lows[prev]):
-        return None
-    if any(low < lows[new] for low in lows[new + 1:]):
-        return None  # price broke below the divergence low
-    return Divergence(prev_rsi=prev_rsi, rsi=new_rsi, prev_low=lows[prev], low=lows[new],
-                      candles_ago=closed - 1 - new)
-
-
-def divergence_of(closes: Sequence[float], watch: Watch, settings: Settings) -> Optional[Divergence]:
-    """Divergence on the closes run_check already fetched (no extra Binance call). A plain list
-    without lows (tests) falls back to closes as lows. None on too little history (logged)."""
-    lows = getattr(closes, "lows", closes)
-    forming = bool(getattr(closes, "forming", False))
-    try:
-        return bullish_divergence(closes, lows, watch.period, settings.divergence_max_age, forming)
-    except ValueError as exc:
-        log.warning("%s divergence unavailable: %s", watch.symbol, exc)
-        return None
-
-
-def divergence_state_key(watch: Watch) -> str:
-    return f"div:{watch.key}"
 
 
 # --------------------------------------------------------------------------- strategies: V1 Scalping
@@ -1192,6 +1146,91 @@ def smoothed_ha_green(candles: Sequence[float]) -> Optional[bool]:
     return not smoothed_open > smoothed_close
 
 
+# --------------------------------------------------------------------------- strategies: SMC
+
+SMC = "smc"
+SMC_INTERVAL = "1h"
+
+
+@dataclass(frozen=True)
+class SmcRead:
+    """One coin judged by SMC from its 1h candles."""
+    ok: bool
+    reason: Optional[str]          # why not, when not ok
+    rsi: Optional[float]           # the 1h RSI of the latest candle
+    prev_rsi: Optional[float] = None   # the RSI at the previous swing low
+    prev_low: Optional[float] = None   # the candle low at the previous swing low
+    low: Optional[float] = None        # the latest candle's low
+    prev_ago: Optional[int] = None     # the previous swing low was this many candles before the latest one
+
+
+def smc_read(settings: Settings, candles: Sequence[float], period: int) -> SmcRead:
+    """SMC on the coin's 1h candles (the last one is "now": the live candle, or the last closed one when use_closed_candle).
+    A coin is a signal when ALL of this holds, checked cheapest first:
+      1. the 1h RSI of the latest candle is inside [smc_rsi_low, smc_rsi_high] (inclusive);
+      2. the latest candle's low is LOWER than the candle low at the previous RSI swing low (an RSI swing low: RSI lower than the 5
+         candles before and the 5 after it, found among candles that all came before this one, 5..60 candles back);
+      3. the latest candle is a REAL new low: lower than every candle since that swing, by at least smc_min_drop_pct %
+         (an equal low a few cents under the last one is not a lower low);
+      4. the RSI of the latest candle is HIGHER than the RSI at that swing (a regular bullish divergence) AND higher than
+         the RSI of the candle before it: price down, RSI moving up, on this very candle.
+    It does not wait for the 5 candles that would confirm the new low, so it speaks on the low candle itself, early, and cannot know
+    that the low is the bottom."""
+    try:
+        series = rsi_series(list(candles), period)
+    except ValueError:
+        return SmcRead(False, f"{SMC_INTERVAL} RSI unknown", None)
+    now = len(series) - 1
+    rsi_now = series[now]
+    if rsi_now is None:
+        return SmcRead(False, f"{SMC_INTERVAL} RSI unknown", None)
+
+    def no(reason: str, prev: Optional[int] = None) -> SmcRead:
+        return SmcRead(False, reason, rsi_now, None if prev is None else series[prev])
+
+    if not settings.smc_rsi_low <= rsi_now <= settings.smc_rsi_high:
+        return no(f"{SMC_INTERVAL} RSI {rsi_now:.2f} not in {settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}")
+    lows = getattr(candles, "lows", None) or list(candles)  # a plain list: the closes stand in for the lows
+    prev = next((i for i in range(now - 1 - SWING_RIGHT, SWING_LEFT - 1, -1) if _is_rsi_swing_low(series, i)), None)
+    if prev is None:
+        return no("no earlier RSI swing low to compare with")
+    if now - prev - 1 > SWING_RANGE_MAX:
+        return no(f"the previous RSI swing low is more than {SWING_RANGE_MAX} candles back")
+    prev_rsi = series[prev]
+    assert prev_rsi is not None
+    if not lows[now] < lows[prev]:
+        return no("price is not below the previous swing low", prev)
+    since = min(lows[prev + 1:now])
+    if lows[now] > since:
+        return no("a candle since the swing went lower than this one", prev)
+    drop = (1 - lows[now] / since) * 100 if since else 0.0
+    if drop < settings.smc_min_drop_pct:
+        return no(f"the new low is only {drop:.2f}% under the lowest low since the swing (needs {settings.smc_min_drop_pct:g}%)", prev)
+    if not rsi_now > prev_rsi:
+        return no(f"RSI {rsi_now:.2f} is not above {prev_rsi:.2f} at the previous low", prev)
+    before = series[now - 1]
+    assert before is not None
+    if not rsi_now > before:
+        return no(f"RSI is not rising on this candle ({before:.2f} to {rsi_now:.2f})", prev)
+    return SmcRead(True, None, rsi_now, prev_rsi, lows[prev], lows[now], now - prev)
+
+
+def smc_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+               ) -> Tuple[SmcRead, Optional[float]]:
+    """(the SMC verdict, the 7-day gain) of a coin from its 1h candles read through `fetch` (on the website the cycle's cache,
+    which already holds them: no Binance call). Unreadable candles are a plain "no"."""
+    try:
+        candles = fetch(replace(watch, interval=SMC_INTERVAL), settings.use_closed_candle)
+    except FetchError:
+        return SmcRead(False, f"{SMC_INTERVAL} candles unavailable", None), None
+    return smc_read(settings, candles, watch.period), change_pct(candles, SMC_INTERVAL, 7)
+
+
+def smc_state_key(watch: Watch, settings: Settings) -> str:
+    """State key for the SMC push; changing the RSI band starts from a clean slate."""
+    return f"strategy:{SMC}:{watch.key}:{settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}"
+
+
 def sha_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> Dict[str, Optional[bool]]:
     """{"1h": green?, "30m": green?} for a coin (None = unknown). On the website `fetch` is the cycle's candle cache, which
     already holds both, so this costs no Binance call."""
@@ -1218,7 +1257,6 @@ BARK_LEVEL_DEFAULT = "timeSensitive"  # shows through Focus modes if allowed in 
 BARK_GROUP_DEFAULT = "rsi-alert"
 BARK_GROUP_RANGE = "rsi-range"          # one Bark group (iOS notification stack) per push type
 BARK_GROUP_LEVEL = "rsi-level"
-BARK_GROUP_DIVERGENCE = "rsi-divergence"
 BARK_GROUP_STRATEGY = "rsi-strategy"
 BARK_GROUP_TREND = "rsi-trend"
 BARK_GROUP_FEAR_GREED = "fear-greed"
@@ -1597,42 +1635,6 @@ def build_level_message(hits: Sequence[LevelHit], settings: Settings,
     return title, body, short
 
 
-DivergenceHit = Tuple[Watch, float, float, Context, Divergence]  # watch, rsi now, price, context, swing
-
-
-def build_divergence_message(hits: Sequence[DivergenceHit],
-                             now: Optional[datetime] = None) -> Tuple[str, str, str]:
-    """Returns (title, full_text, short_text) for coins with a fresh RSI bullish divergence."""
-    hits = sorted(hits, key=lambda h: h[1])  # lowest RSI first
-    count = len(hits)
-    title = f"\U0001F500 Bullish divergence \u00B7 {count} coin{'s' if count != 1 else ''}"
-
-    groups: Dict[Tuple[str, str, int], List[DivergenceHit]] = {}
-    for hit in hits:
-        w = hit[0]
-        groups.setdefault((w.market, w.interval, w.period), []).append(hit)
-
-    blocks: List[str] = []
-    for group in groups.values():
-        w0 = group[0][0]
-        lines = [f"\U0001F4CA {w0.market.capitalize()}  \u00B7  \u23F1 {w0.interval}  \u00B7  "
-                 f"RSI length {w0.period}", ""]
-        for i, (w, rsi, price, ctx, div) in enumerate(group):
-            if i:
-                lines.append("")  # blank line between coins
-            lines.extend(_coin_lines(w, rsi, price, ctx))
-            lines.append(f"     RSI low {div.prev_rsi:.2f} \u2192 {div.rsi:.2f}")
-            lines.append(f"     Price low {_fmt_price(div.prev_low, w.symbol)} \u2192 "
-                         f"{_fmt_price(div.low, w.symbol)}")
-            lines.append(f"     Swing low {div.candles_ago} candles ago")
-        blocks.append("\n".join(lines))
-
-    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
-    body = "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
-    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _, _ in hits)
-    return title, body, short
-
-
 UptrendCoin = Tuple[str, Optional[float]]  # symbol, current RSI (None = could not be fetched)
 
 
@@ -1663,11 +1665,38 @@ class SnapshotRow:
     price: Optional[float]                            # last close on the coin's own interval
     frames: Tuple[Frame, ...]                         # e.g. 30m, 1h, 4h, fastest first
     changes: Tuple[Tuple[str, Optional[float]], ...]  # (window, % price change), e.g. ("1h", 0.4)
-    divergence: bool = False                          # bullish divergence on the coin's own interval
     sort_rsi: Optional[float] = None                  # RSI on the coin's own interval (sort key)
 
 
-DIVERGENCE_ICON = "\U0001F7E2"  # green circle
+SmcHit = Tuple[Watch, float, SmcRead, Optional[float], Optional[float], bool]  # watch, price, verdict, 7d gain, 30m RSI, BUY?
+
+
+def build_smc_message(hits: Sequence[SmcHit], settings: Settings,
+                      now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for the coins with an SMC signal: 1h RSI in the band, and price at a real lower low
+    than the previous swing low while the RSI is higher than it was there and rising. READY, and BUY when the 30m RSI is above the
+    1h RSI too. BUY coins first, then the lowest 1h RSI."""
+    hits = sorted(hits, key=lambda h: (not h[5], h[2].rsi or 0.0))
+    buys = sum(1 for h in hits if h[5])
+    parts = ([f"{buys} BUY"] if buys else []) + ([f"{len(hits) - buys} READY"] if len(hits) > buys else [])
+    icon = "\u2705" if buys else "\u23F3"  # (no backslash inside an f-string: Python 3.9 to 3.11 reject it)
+    title = f"{icon} SMC \u00B7 " + " \u00B7 ".join(parts)
+    blocks: List[str] = []
+    for w, price, read, gain, rsi_30m, buy in hits:
+        mark = "\u2705 BUY" if buy else "\u23F3 READY"
+        lines = [f"{mark}  {w.symbol}   \U0001F4B5 {_fmt_price(price, w.symbol)}",
+                 f"     {SMC_INTERVAL} RSI {_fmt_rsi(read.rsi)} (was {_fmt_rsi(read.prev_rsi)}) \u2502 {V1_FAST} {_fmt_rsi(rsi_30m, 1)}",
+                 f"     Price low {_fmt_price(read.prev_low or 0.0, w.symbol)} \u2192 {_fmt_price(read.low or 0.0, w.symbol)}"]
+        tail = f"Previous low {read.prev_ago} candles ago"
+        lines.append("     " + tail + (f" \u2502 7d {gain:+.1f}%" if gain is not None else ""))
+        blocks.append("\n".join(lines))
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    rules = (f"\U0001F3AF {SMC_INTERVAL} RSI {settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}\n"
+             f"\U0001F4C9 lower low, RSI higher and rising\n"
+             f"\U0001F7E2 BUY = {V1_FAST} RSI above {SMC_INTERVAL} RSI")
+    body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {read.rsi:.1f}" for w, _, read, _, _, _ in hits if read.rsi is not None)
+    return title, body, short
 
 
 V1Hit = Tuple[Watch, float, float, Context, bool]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain), BUY?
@@ -1707,7 +1736,7 @@ def build_snapshot_message(rows: Sequence[SnapshotRow], checked: int, failed: in
                            fear_greed: Optional[FearGreed] = None,
                            now: Optional[datetime] = None) -> Tuple[str, str, str]:
     """😟 Market is in Fear (25), then one block per coin, lowest RSI (own interval) first:
-         🟢 BTCUSDT - $87,650.12              (🟢 only with a bullish divergence)
+         BTCUSDT - $87,650.12
          30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉
          1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%"""
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
@@ -1717,11 +1746,9 @@ def build_snapshot_message(rows: Sequence[SnapshotRow], checked: int, failed: in
     if fear_greed is not None:
         icon = FEAR_GREED_ICONS.get(fear_greed.label.lower(), "\U0001F9ED")
         head.append(f"{icon} Market is in {fear_greed.label} ({fear_greed.value})")
-    if any(r.divergence for r in rows):
-        head.append(f"{DIVERGENCE_ICON} = bullish divergence")
     blocks = ["\n".join(head)] if head else []
     for r in rows:
-        name = f"{DIVERGENCE_ICON} {r.symbol}" if r.divergence else r.symbol
+        name = r.symbol
         price = f" - {_fmt_price(r.price, r.symbol)}" if r.price is not None else ""
         rsi = " \u2502 ".join(f"{iv} {_fmt_rsi(v)}{TREND_ICONS[t]}" for iv, v, t in r.frames)
         change = " \u2502 ".join(f"{label} {_fmt_change(pct)}" for label, pct in r.changes)
@@ -1798,9 +1825,11 @@ def run_check(
       1. the RSI range alert: every coin whose RSI is inside its range;
       2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
          AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
-      3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend);
-      4. the V1 Scalping strategy (if alerts.strategies and alerts.v1_scalping are on): every coin whose 1h and
-         1d trends are up, 1h RSI is inside v1_scalping_rsi_low..high and 30m RSI is above the 1h RSI.
+      3. the V1 Scalping strategy (if alerts.strategies and alerts.v1_scalping are on): every coin whose 1h and
+         1d trends are up, 1h RSI is inside v1_scalping_rsi_low..high and 30m RSI is above the 1h RSI;
+      4. the SMC strategy (if alerts.strategies and alerts.smc are on): every coin whose 1h RSI is inside smc_rsi_low..high
+         and whose latest 1h candle makes a real lower low than the previous swing low while its RSI is higher than it was there
+         and rising: READY, and BUY when the 30m RSI is above the 1h RSI as well.
     A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
     default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
     the count restarts when the condition ends. A failed push is not counted.
@@ -1808,8 +1837,8 @@ def run_check(
     new_state: Dict[str, Dict[str, Any]] = {}
     hits: List[Hit] = []
     level_hits: List[LevelHit] = []
-    div_hits: List[DivergenceHit] = []
     v1_hits: List[V1Hit] = []
+    smc_hits: List[SmcHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
@@ -1881,10 +1910,10 @@ def run_check(
         prev = state.get(watch.key, {})
         level_key = level_state_key(watch, settings)
         level_prev = state.get(level_key, {})
-        div_key = divergence_state_key(watch)
-        div_prev = state.get(div_key, {})
         v1_key = v1_scalping_state_key(watch, settings)
         v1_prev = state.get(v1_key, {})
+        smc_key = smc_state_key(watch, settings)
+        smc_prev = state.get(smc_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -1895,10 +1924,10 @@ def run_check(
                 new_state[watch.key] = prev  # keep last known state on transient failure
             if level_prev:
                 new_state[level_key] = level_prev
-            if div_prev:
-                new_state[div_key] = div_prev
             if v1_prev:
                 new_state[v1_key] = v1_prev
+            if smc_prev:
+                new_state[smc_key] = smc_prev
             continue
 
         inside, _ = evaluate(rsi, watch, bool(prev.get("inside", False)))
@@ -1926,17 +1955,6 @@ def run_check(
                 level_hits.append((watch, rsi, closes[-1], context_of(watch, closes)))
             new_state[level_key] = condition_state(active, level_prev, due, rsi, now_iso)
 
-        if settings.divergence_enabled:
-            div = divergence_of(closes, watch, settings)
-            if div is not None:
-                log.info("%-28s bullish divergence: RSI low %.2f -> %.2f, price low %s -> %s, %d candles ago",
-                         watch.label, div.prev_rsi, div.rsi, _fmt_price(div.prev_low), _fmt_price(div.low),
-                         div.candles_ago)
-            due = alert_due(div is not None, div_prev, limit)
-            if div is not None and due:
-                div_hits.append((watch, rsi, closes[-1], context_of(watch, closes), div))
-            new_state[div_key] = condition_state(div is not None, div_prev, due, rsi, now_iso)
-
         if settings.v1_scalping_push:
             skip = v1_skip(watch, rsi, closes)
             active = skip is None  # the four V1 Scalping rules hold: READY, and BUY when the candle is green on 1h and 30m too
@@ -1953,6 +1971,20 @@ def run_check(
                               change_7d_pct=change_pct(closes, watch.interval, 7))
                 v1_hits.append((watch, rsi_1h, closes[-1], ctx, buy))  # passed, so every value above is known
             new_state[v1_key] = {**condition_state(active, counted, due, rsi, now_iso), "status": status}
+
+        if settings.smc_push:
+            candles_1h = closes if watch.interval == SMC_INTERVAL else candles_on(watch, SMC_INTERVAL)
+            read = smc_read(settings, candles_1h, watch.period) if candles_1h is not None else SmcRead(
+                False, f"{SMC_INTERVAL} candles unavailable", None)
+            rsi_30m = rsi_on(watch, V1_FAST, rsi) if read.ok else None
+            buy = read.ok and rsi_30m is not None and read.rsi is not None and rsi_30m > read.rsi
+            status = None if not read.ok else ("buy" if buy else "ready")
+            log.info("%-28s SMC: %s", watch.label, status.upper() if status else f"skip, {read.reason}")
+            counted = smc_prev if smc_prev.get("status") == status else {}  # READY turning BUY is a new entry with its own push count
+            due = alert_due(read.ok, counted, limit)
+            if due:
+                smc_hits.append((watch, closes[-1], read, change_pct(candles_1h, SMC_INTERVAL, 7), rsi_30m, buy))
+            new_state[smc_key] = {**condition_state(read.ok, counted, due, rsi, now_iso), "status": status}
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)
@@ -1980,19 +2012,6 @@ def run_check(
     elif settings.level_enabled and not level_hits:
         log.info("no coins at RSI level %g passing the level rules", settings.rsi_level)
 
-    if div_hits and notifier is not None:
-        title, text, short = build_divergence_message(div_hits)
-        try:
-            notifier.send(title, text, short, group=BARK_GROUP_DIVERGENCE)
-            log.info("divergence alert sent for %d coin(s): %s", len(div_hits), short)
-        except NotifyError as exc:
-            log.error("divergence notification failed, will retry next run: %s", exc)
-            failures += 1
-            for hit in div_hits:
-                _unmark_alert(new_state[divergence_state_key(hit[0])])
-    elif settings.divergence_enabled and not div_hits:
-        log.info("no coins with a fresh bullish divergence")
-
     if v1_hits and notifier is not None:
         title, text, short = build_v1_scalping_message(v1_hits, settings)
         try:
@@ -2005,6 +2024,19 @@ def run_check(
                 _unmark_alert(new_state[v1_scalping_state_key(hit[0], settings)])
     elif settings.v1_scalping_push and not v1_hits:
         log.info("no coin follows V1 Scalping")
+
+    if smc_hits and notifier is not None:
+        title, text, short = build_smc_message(smc_hits, settings)
+        try:
+            notifier.send(title, text, short, group=BARK_GROUP_STRATEGY)
+            log.info("SMC alert sent for %d coin(s): %s", len(smc_hits), short)
+        except NotifyError as exc:
+            log.error("SMC notification failed, will retry next run: %s", exc)
+            failures += 1
+            for hit in smc_hits:
+                _unmark_alert(new_state[smc_state_key(hit[0], settings)])
+    elif settings.smc_push and not smc_hits:
+        log.info("no coin has an SMC signal")
 
     return new_state, failures
 
@@ -2190,7 +2222,7 @@ def collect_snapshot(settings: Settings, fetch: Callable[[Watch, bool], List[flo
                      fetch_changes: Callable[[Sequence[str], str], Dict[str, float]] = fetch_rolling_changes,
                      ) -> Tuple[List[SnapshotRow], int, int]:
     """Every coin's RSI + trend on each snapshot interval (one klines call each), price, price changes
-    (one ticker call per window for all spot coins) and bullish divergence (from the own-interval candles).
+    (one ticker call per window for all spot coins).
     Returns (rows, checked_count, failed_count). A coin is failed (left out) only when no RSI could be computed."""
     watches: List[Watch] = []
     for watch in settings.watches:
@@ -2215,7 +2247,6 @@ def collect_snapshot(settings: Settings, fetch: Callable[[Watch, bool], List[flo
             price=own[-1] if own else None,
             frames=tuple(frames),
             changes=tuple(coin_changes),
-            divergence=bool(own) and divergence_of(own, watch, settings) is not None,
             sort_rsi=next((rsi for iv, rsi, _ in frames if iv == watch.interval), None)))
     return rows, len(watches), failed
 
@@ -2334,10 +2365,10 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
     active_keys = {w.key for w in settings.watches}
     if settings.level_enabled:
         active_keys |= {level_state_key(w, settings) for w in settings.watches}
-    if settings.divergence_enabled:
-        active_keys |= {divergence_state_key(w) for w in settings.watches}
     if settings.v1_scalping_push:
         active_keys |= {v1_scalping_state_key(w, settings) for w in settings.watches}
+    if settings.smc_push:
+        active_keys |= {smc_state_key(w, settings) for w in settings.watches}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     return RunPlan(settings, state, meta, top_failed)
 
@@ -2345,7 +2376,7 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
 def run_once(plan: RunPlan, notifier: Optional[Notifier], fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
              sleep: Callable[[float], None] = time.sleep, no_daily: bool = False,
              state_path: Optional[Path] = None, save: bool = True) -> int:
-    """One full run: the range / level / divergence / strategy pushes, the due trend list and Fear & Greed pushes, then the state is
+    """One full run: the range / level / strategy pushes, the due trend list and Fear & Greed pushes, then the state is
     saved. `fetch` can be a cache the caller filled in parallel (the website does), so this does no network work of its own
     then. Returns the number of failures (0 = all fine). `notifier` None sends nothing; `save` False leaves state.json
     alone (a dry run)."""
@@ -2656,8 +2687,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="skip the scheduled pushes, trend list and Fear & Greed (when another scheduler "
                              "sends them, e.g. GitHub Actions)")
     group.add_argument("--snapshot-now", action="store_true",
-                       help="send Fear & Greed and every coin's 30m/1h/4h RSI + trend, price changes and "
-                            "bullish divergence now")
+                       help="send Fear & Greed and every coin's 30m/1h/4h RSI + trend and price changes now")
     group.add_argument("--listen", action="store_true",
                        help="wait for \"notify\" on the NTFY_TRIGGER_TOPIC ntfy topic and answer with the snapshot "
                             "(runs forever; trigger.sh installs it as a LaunchAgent)")

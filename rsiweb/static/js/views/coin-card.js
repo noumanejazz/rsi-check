@@ -5,7 +5,7 @@ import { chartLinks } from '../tradingview.js';
 import { EXPAND, icon } from '../icons.js';
 
 // One coin as a card. Colour roles (see the legend): green / red are ONLY price direction (up / down);
-// blue = RSI inside the alert range, orange = at the RSI level, purple = bullish divergence.
+// blue = RSI inside the alert range, orange = at the RSI level.
 
 const clamp = (n) => Math.min(100, Math.max(0, n));
 
@@ -72,15 +72,9 @@ function flags(row, meta) {
       h('b', null, lvl.ok ? 'At RSI level, passes every rule' : `At RSI level ${meta.level}`),
       lvl.ok ? null : h('span', null, `Not alerted: ${lvl.reason}`)));
   }
-  if (row.divergence) {
-    const d = row.divergence;
-    out.push(h('div', { class: 'flag signal on' },
-      h('b', null, 'Bullish divergence'),
-      h('span', null, `Price made a lower low, RSI a higher low (${rsi(d.prevRsi, 1)} → ${rsi(d.rsi, 1)}), ${d.candlesAgo} candle${d.candlesAgo === 1 ? '' : 's'} ago`)));
-  }
   const sent = row.alerts || {};
   const limit = meta.alertLimit ? String(meta.alertLimit) : '∞';
-  const parts = [['range', 'range'], ['level', 'level'], ['divergence', 'divergence']]
+  const parts = [['range', 'range'], ['level', 'level']]
     .filter(([key]) => sent[key] > 0).map(([key, name]) => `${name} ${sent[key]}/${limit}`);
   if (parts.length) {
     out.push(h('div', { class: 'flag sent', title: 'Pushes already sent to your phone for this coin while the condition holds' },
@@ -107,9 +101,8 @@ function nameHeading(row, copy, withTag = true, iconSize = 28) {
 }
 
 // The small default card: name, price, and the RSI and trend on the coin's own chart timeframe (1h for most coins).
-// The whole card is filled with the alert colour of what is going on: purple = bullish divergence, orange = at the RSI
-// level, blue = RSI inside the alert range (the strongest one wins; hovering lists every one, and screen readers get the
-// same words, so colour is never alone). Only the small icon at the bottom right
+// The whole card is filled with the alert colour of what is going on: orange = at the RSI level, blue = RSI inside the alert
+// range (orange wins; hovering lists both, and screen readers get the same words, so colour is never alone). Only the small icon at the bottom right
 // opens the full details (`open(symbol)`); clicking the name copies the pair, the two small buttons beside the RSI open the
 // TradingView chart / copy its link (`copyLink`), clicking elsewhere does nothing.
 export function compactCard(row, meta, copy, open, copyLink) {
@@ -118,7 +111,6 @@ export function compactCard(row, meta, copy, open, copyLink) {
   const t = trendMark(frame ? frame.trend : null);
   const known = !!(frame && frame.trend);
   const marks = [];
-  if (row.divergence) marks.push({ cls: 'signal', text: 'Bullish divergence' });
   if (row.level && row.level.atLevel) marks.push({ cls: 'level', text: `At RSI level ${meta.level}` });
   if (state.kind === 'in') marks.push({ cls: 'alert', text: 'RSI is inside the alert range' });
   const said = marks.map((m) => m.text).join(' · ');

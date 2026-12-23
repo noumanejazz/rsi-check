@@ -347,16 +347,16 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `quota.py` | `QuotaGuard`: reads Binance's used-weight meter, says OK / SLOW / STOP |
 | `static/` | `index.html`, `style.css`, `favicon.svg`, `js/` ES modules (below) |
 
-Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, pause
-chip), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
+Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, the pause and log out icon buttons), `icons.js` (inline-SVG line icons: bell / crossed bell for the pause button, log out; no icon font), `fear-greed.js` (the Fear & Greed meter in the top bar, right of the logo, on every page: number, name, a 0..100 bar in 5 bands whose edges are `fearClass()`'s, lit band + marker; hidden until there is data), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
 `views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, the RSI zone bar, status line, search / sort, the grid) +
-`coin-card.js` (one coin card) + `coins-legend.js` ("How to read these cards") + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
+`coin-card.js` (`compactCard()` = the default small card: name, price, the trend on the coin's own chart timeframe, blue outline when in range; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
 search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` + `settings-fields.js` +
 `settings-coins.js`. Styles: `style.css` (tokens, shell, settings) and `coins.css` (the Coins page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
 range, orange = at the RSI level, purple = bullish divergence. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
-use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only. A view exports
+use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.
+The Fear & Greed meter is the one older exception: it keeps its red (fear) to green (greed) scale, and its words repeat it. A view exports
 `{ id, label, mount(root, ctx) -> { update?(dashboard), destroy?() } }`.
 
 **To add a feature**

@@ -29,3 +29,28 @@ export function h(tag, props, ...kids) {
 export function clear(el) {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
+
+// Copy text to the clipboard. True when it worked. `navigator.clipboard` needs https or localhost (both true here);
+// the hidden-textarea way is the fallback for a browser that refuses it.
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) { /* blocked: try the old way */ }
+  const focused = document.activeElement;
+  const area = h('textarea', { readonly: true, 'aria-hidden': 'true', tabindex: '-1', value: text });
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  let ok = false;
+  try {
+    area.select();
+    area.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy');
+  } catch (err) { /* nothing more to try */ }
+  area.remove();
+  if (focused && focused.focus) focused.focus();
+  return ok;
+}

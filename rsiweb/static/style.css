@@ -73,24 +73,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 /* header */
 .top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 14px 0 10px; }
-.brand { font-weight: 700; font-size: 18px; margin-right: auto; display: flex; align-items: center; gap: 8px; }
+.brand { font-weight: 700; font-size: 18px; display: flex; align-items: center; gap: 8px; }
 .brand img { width: 22px; height: 22px; }
-.tabs { display: flex; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 10px; }
+.tabs { display: flex; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 10px; margin-left: auto; }
 .tab { border: 0; background: transparent; padding: 7px 14px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 600; }
 .tab[aria-current="page"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-.chip {
-  border: 1px solid var(--line); background: var(--surface); border-radius: 999px;
-  padding: 6px 12px; cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;
+.icon-btn {
+  flex: none; width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: 12px; cursor: pointer;
 }
-.chip .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--up); }
-.chip.paused { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
-.chip.paused .dot { background: var(--warn); }
+.icon-btn:hover { border-color: var(--muted); }
+.icon-btn.paused { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+.icon-btn.logout { color: var(--muted); }
+.icon-btn.logout:hover { color: var(--text); }
 .link { border: 0; background: none; color: var(--muted); cursor: pointer; text-decoration: underline; padding: 6px; }
 
 /* status strip */
 .status { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 4px 0 12px; color: var(--muted); font-size: 13px; }
-.fg { display: inline-flex; align-items: center; gap: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 5px 10px; color: var(--text); }
-.fg b { font-size: 16px; }
 .warn { background: var(--warn-bg); color: var(--warn); border-radius: 10px; padding: 8px 12px; margin: 0 0 12px; font-weight: 600; }
 .warn.err { color: var(--down); }
 
@@ -151,12 +150,42 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; font-weight: 600;
   max-width: calc(100vw - 32px); box-shadow: 0 6px 20px rgba(0,0,0,.3); z-index: 10;
 }
-.toast[hidden], .badge[hidden], .link[hidden], .chip[hidden] { display: none; }
-.fg-1 b { color: var(--down); }
-.fg-2 b { color: var(--warn); }
-.fg-3 b { color: var(--muted); }
-.fg-4 b, .fg-5 b { color: var(--up); }
+.toast[hidden], .badge[hidden], .link[hidden], .icon-btn[hidden] { display: none; }
+
+/* Fear & Greed meter in the top bar: number + name, then a 0..100 bar in five bands with the lit band and a marker */
+.fgm {
+  display: flex; align-items: center; gap: 12px; min-width: 300px; padding: 6px 14px 8px 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+}
+.fgm[hidden] { display: none; }
+.fgm-n { font-size: 32px; font-weight: 750; line-height: 1; min-width: 2ch; text-align: center; }
+.fgm-body { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fgm-top { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; white-space: nowrap; }
+.fgm-label { font-weight: 700; font-size: 14px; }
+.fgm-hist { color: var(--muted); font-size: 11.5px; }
+.fgm-bar { position: relative; display: flex; gap: 2px; height: 10px; }
+.fgm-seg { display: block; border-radius: 5px; opacity: .35; }
+.fgm-seg.on { opacity: 1; }
+.fgm-seg.fg-1 { background: var(--down); }
+.fgm-seg.fg-2 { background: var(--warn); }
+.fgm-seg.fg-3 { background: var(--muted); }
+.fgm-seg.fg-4, .fgm-seg.fg-5 { background: var(--up); }
+.fgm-mark {
+  position: absolute; top: -4px; bottom: -4px; width: 5px; margin-left: -2.5px; border-radius: 3px;
+  background: var(--text); box-shadow: 0 0 0 2px var(--surface);
+}
+.fgm.fg-1 .fgm-n { color: var(--down); }
+.fgm.fg-2 .fgm-n { color: var(--warn); }
+.fgm.fg-3 .fgm-n { color: var(--muted); }
+.fgm.fg-4 .fgm-n, .fgm.fg-5 .fgm-n { color: var(--up); }
+/* narrow screens: logo and the two icons on top, then the tabs, then the Fear & Greed meter, each on its own row */
+@media (max-width: 860px) {
+  .brand { order: 1; margin-right: auto; }
+  .icon-btn { order: 2; }
+  .tabs { order: 3; flex: 1 1 100%; margin-left: 0; }
+  .tab { flex: 1; text-align: center; }
+  .fgm { order: 4; flex: 1 1 100%; min-width: 0; }
+}
 .intro { margin: 4px 0 12px; font-size: 13px; }
 a.tab { text-decoration: none; display: inline-block; }
-.top .link { margin-left: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }

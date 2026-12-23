@@ -1,8 +1,16 @@
-/* The Coins page: summary tiles, the RSI zone chips, the legend and the coin cards.
+/* The Coins page: summary tiles, the RSI zone chips, the (i) legend dialog and the coin cards.
    Colour roles: green / red = price direction only; blue = in alert range; orange = at RSI level; purple = divergence. */
 
 .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 40px 0; }
 .count { margin: 0 0 10px; font-size: 13px; }
+.count-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.count-row .count { margin: 0; }
+.info-btn {
+  flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 1.5px solid var(--muted); border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer;
+  font: italic 700 16px/1 Georgia, "Times New Roman", serif;
+}
+.info-btn:hover { color: var(--text); border-color: var(--text); }
 .tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); margin-left: 8px; vertical-align: 2px; }
 
 /* summary tiles (they are the filters) */
@@ -41,10 +49,19 @@
 .zone-dot.z5 { background: var(--z5); }
 .zone-dot.z6 { background: var(--z6); }
 
-/* legend */
-.legend { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 16px; margin: 0 0 12px; }
-.legend summary { cursor: pointer; font-weight: 700; }
-.legend-grid { display: grid; gap: 14px 24px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-top: 12px; }
+/* legend (opens from the (i) button) */
+.legend-dialog {
+  width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; padding: 0;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.legend-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.legend-body { padding: 16px 18px 20px; }
+.legend-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.legend-head h2 { margin: 0; font-size: 17px; }
+.legend-intro { margin: 8px 0 0; font-size: 13px; }
+.close-btn { border: 0; background: transparent; color: var(--muted); font-size: 28px; line-height: 1; padding: 0 8px; border-radius: 8px; cursor: pointer; }
+.close-btn:hover { color: var(--text); }
+.legend-grid { display: grid; gap: 14px 24px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-top: 14px; }
 .lg h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .lg p { margin: 6px 0; font-size: 13px; }
 .lg .gauge { margin-bottom: 6px; }
@@ -61,8 +78,33 @@
 }
 .coin-card.in-range { border-color: var(--alert); box-shadow: 0 0 0 1px var(--alert); }
 
+/* the small default card: name, price and trend; only the icon at the bottom right opens the full card (in a dialog) */
+.coin-grid.compact { gap: 10px; align-items: stretch; grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr)); }
+.coin-card.compact { padding: 11px 12px 10px 14px; gap: 8px; }
+.coin-card.compact .cc-head { flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.coin-card.compact .cc-name { font-size: 17px; }
+.coin-card.compact .cc-price { font-size: 15px; margin-left: auto; }
+.cc-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.cc-trend { display: flex; align-items: baseline; gap: 6px; }
+.cc-details {
+  flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); border-radius: 9px; cursor: pointer;
+}
+.cc-details:hover { color: var(--text); border-color: var(--muted); }
+
+/* the full card of one coin, opened from that icon */
+.detail-dialog {
+  width: min(400px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; padding: 0;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 16px;
+}
+.detail-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.detail-bar { display: flex; justify-content: flex-end; padding: 6px 8px 0; }
+.detail-dialog .coin-card, .detail-dialog .coin-card.in-range { border: 0; box-shadow: none; padding-top: 2px; }
+
 .cc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .cc-name { margin: 0; font-size: 19px; line-height: 1.2; }
+.cc-copy { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: copy; border-radius: 4px; }
+.cc-copy:hover { text-decoration: underline dotted; text-underline-offset: 3px; }
 .cc-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 .cc-price { font-size: 17px; font-weight: 700; text-align: right; }
 

@@ -1,5 +1,6 @@
 import { h } from '../dom.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
+import { EXPAND, icon } from '../icons.js';
 
 // One coin as a card. Colour roles (see the legend): green / red are ONLY price direction (up / down);
 // blue = RSI inside the alert range, orange = at the RSI level, purple = bullish divergence.
@@ -90,15 +91,48 @@ function flags(row, meta) {
   return out;
 }
 
-export function coinCard(row, meta) {
+// The coin's name (a button that copies the pair, like BTCUSDT) and, unless `withTag` is false, its TOP / CUSTOM tag.
+// `copy(symbol)` is called on a click (the page copies it and says so).
+function nameHeading(row, copy, withTag = true) {
+  return h('h3', { class: 'cc-name' },
+    h('button', {
+      class: 'cc-copy', type: 'button', title: `Click to copy ${row.symbol}`, 'aria-label': `Copy ${row.symbol}`,
+      onclick: () => copy(row.symbol),
+    }, row.symbol.replace(/USDT$/, '')),
+    withTag && row.source === 'top' ? h('span', { class: 'tag', title: 'Added automatically from the most traded coins' }, 'TOP') : null,
+    withTag && row.source === 'override' ? h('span', { class: 'tag', title: 'This coin has its own settings' }, 'CUSTOM') : null);
+}
+
+// The small default card: name, price and the trend on the coin's own chart timeframe (1h for most coins).
+// A blue outline still marks a coin whose RSI is inside its alert range. Only the small icon at the bottom right
+// opens the full details (`open(symbol)`); clicking the name copies the pair, clicking elsewhere does nothing.
+export function compactCard(row, meta, copy, open) {
+  const state = rsiState(row);
+  const frame = row.frames.find((f) => f.interval === row.interval);
+  const t = trendMark(frame ? frame.trend : null);
+  const known = !!(frame && frame.trend);
+  return h('article', { class: `coin-card compact${state.kind === 'in' ? ' in-range' : ''}` },
+    h('header', { class: 'cc-head' },
+      nameHeading(row, copy, false),
+      h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
+    h('div', { class: 'cc-foot' },
+      h('div', { class: 'cc-trend', title: known ? `Price is ${frame.trend === 'up' ? 'above' : 'below'} its EMA ${meta.trendEma} on ${row.interval}` : 'Trend unknown' },
+        h('span', { class: 'tf' }, `${row.interval} trend`),
+        h('span', { class: `tdir ${t.cls}` }, known ? `${t.text} ${frame.trend === 'up' ? 'Up' : 'Down'}` : 'No data')),
+      h('button', {
+        class: 'cc-details', type: 'button', title: 'Show the details', 'aria-label': `Show the details of ${row.symbol}`,
+        'aria-haspopup': 'dialog', onclick: () => open(row.symbol),
+      }, icon(EXPAND, 16))));
+}
+
+// The full card: RSI and its gauge, the trend on every timeframe, price changes and what was sent.
+export function detailCard(row, meta, copy) {
   const state = rsiState(row);
   const extra = flags(row, meta);
   return h('article', { class: `coin-card${state.kind === 'in' ? ' in-range' : ''}` },
     h('header', { class: 'cc-head' },
       h('div', null,
-        h('h3', { class: 'cc-name' }, row.symbol.replace(/USDT$/, ''),
-          row.source === 'top' ? h('span', { class: 'tag', title: 'Added automatically from the most traded coins' }, 'TOP') : null,
-          row.source === 'override' ? h('span', { class: 'tag', title: 'This coin has its own settings' }, 'CUSTOM') : null),
+        nameHeading(row, copy),
         h('div', { class: 'cc-sub' }, `${row.interval} chart · RSI length ${row.period}`)),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
     h('section', { class: 'cc-rsi' },

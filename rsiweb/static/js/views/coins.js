@@ -1,7 +1,7 @@
-import { h, clear } from '../dom.js';
+import { h, clear, copyText } from '../dom.js';
 import { api } from '../api.js';
-import { ago, fearClass } from '../format.js';
-import { coinCard } from './coin-card.js';
+import { ago } from '../format.js';
+import { compactCard, detailCard } from './coin-card.js';
 import { makeLegend } from './coins-legend.js';
 import { ALL_ZONES, makeZoneBar, zoneLabel, zoneOf } from './rsi-zones.js';
 
@@ -56,21 +56,26 @@ export const coinsView = {
     }, SORTS.map((s) => h('option', { value: s.id }, s.label)));
     const zones = makeZoneBar((id) => { ui.zone = id; drawZones(); drawList(); drawCount(); });
     const count = h('p', { class: 'count muted', role: 'status' });
-    const list = h('div', { class: 'coin-grid' });
-    root.append(banner, tiles, zones.el, status, legend.el, h('div', { class: 'controls' }, search, sort), count, list);
+    const list = h('div', { class: 'coin-grid compact' });
+
+    // The cards are small (name, price, trend). The full card only opens, in this dialog, from the icon on a card.
+    // The close button stays put; only the card inside is redrawn when a refresh brings new numbers.
+    let openSymbol = null;
+    const holder = h('div');
+    const detail = h('dialog', { class: 'detail-dialog', 'aria-label': 'Coin details' },
+      h('div', { class: 'detail-bar' },
+        h('button', { class: 'close-btn', type: 'button', 'aria-label': 'Close', onclick: closeDetail }, '×')),
+      holder);
+    detail.addEventListener('click', (event) => { if (event.target === detail) closeDetail(); });
+    detail.addEventListener('close', () => { openSymbol = null; });
+    root.append(banner, tiles, zones.el, status, h('div', { class: 'controls' }, search, sort),
+      h('div', { class: 'count-row' }, count, legend.button), list, legend.dialog, detail);
 
     let data = null;
 
     function drawStatus() {
-      const { meta, fearGreed } = data;
+      const { meta } = data;
       clear(status);
-      if (fearGreed) {
-        const bits = [fearGreed.label];
-        if (fearGreed.yesterday != null) bits.push(`yesterday ${fearGreed.yesterday}`);
-        if (fearGreed.weekAgo != null) bits.push(`last week ${fearGreed.weekAgo}`);
-        status.append(h('span', { class: `fg ${fearClass(fearGreed.value)}`, title: 'Crypto Fear & Greed Index, 0 = extreme fear, 100 = extreme greed' },
-          h('b', { class: 'num' }, fearGreed.value), bits.join(' · ')));
-      }
       const age = meta.updatedAt == null ? null : meta.now - meta.updatedAt;
       if (meta.refreshing) {
         const [done, total] = meta.progress;
@@ -93,8 +98,12 @@ export const coinsView = {
       status.append(h('button', { class: 'link', onclick: refreshNow }, 'Refresh now'));
 
       clear(banner);
-      if (meta.paused) banner.append(h('p', { class: 'warn' }, 'Notifications are paused. Coins are still checked, nothing is pushed to your phone.'));
       if (meta.error) banner.append(h('p', { class: 'warn err' }, meta.error));
+    }
+
+    // Clicking a coin's name copies its pair, like BTCUSDT.
+    async function copySymbol(symbol) {
+      ctx.toast((await copyText(symbol)) ? `Copied ${symbol}` : `Could not copy ${symbol}`);
     }
 
     async function refreshNow() {
@@ -141,6 +150,28 @@ export const coinsView = {
         + (ui.zone === ALL_ZONES ? '' : ` · RSI ${zoneLabel(ui.zone)}`);
     }
 
+    function openDetail(symbol) {
+      openSymbol = symbol;
+      drawDetail();
+      if (openSymbol && !detail.open) detail.showModal();
+    }
+
+    function closeDetail() {
+      openSymbol = null;
+      detail.close();
+    }
+
+    function drawDetail() {
+      clear(holder);
+      const row = openSymbol && data.rows.find((r) => r.symbol === openSymbol);
+      if (!row) {
+        openSymbol = null;
+        if (detail.open) detail.close();
+        return;
+      }
+      holder.append(detailCard(row, data.meta, copySymbol));
+    }
+
     function drawList() {
       const rows = visible();
       clear(list);
@@ -149,7 +180,7 @@ export const coinsView = {
           data.rows.length ? 'No coin matches.' : 'The coins are being read. They appear here as each one is done.'));
         return;
       }
-      for (const row of rows) list.append(coinCard(row, data.meta));
+      for (const row of rows) list.append(compactCard(row, data.meta, copySymbol, openDetail));
     }
 
     return {
@@ -161,6 +192,7 @@ export const coinsView = {
         drawZones();
         drawCount();
         drawList();
+        if (openSymbol) drawDetail();
       },
       destroy() {},
     };

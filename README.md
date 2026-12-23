@@ -266,7 +266,7 @@ stopping the website does not stop the trigger.
 `./start.sh` starts it. It reads **every coin** (yours and the top coins) once per run and uses that one reading for
 two things: your phone alerts and the dashboard. The dashboard shows each coin's RSI on its timeframe, the 30m / 1h / 4h
 RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
-how many pushes have gone out for it. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. The **Settings** page changes what you
+how many pushes have gone out for it. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. Each coin is a small card (name, price, 1h trend); the expand icon on a card opens its full details, and clicking its name copies the pair, like `BTCUSDT`. The **Settings** page changes what you
 would otherwise edit in `config.json` and changes the password, one switch, **Notifications on / paused**, mutes every
 push, and the **Server** page switches lid-closed server mode.
 
@@ -294,7 +294,7 @@ slowed down (after 5 from one address the wait grows from 1 minute to 1 hour).
 - **Pause notifications** sets `alerts.paused`: coins are still checked and tracked, but nothing is pushed, and the
   uptrend list and Fear & Greed pushes due meanwhile are skipped rather than sent late. Coins already in range when
   you resume stay quiet until they leave and come back. The iPhone snapshot, test pushes and the Mac battery alert
-  are not paused.
+  are not paused. The bell in the top bar is the switch: a plain bell = on, a crossed-out amber bell = paused.
 - **One refresh time.** `web.refresh_minutes` (default 5, 1 to 60; "Run everything every" on the Settings page) is how
   often a run happens. A run reads up to 40 coins at once at about 66 Binance requests a second, so **200 coins take
   about 10 seconds**, then the alerts are checked on the same data in a moment. "Alerts last checked" on the page is that

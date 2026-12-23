@@ -1,5 +1,7 @@
 import { api, setLoggedOutHandler } from './api.js';
 import { h, clear } from './dom.js';
+import { makeFearGreed } from './fear-greed.js';
+import { BELL, BELL_OFF, LOG_OUT, icon } from './icons.js';
 import { mountLogin } from './views/login.js';
 import { coinsView } from './views/coins.js';
 import { settingsView } from './views/settings.js';
@@ -11,7 +13,7 @@ const VIEWS = [coinsView, settingsView, serverView];
 const POLL_MS = 15000;
 
 const root = document.getElementById('app');
-let shell = null;       // { viewBox, tabs, pause, toast }
+let shell = null;       // { viewBox, tabs, fear, pause, toast }
 let current = null;     // { def, instance }
 let latest = null;      // last dashboard payload
 let timer = null;
@@ -34,6 +36,7 @@ async function poll() {
     latest = await api('/api/dashboard');
     lastError = '';
     drawPause(latest.meta);
+    shell.fear.update(latest.fearGreed || null);
     if (current && current.instance.update) current.instance.update(latest);
   } catch (err) {
     if (err.status !== 401 && err.message !== lastError) toast(err.message);
@@ -42,12 +45,15 @@ async function poll() {
 }
 
 function drawPause(meta) {
+  // A bell when notifications are on, a crossed-out bell (and amber) when paused. The words are the tooltip and the screen-reader label.
   const chip = shell.pause;
   chip.hidden = meta.paused === undefined;
-  chip.className = meta.paused ? 'chip paused' : 'chip';
+  chip.className = meta.paused ? 'icon-btn paused' : 'icon-btn';
   clear(chip);
-  chip.append(h('span', { class: 'dot' }), meta.paused ? 'Notifications paused' : 'Notifications on');
-  chip.title = meta.paused ? 'Click to turn notifications back on' : 'Click to pause all notifications';
+  chip.append(icon(meta.paused ? BELL_OFF : BELL));
+  const words = meta.paused ? 'Notifications paused. Click to turn them back on' : 'Notifications on. Click to pause all notifications';
+  chip.title = words;
+  chip.setAttribute('aria-label', words);
   chip.onclick = async () => {
     try {
       await api('/api/pause', { method: 'POST', body: { paused: !meta.paused } });
@@ -79,15 +85,17 @@ function showApp() {
   clear(root);
   const tabs = h('nav', { class: 'tabs', 'aria-label': 'Pages' },
     VIEWS.map((v) => h('a', { class: 'tab', href: `#${v.id}`, 'data-id': v.id }, v.label)));
-  const pause = h('button', { class: 'chip', type: 'button', hidden: true });
+  const fear = makeFearGreed();
+  const pause = h('button', { class: 'icon-btn', type: 'button', hidden: true });
   const viewBox = h('main');
   const toastBox = h('div', { class: 'toast', role: 'status', hidden: true });
   root.append(h('div', { class: 'wrap' },
     h('header', { class: 'top' },
       h('div', { class: 'brand' }, h('img', { src: '/favicon.svg', alt: '' }), 'RSI Alert'),
-      tabs, pause, h('button', { class: 'link', type: 'button', onclick: logout }, 'Log out')),
+      fear.el, tabs, pause,
+      h('button', { class: 'icon-btn logout', type: 'button', title: 'Log out', 'aria-label': 'Log out', onclick: logout }, icon(LOG_OUT))),
     viewBox), toastBox);
-  shell = { viewBox, tabs, pause, toast: toastBox };
+  shell = { viewBox, tabs, fear, pause, toast: toastBox };
   current = null;
   latest = null;
   openView();

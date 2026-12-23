@@ -1,21 +1,8 @@
 import { h } from '../dom.js';
 
-// "How to read these cards": remembers whether you opened or closed it.
-const KEY = 'rsi-legend';
-
-// First visit: open on a wide screen, closed on a phone (where it would push the coins far down the page).
-function wasOpen() {
-  const wide = window.matchMedia('(min-width: 820px)').matches;
-  try {
-    const saved = localStorage.getItem(KEY);
-    return saved === null ? wide : saved === 'open';
-  } catch (err) {
-    return wide;
-  }
-}
-function remember(open) {
-  try { localStorage.setItem(KEY, open ? 'open' : 'closed'); } catch (err) { /* storage blocked: fine */ }
-}
+// "How to read these cards": a small (i) button that opens the explanation in a dialog (the RSI bar, trend and price change it explains are on the full card).
+// `button` goes next to the coin count, `dialog` anywhere on the page. A native <dialog> closes on Esc,
+// keeps the keyboard inside while open and gives focus back to the button; a click on the dark area closes it too.
 
 export function makeLegend() {
   const ema = h('b', null, 'EMA 200');
@@ -27,31 +14,44 @@ export function makeLegend() {
   bar.querySelector('.gauge-band').style.width = '15%';
   bar.querySelector('.gauge-dot').style.left = '34%';
 
-  const details = h('details', { class: 'legend', open: wasOpen() },
-    h('summary', null, 'How to read these cards'),
-    h('div', { class: 'legend-grid' },
-      h('div', { class: 'lg' },
-        h('h4', null, 'RSI bar'), bar,
-        h('p', null, 'The shaded part is this coin\'s ', h('b', null, 'alert range'), ' and the dot is its current RSI. Dot inside the shade = ',
-          demo('pill in', 'In alert range'), ' = you get a push.')),
-      h('div', { class: 'lg' },
-        h('h4', null, 'Trend arrows'),
-        h('p', null, demo('tdir up', '▲ Up'), ' price is above its ', ema, ' on that timeframe.'),
-        h('p', null, demo('tdir down', '▼ Down'), ' price is below it.'),
-        h('p', { class: 'muted' }, 'The outlined box is the coin\'s own chart timeframe. The ', trendTf, ' box is the trend filter the level alert uses.')),
-      h('div', { class: 'lg' },
-        h('h4', null, 'Price change'),
-        h('p', null, demo('cval up', '▲ 2.4%'), ' the price rose over that period.'),
-        h('p', null, demo('cval down', '▼ 2.4%'), ' the price fell.'),
-        h('p', { class: 'muted' }, 'Green and red are used for nothing else.')),
-      h('div', { class: 'lg' },
-        h('h4', null, 'Alert colours'),
-        h('p', null, demo('swatch alert', ''), ' blue: RSI inside the alert range'),
-        h('p', null, demo('swatch level', ''), ' orange: RSI at your level (uptrend coins)'),
-        h('p', null, demo('swatch signal', ''), ' purple: bullish divergence'))));
-  details.addEventListener('toggle', () => remember(details.open));
+  const dialog = h('dialog', { class: 'legend-dialog', 'aria-labelledby': 'legend-title' },
+    h('div', { class: 'legend-body' },
+      h('div', { class: 'legend-head' },
+        h('h2', { id: 'legend-title' }, 'How to read these cards'),
+        h('button', { class: 'close-btn', type: 'button', 'aria-label': 'Close', onclick: () => dialog.close() }, '×')),
+      h('p', { class: 'muted legend-intro' },
+        'Each card shows the coin, its price and its trend on its own chart timeframe. Use the small expand icon on a card for the rest. ',
+        'A blue outline means its RSI is inside the alert range.'),
+      h('div', { class: 'legend-grid' },
+        h('div', { class: 'lg' },
+          h('h4', null, 'RSI bar'), bar,
+          h('p', null, 'The shaded part is this coin\'s ', h('b', null, 'alert range'), ' and the dot is its current RSI. Dot inside the shade = ',
+            demo('pill in', 'In alert range'), ' = you get a push.')),
+        h('div', { class: 'lg' },
+          h('h4', null, 'Trend arrows'),
+          h('p', null, demo('tdir up', '▲ Up'), ' price is above its ', ema, ' on that timeframe.'),
+          h('p', null, demo('tdir down', '▼ Down'), ' price is below it.'),
+          h('p', { class: 'muted' }, 'The outlined box is the coin\'s own chart timeframe. The ', trendTf, ' box is the trend filter the level alert uses.')),
+        h('div', { class: 'lg' },
+          h('h4', null, 'Price change'),
+          h('p', null, demo('cval up', '▲ 2.4%'), ' the price rose over that period.'),
+          h('p', null, demo('cval down', '▼ 2.4%'), ' the price fell.'),
+          h('p', { class: 'muted' }, 'On the cards, green and red mean nothing else.')),
+        h('div', { class: 'lg' },
+          h('h4', null, 'Alert colours'),
+          h('p', null, demo('swatch alert', ''), ' blue: RSI inside the alert range'),
+          h('p', null, demo('swatch level', ''), ' orange: RSI at your level (uptrend coins)'),
+          h('p', null, demo('swatch signal', ''), ' purple: bullish divergence')))));
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+
+  const button = h('button', {
+    class: 'info-btn', type: 'button', title: 'How to read these cards', 'aria-label': 'How to read these cards',
+    'aria-haspopup': 'dialog', onclick: () => dialog.showModal(),
+  }, 'i');
+
   return {
-    el: details,
+    button,
+    dialog,
     update(meta) {
       ema.textContent = `EMA ${meta.trendEma || 200}`;
       trendTf.textContent = meta.trendInterval || '4h';

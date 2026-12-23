@@ -1,0 +1,66 @@
+"""Paths and tunable limits of the website. Importing this module reads and writes nothing."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import rsi_alert as ra
+
+BASE_DIR = ra.BASE_DIR
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+CONFIG_PATH = ra.CONFIG_PATH
+OVERLAY_PATH = BASE_DIR / ra.OVERLAY_NAME  # the website's settings; they win over config.json
+STATE_PATH = ra.STATE_PATH                  # read only
+ENV_PATH = ra.ENV_PATH
+CACHE_PATH = BASE_DIR / "web-cache.json"    # the last table, so a restart does not start empty
+URL_PATH = BASE_DIR / "web.url"             # the current quick-tunnel address
+LOG_PATH = BASE_DIR / "web.log"
+SESSIONS_PATH = BASE_DIR / "web-sessions.json"  # logged-in devices (hashed tokens), so a restart keeps them
+
+# login
+PASSWORD_ENV_KEY = "WEB_PASSWORD_HASH"
+PBKDF2_ITERATIONS = 600_000
+MIN_PASSWORD_LENGTH = 12
+SESSION_COOKIE = "rsi_session"
+SESSION_TTL_S = 365 * 86400      # one login per device lasts a year
+MAX_SESSIONS = 20                # devices logged in at once; the oldest login makes room
+LOGIN_FREE_FAILURES = 5          # wrong passwords from one address before it is slowed down
+LOGIN_GLOBAL_PER_HOUR = 60       # wrong passwords from everyone; then nobody can try until the hour has passed
+LOGIN_TRACKED_ADDRESSES = 1000
+
+# http
+CSRF_HEADER = "X-RSI-Web"
+MAX_BODY_BYTES = 64 * 1024
+DRAIN_LIMIT_BYTES = 1024 * 1024  # an unwanted request body is read (and dropped) up to this much
+HANDLER_TIMEOUT_S = 15
+REFRESH_COOLDOWN_S = 30
+SECURITY_HEADERS = {
+    "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+CONTENT_TYPES = {  # the only file types the static server hands out
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json",
+    ".webmanifest": "application/manifest+json",
+}
+
+# table
+MIN_PASS_GAP_S = 30              # a pass that takes longer than web.refresh_minutes still waits this long
+ENGINE_STALE_S = 15 * 60         # "alerts last checked" older than this is shown as a warning
+
+# tunnel
+TUNNEL_BACKOFF_MIN_S = 5
+TUNNEL_BACKOFF_MAX_S = 60
+TUNNEL_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
+TUNNEL_NOT_A_SITE = frozenset({"https://api.trycloudflare.com"})  # cloudflared logs its own API address too
+EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")   # a LaunchAgent's PATH does not include Homebrew

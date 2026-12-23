@@ -1,0 +1,933 @@
+"""Tests for the website (rsiweb/). No network: Binance is a fake `fetch`, the HTTP server runs on a random
+loopback port in a temp folder, and cloudflared is a fake process."""
+
+import contextlib
+import dataclasses
+import http.client
+import io
+import json
+import logging
+import os
+import random
+import shutil
+import stat
+import tempfile
+import threading
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest import mock
+
+import rsi_alert as ra
+from rsiweb import cli, config
+from rsiweb.api import build_router
+from rsiweb.app import App
+from rsiweb.auth import (Auth, LoginBlocked, hash_password, parse_password_hash, session_cookie,
+                         verify_password, write_env_value)
+from rsiweb.dashboard import (DashboardStore, Refresher, compute_row, dashboard_payload, load_cache)
+from rsiweb.server import make_server, resolve_static
+from rsiweb.settings import (FIELD_GROUPS, FIELDS, apply_changes, describe_settings, flat_name, load_for_web)
+from rsiweb.state import StateReader
+from rsiweb.tunnel import Tunnel, announce_url
+
+ra.log.addHandler(logging.NullHandler())  # the code under test logs warnings on purpose; keep the output quiet
+
+PASSWORD = "correct horse battery"
+FAST_HASH = hash_password(PASSWORD, iterations=1000)  # the real 600,000 rounds would slow every test
+
+
+def walk(seed, n=400, drift=0.0):
+    rnd = random.Random(seed)
+    closes = [100.0]
+    for _ in range(n - 1):
+        closes.append(closes[-1] * (1 + drift + rnd.gauss(0, 0.01)))
+    return ra.Closes(closes)
+
+
+def candles(seed, n=400):
+    """Random-walk closes plus candle lows a little under min(previous close, close)."""
+    rnd = random.Random(seed)
+    closes, lows = [100.0], [99.5]
+    for _ in range(n - 1):
+        close = closes[-1] * (1 + rnd.gauss(0, 0.01))
+        lows.append(min(closes[-1], close) * (1 - abs(rnd.gauss(0, 0.003))))
+        closes.append(close)
+    return closes, lows
+
+
+DIV_CLOSES, DIV_LOWS = (x[:123] for x in candles(0))  # a bullish divergence confirmed on the last candle
+RISING = walk(1, drift=0.004)   # uptrend, a big 7-day gain
+FALLING = walk(2, drift=-0.004)
+
+
+def fake_fetch(series=None, fail=()):
+    """fetch(watch, closed_only) -> candles; the same series for every interval unless `series` maps one."""
+    def fetch(watch, closed_only):
+        if watch.symbol in fail:
+            raise ra.FetchError("down")
+        if isinstance(series, dict):
+            return series[watch.interval]
+        return series or RISING
+    return fetch
+
+
+def no_changes(symbols, window):
+    return {s: 1.5 for s in symbols}
+
+
+def fear_greed():
+    return ra.FearGreed(value=20, label="Extreme Fear", yesterday=25, week_ago=40)
+
+
+MINIMAL_CONFIG = """{
+  // a comment that must survive
+  "coins": ["BTCUSDT", "ETHUSDT"],
+  "rsi": {"interval": "1h", "period": 14},
+  "rsi_range": {"rsi_low": 20, "rsi_high": 80},
+  "alerts": {"range": true, "level": false, "notify": {"bark": true}},
+  "leading_rsi": {"interval": "30m"},
+  "trend": {"interval": "4h", "ema": 20}
+}
+"""
+
+
+def settings_for(tmp, text=MINIMAL_CONFIG):
+    (tmp / "config.json").write_text(text)
+    return ra.load_settings(tmp / "config.json", tmp / "none.json")
+
+
+class TempCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.config = self.tmp / "config.json"
+        self.overlay = self.tmp / "config.web.json"
+        self.config.write_text(MINIMAL_CONFIG)
+
+
+class PasswordTests(TempCase):
+    def test_hash_roundtrip_and_format(self):
+        stored = hash_password(PASSWORD, salt=b"\x01" * 16, iterations=1000)
+        self.assertTrue(stored.startswith("pbkdf2_sha256$1000$"))
+        self.assertTrue(verify_password(PASSWORD, stored))
+        self.assertFalse(verify_password(PASSWORD + "x", stored))
+        self.assertNotEqual(hash_password(PASSWORD, iterations=1000), hash_password(PASSWORD, iterations=1000))  # salted
+        self.assertNotIn(PASSWORD, stored)
+
+    def test_bad_hashes_never_verify(self):
+        for bad in ("", "plain", "md5$1$00$00", "pbkdf2_sha256$x$00$00", "pbkdf2_sha256$0$00$" + "00" * 32,
+                    "pbkdf2_sha256$1000$zz$" + "00" * 32, "pbkdf2_sha256$1000$00$00", "a$b$c"):
+            self.assertIsNone(parse_password_hash(bad), bad)
+            self.assertFalse(verify_password(PASSWORD, bad), bad)
+
+    def test_env_writer_keeps_other_lines_and_is_private(self):
+        env = self.tmp / ".env"
+        env.write_text("# keep\nBARK_KEY=abc\nWEB_PASSWORD_HASH=old\nOTHER=1\nWEB_PASSWORD_HASH=dup\n")
+        write_env_value(env, "WEB_PASSWORD_HASH", "new$value")
+        self.assertEqual(env.read_text(), "# keep\nBARK_KEY=abc\nWEB_PASSWORD_HASH=new$value\nOTHER=1\n")
+        self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+        self.assertEqual(ra.load_env(env)["WEB_PASSWORD_HASH"], "new$value")  # the alert tool's parser reads it back
+        fresh = self.tmp / "new.env"
+        write_env_value(fresh, "K", "v")
+        self.assertEqual(fresh.read_text(), "K=v\n")
+
+    def test_session_cookie_flags(self):
+        plain = session_cookie("tok", 60, secure=False)
+        self.assertIn("HttpOnly", plain)
+        self.assertIn("SameSite=Strict", plain)
+        self.assertNotIn("Secure", plain)
+        self.assertIn("Secure", session_cookie("tok", 60, secure=True))
+
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        self.auth = Auth(FAST_HASH, clock=lambda: self.now)
+
+    def test_login_logout_and_expiry(self):
+        self.assertIsNone(self.auth.login("1.1.1.1", "wrong"))
+        token = self.auth.login("1.1.1.1", PASSWORD)
+        self.assertTrue(self.auth.valid(token))
+        self.assertFalse(self.auth.valid("nope") or self.auth.valid(None) or self.auth.valid(""))
+        self.now += config.SESSION_TTL_S + 1
+        self.assertFalse(self.auth.valid(token))
+        token = self.auth.login("1.1.1.1", PASSWORD)
+        self.auth.logout(token)
+        self.assertFalse(self.auth.valid(token))
+
+    def test_wrong_passwords_slow_down_one_address_with_growing_delay(self):
+        for _ in range(config.LOGIN_FREE_FAILURES):
+            self.assertIsNone(self.auth.login("6.6.6.6", "wrong"))
+        with self.assertRaises(LoginBlocked) as cm:
+            self.auth.login("6.6.6.6", PASSWORD)  # even the right password waits
+        self.assertEqual(cm.exception.retry_after, 61)
+        self.assertTrue(self.auth.valid(self.auth.login("7.7.7.7", PASSWORD)))  # another address is unaffected
+        self.now += 61
+        self.assertIsNone(self.auth.login("6.6.6.6", "wrong"))  # one more wrong: the wait doubles
+        with self.assertRaises(LoginBlocked) as cm:
+            self.auth.login("6.6.6.6", PASSWORD)
+        self.assertEqual(cm.exception.retry_after, 121)
+        self.now += 121
+        self.assertTrue(self.auth.valid(self.auth.login("6.6.6.6", PASSWORD)))  # the right one clears the count
+        self.assertIsNone(self.auth.login("6.6.6.6", "wrong"))
+
+    def test_global_limit_stops_everyone_for_the_hour(self):
+        for i in range(config.LOGIN_GLOBAL_PER_HOUR):
+            self.assertIsNone(self.auth.login(f"10.0.0.{i}", "wrong"))
+        with self.assertRaises(LoginBlocked):
+            self.auth.login("9.9.9.9", PASSWORD)
+        self.now += 3601
+        self.assertTrue(self.auth.valid(self.auth.login("9.9.9.9", PASSWORD)))
+
+    def test_session_count_is_capped(self):
+        tokens = []
+        for _ in range(config.MAX_SESSIONS + 3):
+            self.now += 1
+            tokens.append(self.auth.login("1.1.1.1", PASSWORD))
+        self.assertFalse(self.auth.valid(tokens[0]))
+        self.assertTrue(self.auth.valid(tokens[-1]))
+
+
+class PersistentSessionTests(TempCase):
+    """One login per device: the session file keeps it across restarts, safely."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "web-sessions.json"
+        self.now = 1000.0
+
+    def auth(self, stored=FAST_HASH):
+        return Auth(stored, clock=lambda: self.now, sessions_path=self.path)
+
+    def test_a_login_survives_a_restart_for_a_year(self):
+        token = self.auth().login("1.1.1.1", PASSWORD)
+        self.assertTrue(self.auth().valid(token))          # a new Auth = the site restarted
+        self.now += 364 * 86400
+        self.assertTrue(self.auth().valid(token))
+        self.now += 2 * 86400
+        self.assertFalse(self.auth().valid(token))
+
+    def test_the_file_is_private_and_holds_no_usable_token(self):
+        auth = self.auth()
+        token = auth.login("1.1.1.1", PASSWORD)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        text = self.path.read_text()
+        self.assertNotIn(token, text)
+        self.assertNotIn(FAST_HASH, text)
+        stolen_copy = json.loads(text)
+        digest = next(iter(stolen_copy["sessions"]))
+        self.assertFalse(self.auth().valid(digest))         # the stored digest is not itself a login
+
+    def test_changing_the_password_logs_everyone_out(self):
+        token = self.auth().login("1.1.1.1", PASSWORD)
+        other = hash_password("a different password!", iterations=1000)
+        self.assertFalse(self.auth(other).valid(token))
+        self.assertFalse(self.auth().valid(token))           # and the old file content is not revived later
+
+    def test_logout_is_remembered_and_a_broken_file_is_harmless(self):
+        auth = self.auth()
+        keep, drop = auth.login("1.1.1.1", PASSWORD), auth.login("1.1.1.1", PASSWORD)
+        auth.logout(drop)
+        again = self.auth()
+        self.assertTrue(again.valid(keep))
+        self.assertFalse(again.valid(drop))
+        for junk in ("{ nope", "[]", '{"password": 1}', '{"password": "x", "sessions": 5}', ""):
+            self.path.write_text(junk)
+            self.assertFalse(self.auth().valid(keep), junk)
+        self.assertTrue(self.auth().login("1.1.1.1", PASSWORD))  # and a login rewrites it cleanly
+
+    def test_unwritable_path_only_costs_the_restart_login(self):
+        auth = Auth(FAST_HASH, clock=lambda: self.now, sessions_path=self.tmp / "missing-dir" / "s.json")
+        token = auth.login("1.1.1.1", PASSWORD)
+        self.assertTrue(auth.valid(token))
+
+
+class StateReaderTests(TempCase):
+    def test_missing_half_written_and_changed_files(self):
+        reader = StateReader(self.tmp / "state.json")
+        self.assertEqual((reader.read(), reader.last_check()), ({}, None))
+        path = self.tmp / "state.json"
+        path.write_text(json.dumps({"a": {"checked_at": "2026-12-23T10:00:00+00:00"},
+                                    "b": {"checked_at": "2026-12-23T11:00:00+00:00"},
+                                    "__top_coins__": {"fetched_at": 1}, "c": {"rsi": 1}}))
+        self.assertEqual(reader.last_check(), 1798023600.0)  # 11:00 UTC, the newer of the two
+        path.write_text("{ half")
+        os.utime(path, (1, 1))
+        self.assertIn("a", reader.read())  # unreadable: the last good copy
+        path.write_text(json.dumps({"z": {}}))
+        os.utime(path, (2, 2))
+        self.assertEqual(list(reader.read()), ["z"])
+
+
+class ComputeRowTests(TempCase):
+    def row(self, series=None, symbol="BTCUSDT", settings=None, fail=(), source="coin"):
+        settings = settings or settings_for(self.tmp)
+        watch = next(w for w in settings.watches if w.symbol == symbol)
+        return compute_row(watch, settings, source, fake_fetch(series, fail), lambda s: None,
+                           {"1h": {symbol: 0.4}, "7d": {symbol: 12.0}}, 5000.0)
+
+    def test_row_matches_the_alert_code(self):
+        settings = settings_for(self.tmp)
+        row = self.row(settings=settings)
+        watch = settings.watches[0]
+        rsi = ra.wilder_rsi(RISING, watch.period)
+        self.assertAlmostEqual(row["rsi"], rsi)
+        self.assertEqual(row["inRange"], watch.low <= rsi <= watch.high)
+        self.assertEqual((row["symbol"], row["interval"], row["low"], row["high"], row["source"]),
+                         ("BTCUSDT", "1h", 20.0, 80.0, "coin"))
+        self.assertEqual(row["price"], RISING[-1])
+        self.assertEqual([f["interval"] for f in row["frames"]], ["30m", "1h", "4h"])
+        self.assertEqual(row["trend"], ra.own_trend(RISING, settings))
+        self.assertEqual(row["changes"]["1h"], 0.4)  # ticker value
+        self.assertEqual(row["changes"]["4h"], ra.change_minutes(RISING, "1h", 240))  # candle fallback
+        self.assertEqual(row["updatedAt"], 5000.0)
+        json.dumps(row)  # plain data only
+
+    def test_in_range_uses_the_coins_own_band(self):
+        settings = settings_for(self.tmp)
+        rsi = ra.wilder_rsi(RISING, 14)
+        tight = dataclasses.replace(settings.watches[0], low=rsi - 1, high=rsi + 1)
+        self.assertTrue(compute_row(tight, settings, "coin", fake_fetch(), lambda s: None, {}, 1.0)["inRange"])
+        outside = dataclasses.replace(settings.watches[0], low=rsi + 5, high=rsi + 9)
+        self.assertFalse(compute_row(outside, settings, "coin", fake_fetch(), lambda s: None, {}, 1.0)["inRange"])
+
+    def test_level_status_names_the_rule_that_fails(self):
+        rsi = ra.wilder_rsi(FALLING, 14)
+        text = MINIMAL_CONFIG.replace('"leading_rsi"', f'"rsi_level": {{"level": {rsi:.4f}, "tolerance": 1, "min_gain_7d": 10}}, "leading_rsi"')
+        settings = settings_for(self.tmp, text)
+        row = self.row(FALLING, settings=settings)
+        self.assertTrue(row["level"]["atLevel"])
+        self.assertFalse(row["level"]["ok"])
+        self.assertIn("7d", row["level"]["reason"])
+        far = settings_for(self.tmp, MINIMAL_CONFIG.replace('"leading_rsi"', '"rsi_level": {"level": 99.9, "tolerance": 0.1}, "leading_rsi"'))
+        self.assertEqual(self.row(RISING, settings=far)["level"], {"atLevel": False, "ok": False, "reason": None})
+
+    def test_level_ok_when_every_rule_passes(self):
+        gain = ra.change_pct(RISING, "1h", 7)
+        self.assertGreater(gain, 10)
+        rsi = ra.wilder_rsi(RISING, 14)
+        text = MINIMAL_CONFIG.replace('"leading_rsi": {"interval": "30m"}', f'"rsi_level": {{"level": {rsi:.4f}, "tolerance": 2, "min_gain_7d": 0}}, "leading_rsi": {{"interval": "30m"}}')
+        settings = settings_for(self.tmp, text)
+        # same candles on every interval: the leading RSI equals the RSI, which is not strictly above it
+        self.assertIn("not above", self.row(RISING, settings=settings)["level"]["reason"])
+        faster = {"30m": walk(5, drift=0.02), "1h": RISING, "4h": RISING}
+        self.assertGreater(ra.wilder_rsi(faster["30m"], 14), rsi)
+        self.assertEqual(self.row(faster, settings=settings)["level"], {"atLevel": True, "ok": True, "reason": None})
+
+    def test_divergence_is_reported_with_its_numbers(self):
+        settings = settings_for(self.tmp)
+        series = ra.Closes(DIV_CLOSES, DIV_LOWS)
+        expected = ra.divergence_of(series, settings.watches[0], settings)
+        self.assertIsNotNone(expected)  # the fixture is a divergence confirmed on its last candle
+        row = self.row(series, settings=settings)
+        self.assertEqual(row["divergence"], {"prevRsi": expected.prev_rsi, "rsi": expected.rsi,
+                                             "prevLow": expected.prev_low, "low": expected.low,
+                                             "candlesAgo": expected.candles_ago})
+        self.assertLess(row["divergence"]["low"], row["divergence"]["prevLow"])
+        self.assertGreater(row["divergence"]["rsi"], row["divergence"]["prevRsi"])
+        self.assertIsNone(self.row(RISING, settings=settings)["divergence"])
+
+    def test_unreadable_intervals_leave_gaps_and_no_data_at_all_is_none(self):
+        settings = settings_for(self.tmp)
+
+        def only_own(watch, closed_only):
+            if watch.interval != "1h":
+                raise ra.FetchError("no")
+            return RISING
+        watch = settings.watches[0]
+        row = compute_row(watch, settings, "coin", only_own, lambda s: None, {}, 1.0)
+        self.assertEqual([(f["interval"], f["rsi"] is None) for f in row["frames"]],
+                         [("30m", True), ("1h", False), ("4h", True)])
+        self.assertIsNone(row["trend"])
+        self.assertIsNone(self.row(fail=("BTCUSDT",)))
+
+
+class RefresherTests(TempCase):
+    def make(self, text=MINIMAL_CONFIG, **kw):
+        self.config.write_text(text)
+        self.store = DashboardStore()
+        self.state = StateReader(self.tmp / "state.json")
+        stop = threading.Event()
+        args = dict(fetch=fake_fetch(), fetch_changes=no_changes, fetch_fear_greed=fear_greed,
+                    fetch_top=lambda: ["BTCUSDT", "SOLUSDT", "DOGEUSDT", "PEPEUSDT"], sleep=lambda s: None,
+                    clock=lambda: 777.0, cache_path=self.tmp / "web-cache.json")
+        args.update(kw)
+        return Refresher(self.store, lambda: load_for_web(self.config, self.overlay), self.state, stop,
+                         threading.Event(), **args)
+
+    def test_pass_fills_the_table_and_saves_a_cache(self):
+        refresher = self.make()
+        refresher.run_pass()
+        view = self.store.view()
+        self.assertEqual(sorted(r["symbol"] for r in view["rows"]), ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual((view["updatedAt"], view["failed"], view["refreshing"], view["error"]), (777.0, 0, False, None))
+        self.assertEqual(view["fearGreed"], {"value": 20, "label": "Extreme Fear", "yesterday": 25, "weekAgo": 40})
+        fresh = DashboardStore()
+        load_cache(fresh, self.tmp / "web-cache.json")
+        self.assertEqual(len(fresh.view()["rows"]), 2)
+        self.assertEqual(fresh.view()["updatedAt"], 777.0)
+
+    def test_top_coins_are_added_and_labelled(self):
+        text = MINIMAL_CONFIG.replace('"rsi":', '"top_coins": {"enabled": true, "total": 4, "exclude": ["PEPEUSDT"]}, "coin_overrides": {"ETHUSDT": {"interval": "4h"}}, "rsi":')
+        refresher = self.make(text)
+        refresher.run_pass()
+        rows = {r["symbol"]: r for r in self.store.view()["rows"]}
+        self.assertEqual(sorted(rows), ["BTCUSDT", "DOGEUSDT", "ETHUSDT", "SOLUSDT"])
+        self.assertEqual({k: v["source"] for k, v in rows.items()},
+                         {"BTCUSDT": "coin", "ETHUSDT": "override", "SOLUSDT": "top", "DOGEUSDT": "top"})
+        self.assertEqual(rows["ETHUSDT"]["interval"], "4h")
+
+    def test_ranking_from_state_json_is_used_and_state_is_never_written(self):
+        import time
+        state_path = self.tmp / "state.json"
+        state_path.write_text(json.dumps({ra.TOP_COINS_KEY: {"symbols": ["ADAUSDT"], "fetched_at": int(time.time())}}))
+        before = state_path.read_bytes()
+        text = MINIMAL_CONFIG.replace('"rsi":', '"top_coins": {"enabled": true, "total": 3}, "rsi":')
+
+        def never():
+            raise AssertionError("the saved ranking is fresh")
+        refresher = self.make(text, fetch_top=never)
+        refresher.run_pass()
+        self.assertIn("ADAUSDT", {r["symbol"] for r in self.store.view()["rows"]})
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_one_failing_coin_is_counted_and_keeps_its_old_row(self):
+        refresher = self.make()
+        refresher.run_pass()
+        old = {r["symbol"]: r for r in self.store.view()["rows"]}
+        refresher.fetch = fake_fetch(fail=("ETHUSDT",))
+        refresher.clock = lambda: 888.0
+        refresher.run_pass()
+        view = self.store.view()
+        rows = {r["symbol"]: r for r in view["rows"]}
+        self.assertEqual(view["failed"], 1)
+        self.assertEqual(rows["ETHUSDT"]["updatedAt"], 777.0)  # stale but still shown
+        self.assertEqual(rows["BTCUSDT"]["updatedAt"], 888.0)
+        self.assertEqual(old["ETHUSDT"], rows["ETHUSDT"])
+
+    def test_a_coin_that_raises_does_not_stop_the_table(self):
+        real = fake_fetch()
+
+        def boom(watch, closed_only):
+            if watch.symbol == "BTCUSDT":
+                raise RuntimeError("bug")
+            return real(watch, closed_only)
+        refresher = self.make(fetch=boom)
+        with self.assertLogs("rsi_alert", "ERROR"):
+            refresher.run_pass()
+        self.assertEqual([r["symbol"] for r in self.store.view()["rows"]], ["ETHUSDT"])
+        self.assertEqual(self.store.view()["failed"], 1)
+
+    def test_removed_coins_leave_the_table_and_fear_greed_survives_a_failed_fetch(self):
+        refresher = self.make()
+        refresher.run_pass()
+        self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": ["BTCUSDT"]'))
+
+        def down():
+            raise ra.FetchError("down")
+        refresher.fetch_fear_greed = down
+        with self.assertLogs("rsi_alert", "WARNING"):
+            refresher.run_pass()
+        view = self.store.view()
+        self.assertEqual([r["symbol"] for r in view["rows"]], ["BTCUSDT"])
+        self.assertEqual(view["fearGreed"]["value"], 20)
+
+    def test_broken_settings_keep_the_last_table_and_show_why(self):
+        refresher = self.make()
+        refresher.run_pass()
+        self.config.write_text('{"coins": ')
+        with self.assertLogs("rsi_alert", "ERROR"):
+            refresher.run_pass()
+        view = self.store.view()
+        self.assertEqual(len(view["rows"]), 2)
+        self.assertIn("not valid JSON", view["error"])
+        self.config.write_text(MINIMAL_CONFIG)
+        refresher.run_pass()
+        self.assertIsNone(self.store.view()["error"])
+
+    def test_refresh_interval_follows_the_setting(self):
+        refresher = self.make(MINIMAL_CONFIG.replace('"coins"', '"web": {"refresh_minutes": 17}, "coins"'))
+        refresher.run_pass()
+        self.assertEqual(refresher.minutes, 17)
+
+    def test_run_loop_stops_and_wakes(self):
+        refresher = self.make()
+        refresher.stop_event.set()
+        refresher.run()  # returns at once
+        self.assertEqual(self.store.view()["rows"], [])
+
+
+class PayloadTests(TempCase):
+    def test_alert_counters_come_from_state_json_at_request_time(self):
+        settings = settings_for(self.tmp, MINIMAL_CONFIG.replace('"level": false', '"level": true, "divergence": true'))
+        store = DashboardStore()
+        watch = settings.watches[0]
+        store.put(compute_row(watch, settings, "coin", fake_fetch(), lambda s: None, {}, 10.0))
+        state = StateReader(self.tmp / "state.json")
+        (self.tmp / "state.json").write_text(json.dumps({
+            watch.key: {"inside": True, "alerts": 2, "checked_at": "2026-12-23T10:00:00+00:00"},
+            ra.level_state_key(watch, settings): {"inside": True, "alerts": 1},
+            ra.divergence_state_key(watch): {"inside": False, "alerts": 3}}))
+        payload = dashboard_payload(store, state, settings, None, 20.0)
+        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "divergence": 0})
+        meta = payload["meta"]
+        self.assertEqual((meta["now"], meta["paused"], meta["levelAlert"], meta["alertLimit"]), (20.0, False, True, 3))
+        self.assertEqual(meta["engineLastRun"], 1798020000.0)  # 2026-12-23 10:00 UTC
+        later = dashboard_payload(store, state, settings, None, 1798020000.0 + 120)["meta"]
+        self.assertFalse(later["engineStale"])
+        self.assertTrue(dashboard_payload(store, state, settings, None, 1798020000.0 + 3600)["meta"]["engineStale"])
+        json.dumps(payload)
+
+    def test_broken_settings_still_give_a_payload(self):
+        payload = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), None, "bad config", 1.0)
+        self.assertEqual(payload["rows"], [])
+        self.assertEqual(payload["meta"]["error"], "settings: bad config")
+        self.assertNotIn("paused", payload["meta"])
+
+
+class SettingsTests(TempCase):
+    def test_describe_marks_overridden_values_and_keeps_both(self):
+        self.overlay.write_text(json.dumps({"rsi_range": {"rsi_high": 60}, "alerts": {"paused": True}, "coins": ["SOLUSDT"]}))
+        data = describe_settings(self.config, self.overlay)
+        fields = {f["key"]: f for g in data["groups"] for f in g["fields"]}
+        self.assertEqual((fields["rsi_range.rsi_high"]["value"], fields["rsi_range.rsi_high"]["base"],
+                          fields["rsi_range.rsi_high"]["overridden"]), (60, 80, True))
+        self.assertEqual((fields["rsi_range.rsi_low"]["value"], fields["rsi_range.rsi_low"]["overridden"]), (20, False))
+        self.assertTrue(fields["alerts.paused"]["value"])
+        self.assertEqual(fields["web.refresh_minutes"]["value"], 5)  # the default when no file sets it
+        self.assertEqual((data["coins"]["value"], data["coins"]["base"], data["coins"]["overridden"]),
+                         (["SOLUSDT"], ["BTCUSDT", "ETHUSDT"], True))
+        self.assertEqual(fields["rsi.interval"]["choices"][:3], ["1m", "3m", "5m"])
+        self.assertEqual((fields["rsi.period"]["min"], fields["rsi.period"]["max"]), (2, 200))
+        json.dumps(data)
+
+    def test_apply_writes_only_the_overlay(self):
+        before = self.config.read_text()
+        apply_changes({"rsi_range.rsi_high": 60, "alerts.level": True, "coins": ["ADAUSDT"],
+                       "coin_overrides": {"ADAUSDT": {"interval": "4h"}}}, [], self.config, self.overlay)
+        self.assertEqual(self.config.read_text(), before)  # comments untouched
+        saved = json.loads(self.overlay.read_text())
+        self.assertEqual(saved["rsi_range"], {"rsi_high": 60})
+        settings = ra.load_settings(self.config, self.overlay)
+        self.assertEqual([(w.symbol, w.interval, w.low, w.high) for w in settings.watches], [("ADAUSDT", "4h", 20, 60)])
+        self.assertTrue(settings.level_enabled)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["config.json", "config.web.json"])  # no .tmp left
+
+    def test_invalid_change_writes_nothing_and_names_the_setting(self):
+        apply_changes({"rsi_range.rsi_high": 60}, [], self.config, self.overlay)
+        saved = self.overlay.read_text()
+        for values, expect in (({"rsi_range.rsi_low": 90}, "rsi_low"), ({"rsi.period": 1}, "period"),
+                               ({"alerts.range": "yes"}, "alerts.range"), ({"web.refresh_minutes": 0}, "web.refresh_minutes"),
+                               ({"coins": []}, "coins"), ({"trend.daily_list_times": ["25:00"]}, "trend.daily_list_times")):
+            with self.assertRaises(ra.ConfigError, msg=values) as cm:
+                apply_changes(values, [], self.config, self.overlay)
+            self.assertIn(expect, str(cm.exception))
+        self.assertEqual(self.overlay.read_text(), saved)
+        self.assertFalse((self.tmp / "config.web.json.tmp").exists())
+
+    def test_only_listed_settings_can_be_changed(self):
+        for key in ("web.port", "alerts.notify", "rsi.market", "nope.nope", "top_coins_enabled", "__proto__"):
+            with self.assertRaises(ra.ConfigError, msg=key):
+                apply_changes({key: 1}, [], self.config, self.overlay)
+            with self.assertRaises(ra.ConfigError, msg=key):
+                apply_changes({}, [key], self.config, self.overlay)
+        self.assertFalse(self.overlay.exists())
+
+    def test_reset_hands_a_setting_back_and_an_empty_overlay_is_deleted(self):
+        apply_changes({"rsi_range.rsi_high": 60, "alerts.paused": True}, [], self.config, self.overlay)
+        apply_changes({}, ["rsi_range.rsi_high"], self.config, self.overlay)
+        self.assertEqual(json.loads(self.overlay.read_text()), {"alerts": {"paused": True}})
+        apply_changes({"coins": ["XRPUSDT"]}, ["alerts.paused"], self.config, self.overlay)
+        apply_changes({}, ["coins"], self.config, self.overlay)
+        self.assertFalse(self.overlay.exists())
+        self.assertEqual(ra.load_settings(self.config, self.overlay).watches[1].symbol, "ETHUSDT")
+
+    def test_every_field_matches_the_alert_tools_own_default(self):
+        settings = settings_for(self.tmp)
+        attr = {"alerts.range": "range_enabled", "alerts.level": "level_enabled", "alerts.divergence": "divergence_enabled",
+                "alerts.daily_trend_list": "daily_trend_enabled", "alerts.fear_greed": "fear_greed_enabled",
+                "alerts.paused": "paused", "other.alerts_per_entry": "alerts_per_entry",
+                "other.use_closed_candle": "use_closed_candle", "rsi_level.level": "rsi_level",
+                "rsi_level.tolerance": "rsi_level_tolerance", "rsi_level.min_gain_7d": "rsi_level_min_gain_7d",
+                "leading_rsi.interval": "leading_rsi_interval", "divergence.max_age": "divergence_max_age",
+                "trend.interval": "trend_interval", "trend.ema": "trend_ema", "fear_greed.every_days": "fear_greed_every_days",
+                "top_coins.enabled": "top_coins_enabled", "top_coins.total": "top_coins_total",
+                "web.refresh_minutes": "web_refresh_minutes"}
+        explicit = {"alerts.range", "rsi.interval", "rsi.period", "rsi_range.rsi_low", "rsi_range.rsi_high",
+                    "leading_rsi.interval", "trend.interval", "trend.ema"}  # set in MINIMAL_CONFIG
+        for key, name in attr.items():
+            if key not in explicit:
+                self.assertEqual(FIELDS[key].default, getattr(settings, name), key)
+        self.assertEqual(FIELDS["other.alert_once_per_entry"].default, not settings.repeat_alerts)
+        self.assertEqual(FIELDS["fear_greed.start_date"].default, settings.fear_greed_start.isoformat())
+        self.assertEqual(FIELDS["top_coins.exclude"].default, sorted(settings.top_coins_exclude))
+        self.assertEqual([tuple(map(int, t.split(":"))) for t in FIELDS["trend.daily_list_times"].default],
+                         list(settings.daily_trend_times))
+        self.assertEqual([tuple(map(int, t.split(":"))) for t in FIELDS["fear_greed.times"].default],
+                         list(settings.fear_greed_times))
+
+    def test_saving_back_every_value_the_page_shows_is_always_valid(self):
+        data = describe_settings(self.config, self.overlay)
+        values = {f["key"]: f["value"] for g in data["groups"] for f in g["fields"]}
+        values["coins"] = data["coins"]["value"]
+        apply_changes(values, [], self.config, self.overlay)
+        self.assertEqual(ra.load_settings(self.config, self.overlay).watches[0].symbol, "BTCUSDT")
+
+    def test_field_table_is_consistent_with_rsi_alert(self):
+        keys = [f.key for _, fields in FIELD_GROUPS for f in fields]
+        self.assertEqual(len(keys), len(set(keys)))
+        for key in keys:
+            self.assertTrue(flat_name(key))  # raises KeyError when rsi_alert.CONFIG_SECTIONS lacks it
+        kinds = {"bool", "int", "float", "choice", "times", "date", "symbols"}
+        self.assertTrue({f.kind for f in FIELDS.values()} <= kinds)
+
+
+class StaticTests(TempCase):
+    def test_only_known_files_inside_the_folder(self):
+        static = self.tmp / "static"
+        (static / "js").mkdir(parents=True)
+        (static / "index.html").write_text("<p>hi</p>")
+        (static / "js" / "a.js").write_text("1")
+        (static / ".secret.html").write_text("x")
+        (static / "notes.txt").write_text("x")
+        (self.tmp / "outside.html").write_text("x")
+        self.assertEqual(resolve_static(static, "/")[1], "text/html; charset=utf-8")
+        self.assertEqual(resolve_static(static, "/js/a.js")[1], "text/javascript; charset=utf-8")
+        for bad in ("/js", "/nope.js", "/.secret.html", "/notes.txt", "/../outside.html", "/js/../../outside.html",
+                    "/%2e%2e/outside.html", "/js/%2e%2e/%2e%2e/outside.html", "/a%00.js", "\\outside.html", "//", "/js/"):
+            self.assertIsNone(resolve_static(static, bad), bad)
+
+    def test_the_real_page_files_exist_and_use_no_inline_code(self):
+        index = (config.STATIC_DIR / "index.html").read_text()
+        self.assertNotIn("onclick=", index)
+        self.assertNotIn("<style", index)
+        self.assertEqual(index.count("<script"), 1)
+        self.assertIn('<script type="module" src="/js/main.js">', index)
+        for url in ("/", "/style.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js",
+                    "/js/views/login.js", "/js/views/coins.js", "/js/views/settings.js"):
+            self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)
+
+
+class HttpTests(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.env_secret = "abcdefgh12345678"  # a Bark key that must never reach a browser
+        self.store = DashboardStore()
+        self.app = App(auth=Auth(FAST_HASH), store=self.store, state=StateReader(self.tmp / "state.json"),
+                       wake=threading.Event(), config_path=self.config, overlay_path=self.overlay)
+        settings = settings_for(self.tmp)
+        self.store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(), lambda s: None, {}, 10.0))
+        self.server = make_server(self.app, build_router(), 0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+        self.cookie = None
+
+    def call(self, method, path, body=None, headers=None, csrf=True, cookie=True, raw=None, ctype="application/json"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        head = dict(headers or {})
+        if csrf:
+            head["X-RSI-Web"] = "1"
+        if cookie and self.cookie:
+            head["Cookie"] = self.cookie
+        payload = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        if payload is not None:
+            head["Content-Type"] = ctype
+        conn.request(method, path, payload, head)
+        res = conn.getresponse()
+        data = res.read()
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            parsed = data
+        return res.status, {k.lower(): v for k, v in res.getheaders()}, parsed
+
+    def login(self, **kw):
+        status, headers, _ = self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False, **kw)
+        self.assertEqual(status, 200)
+        self.cookie = headers["set-cookie"].split(";")[0]
+        return headers["set-cookie"]
+
+    def test_page_is_served_with_security_headers(self):
+        status, headers, body = self.call("GET", "/", csrf=False, cookie=False)
+        self.assertEqual(status, 200)
+        self.assertIn(b"RSI Alert", body)
+        self.assertIn("script-src 'self'", headers["content-security-policy"])
+        self.assertIn("frame-ancestors 'none'", headers["content-security-policy"])
+        self.assertEqual((headers["x-content-type-options"], headers["x-frame-options"], headers["cache-control"]),
+                         ("nosniff", "DENY", "no-store"))
+        self.assertTrue(headers["content-type"].startswith("text/html"))
+        self.assertEqual(self.call("GET", "/js/main.js", csrf=False, cookie=False)[1]["content-type"],
+                         "text/javascript; charset=utf-8")
+        for bad in ("/../config.json", "/%2e%2e/config.json", "/config.json", "/.env", "/rsiweb/auth.py", "/state.json"):
+            self.assertEqual(self.call("GET", bad, csrf=False, cookie=False)[0], 404, bad)
+        status, _, body = self.call("HEAD", "/", csrf=False, cookie=False)
+        self.assertEqual((status, body), (200, b""))
+
+    def test_everything_but_login_needs_a_session(self):
+        for method, path in (("GET", "/api/dashboard"), ("GET", "/api/settings"), ("PUT", "/api/settings"),
+                             ("POST", "/api/pause"), ("POST", "/api/refresh"), ("POST", "/api/logout")):
+            status, _, body = self.call(method, path, {} if method != "GET" else None, cookie=False)
+            self.assertEqual(status, 401, path)
+        self.assertEqual(self.call("GET", "/api/session", cookie=False)[2], {"authenticated": False})
+        self.cookie = "rsi_session=forged"
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 401)
+
+    def test_login_flow_and_cookie_flags(self):
+        status, _, body = self.call("POST", "/api/login", {"password": "wrong password"}, cookie=False)
+        self.assertEqual((status, body["error"]), (401, "wrong password"))
+        for bad in ({}, {"password": ""}, {"password": 5}, {"password": "x" * 300}):
+            self.assertEqual(self.call("POST", "/api/login", bad, cookie=False)[0], 400, bad)
+        cookie = self.login()
+        for flag in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={365 * 86400}"):
+            self.assertIn(flag, cookie)
+        self.assertNotIn("Secure", cookie)  # plain http on loopback
+        self.assertEqual(self.call("GET", "/api/session")[2], {"authenticated": True})
+        status, _, data = self.call("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["rows"][0]["symbol"], "BTCUSDT")
+        self.assertEqual(self.call("POST", "/api/logout", {})[0], 200)
+        self.assertEqual(self.call("GET", "/api/dashboard")[0], 401)
+        # through the tunnel (https) the cookie is Secure
+        status, headers, _ = self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False,
+                                       headers={"X-Forwarded-Proto": "https"})
+        self.assertIn("Secure", headers["set-cookie"])
+
+    def test_wrong_passwords_are_throttled_per_address_from_cloudflare_header(self):
+        attacker = {"CF-Connecting-IP": "203.0.113.9"}
+        for _ in range(config.LOGIN_FREE_FAILURES):
+            self.assertEqual(self.call("POST", "/api/login", {"password": "no no no no"}, cookie=False, headers=attacker)[0], 401)
+        status, headers, body = self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False, headers=attacker)
+        self.assertEqual(status, 429)
+        self.assertGreater(int(headers["retry-after"]), 0)
+        self.assertIn("try again", body["error"])
+        self.assertEqual(self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False,
+                                   headers={"CF-Connecting-IP": "198.51.100.1"})[0], 200)
+        # a made-up address header is ignored
+        self.assertEqual(self.call("POST", "/api/login", {"password": PASSWORD}, cookie=False,
+                                   headers={"CF-Connecting-IP": "not an ip"})[0], 200)
+
+    def test_changes_need_our_header_and_the_same_origin(self):
+        self.login()
+        self.assertEqual(self.call("POST", "/api/pause", {"paused": True}, csrf=False)[0], 403)
+        self.assertEqual(self.call("PUT", "/api/settings", {"values": {}}, csrf=False)[0], 403)
+        self.assertEqual(self.call("POST", "/api/pause", {"paused": True}, headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertFalse(self.overlay.exists())
+        ok = self.call("POST", "/api/pause", {"paused": True}, headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(ok[0], 200)
+        self.assertEqual(self.call("POST", "/api/login", {"password": PASSWORD}, csrf=False, cookie=False)[0], 403)
+
+    def test_bad_bodies(self):
+        self.login()
+        self.assertEqual(self.call("PUT", "/api/settings", raw=b"{}", ctype="text/plain")[0], 415)
+        self.assertEqual(self.call("PUT", "/api/settings", raw=b"{nope")[0], 400)
+        self.assertEqual(self.call("PUT", "/api/settings", raw=b"[1]")[0], 400)
+        self.assertEqual(self.call("PUT", "/api/settings", raw=b"x" * (config.MAX_BODY_BYTES + 1))[0], 413)
+        self.assertEqual(self.call("PUT", "/api/settings", {"values": [1]})[0], 400)
+        self.assertEqual(self.call("PUT", "/api/settings", {"reset": [1]})[0], 400)
+        self.assertEqual(self.call("POST", "/api/pause", {"paused": "yes"})[0], 400)
+
+    def test_settings_roundtrip_and_error_messages(self):
+        self.login()
+        status, _, data = self.call("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["groups"][0]["title"], "Notifications")
+        status, _, data = self.call("PUT", "/api/settings", {"values": {"rsi_range.rsi_high": 55, "alerts.level": True}})
+        self.assertEqual(status, 200)
+        fields = {f["key"]: f for g in data["groups"] for f in g["fields"]}
+        self.assertEqual((fields["rsi_range.rsi_high"]["value"], fields["rsi_range.rsi_high"]["overridden"]), (55, True))
+        self.assertTrue(self.app.wake.is_set())  # the table is recomputed with the new settings
+        self.assertEqual(ra.load_settings(self.config, self.overlay).watches[0].high, 55)
+        status, _, body = self.call("PUT", "/api/settings", {"values": {"rsi_range.rsi_low": 90}})
+        self.assertEqual(status, 400)
+        self.assertIn("rsi_low", body["error"])
+        status, _, body = self.call("PUT", "/api/settings", {"values": {"web.port": 99}})
+        self.assertEqual((status, body["error"]), (400, "web.port: unknown setting"))
+        status, _, data = self.call("PUT", "/api/settings", {"values": {}, "reset": ["rsi_range.rsi_high", "alerts.level"]})
+        self.assertEqual(status, 200)
+        self.assertFalse(self.overlay.exists())
+
+    def test_pause_switch_is_what_the_alert_run_reads(self):
+        self.login()
+        self.assertFalse(ra.load_settings(self.config, self.overlay).paused)
+        self.assertEqual(self.call("POST", "/api/pause", {"paused": True})[2], {"paused": True})
+        self.assertTrue(ra.load_settings(self.config, self.overlay).paused)
+        self.assertTrue(self.call("GET", "/api/dashboard")[2]["meta"]["paused"])
+        self.call("POST", "/api/pause", {"paused": False})
+        self.assertFalse(ra.load_settings(self.config, self.overlay).paused)
+        self.assertEqual(json.loads(self.overlay.read_text()), {"alerts": {"paused": False}})  # explicit, not removed
+
+    def test_a_broken_config_does_not_take_the_page_down(self):
+        self.login()
+        self.config.write_text("{ broken")
+        status, _, data = self.call("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertIn("settings:", data["meta"]["error"])
+        self.assertEqual(self.call("GET", "/api/settings")[0], 500)
+
+    def test_refresh_has_a_cooldown(self):
+        self.login()
+        self.assertEqual(self.call("POST", "/api/refresh", {})[0], 200)
+        self.assertTrue(self.app.wake.is_set())
+        self.assertEqual(self.call("POST", "/api/refresh", {})[0], 429)
+
+    def test_unknown_routes_and_methods(self):
+        self.login()
+        self.assertEqual(self.call("GET", "/api/nothing")[0], 404)
+        self.assertEqual(self.call("DELETE", "/api/settings")[0], 405)
+        self.assertEqual(self.call("POST", "/api/dashboard", {})[0], 405)
+        self.assertEqual(self.call("POST", "/", {})[0], 405)
+        self.assertEqual(self.call("OPTIONS", "/api/dashboard")[0], 405)
+
+    def test_no_secret_or_hash_ever_reaches_the_browser(self):
+        self.login()
+        env = self.tmp / ".env"
+        env.write_text(f"BARK_KEY={self.env_secret}\nWEB_PASSWORD_HASH={FAST_HASH}\n")
+        for path in ("/api/dashboard", "/api/settings", "/api/session"):
+            status, headers, body = self.call("GET", path)
+            text = json.dumps(body) + json.dumps(headers)
+            for secret in (self.env_secret, FAST_HASH, PASSWORD, "pbkdf2"):
+                self.assertNotIn(secret, text, path)
+
+    def test_server_listens_on_loopback_only(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+
+class TunnelTests(TempCase):
+    class FakeProc:
+        def __init__(self, lines, code=1):
+            self.stderr = iter(lines)
+            self.code = code
+
+        def wait(self):
+            return self.code
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            pass
+
+    def run_tunnel(self, procs, find=lambda: "/usr/bin/cloudflared"):
+        stop = threading.Event()
+        urls = []
+        popen_calls = []
+
+        def popen(cmd, **kw):
+            popen_calls.append((cmd, kw))
+            if not procs:
+                stop.set()
+                return self.FakeProc([])
+            return procs.pop(0)
+
+        def on_url(url):
+            urls.append(url)
+        tunnel = Tunnel(8765, on_url, stop, popen=popen, find=find)
+        stop.wait = lambda timeout=None: stop.is_set()  # no real waiting between restarts
+        with self.assertLogs("rsi_alert", "WARNING"):
+            tunnel.run()
+        return urls, popen_calls
+
+    def test_url_is_read_from_cloudflared_output_and_restarts_report_the_new_one(self):
+        urls, calls = self.run_tunnel([
+            self.FakeProc(["INF Starting\n", "INF |  https://quiet-lion-1234.trycloudflare.com  |\n", "more\n"]),
+            self.FakeProc(["https://other-fox-9.trycloudflare.com\n"])])
+        self.assertEqual(urls, ["https://quiet-lion-1234.trycloudflare.com", "https://other-fox-9.trycloudflare.com"])
+        cmd = calls[0][0]
+        self.assertEqual(cmd, ["/usr/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8765"])
+
+    def test_lines_that_only_look_like_urls_are_ignored(self):
+        urls, _ = self.run_tunnel([self.FakeProc(["failed: Post https://api.trycloudflare.com\n", "https://evil.example.com/trycloudflare.com\n",
+                                                  "http://a.trycloudflare.com\n", "https://-x.trycloudflare.com\n"])])
+        self.assertEqual(urls, [])
+
+    def test_cloudflareds_own_warnings_and_registration_are_logged(self):
+        proc = self.FakeProc(["2026-12-23T20:00:00Z INF Registered tunnel connection connIndex=0 location=khi01\n",
+                              "2026-12-23T20:00:01Z ERR Failed to dial a quic connection error=timeout\n",
+                              "2026-12-23T20:00:02Z WRN retrying\n", "2026-12-23T20:00:03Z INF boring line\n"])
+        stop = threading.Event()
+        calls = []
+
+        def popen(cmd, **kw):
+            calls.append(cmd)
+            if len(calls) > 1:
+                stop.set()
+                return self.FakeProc([])
+            return proc
+        tunnel = Tunnel(8765, lambda u: None, stop, popen=popen, find=lambda: "/x/cloudflared")
+        stop.wait = lambda timeout=None: stop.is_set()
+        with self.assertLogs("rsi_alert", "INFO") as logs:
+            tunnel.run()
+        text = "\n".join(logs.output)
+        self.assertIn("Registered tunnel connection", text)
+        self.assertIn("Failed to dial a quic connection", text)
+        self.assertIn("retrying", text)
+        self.assertNotIn("boring line", text)
+
+    def test_missing_cloudflared_is_logged_not_fatal(self):
+        stop = threading.Event()
+        tunnel = Tunnel(8765, lambda u: None, stop, find=lambda: None)
+        stop.wait = lambda timeout=None: stop.set() or True
+        with self.assertLogs("rsi_alert", "ERROR") as logs:
+            tunnel.run()
+        self.assertIn("cloudflared not found", logs.output[0])
+
+    def test_address_is_saved_and_pushed_only_when_it_changes(self):
+        path = self.tmp / "web.url"
+        pushed = []
+        with self.assertLogs("rsi_alert", "INFO"):
+            announce_url("https://a-b.trycloudflare.com", path, pushed.append)
+            announce_url("https://a-b.trycloudflare.com", path, pushed.append)
+            announce_url("https://c-d.trycloudflare.com", path, pushed.append)
+        self.assertEqual(pushed, ["https://a-b.trycloudflare.com", "https://c-d.trycloudflare.com"])
+        self.assertEqual(path.read_text(), "https://c-d.trycloudflare.com\n")
+
+
+class CliTests(TempCase):
+    def test_set_password_from_a_pipe_writes_a_hash_not_the_password(self):
+        env = self.tmp / ".env"
+        env.write_text("BARK_KEY=abcdefgh12345678\n")
+        with mock.patch("sys.stdin", io.StringIO("a long enough password\n")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.set_password(env), 0)
+        text = env.read_text()
+        self.assertNotIn("a long enough password", text)
+        self.assertIn("BARK_KEY=abcdefgh12345678", text)
+        stored = ra.load_env(env)[config.PASSWORD_ENV_KEY]
+        self.assertTrue(verify_password("a long enough password", stored))
+
+    def test_short_or_mismatched_passwords_are_refused(self):
+        env = self.tmp / ".env"
+        with mock.patch("sys.stdin", io.StringIO("short\n")), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.set_password(env), 2)
+        self.assertIn("at least 12", err.getvalue())
+        self.assertFalse(env.exists())
+        tty = mock.Mock(isatty=lambda: True)
+        answers = iter(["first password 1", "second password 2"])
+        with mock.patch("sys.stdin", tty), mock.patch("getpass.getpass", lambda prompt: next(answers)):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.set_password(env), 2)
+        self.assertIn("differ", err.getvalue())
+
+    def test_serving_without_a_password_is_refused(self):
+        with mock.patch.object(cli.ra, "load_env", return_value={}), \
+                mock.patch.object(cli.ra, "setup_logging"), \
+                self.assertLogs("rsi_alert", "ERROR") as logs:
+            self.assertEqual(cli.main([]), 2)
+        self.assertIn("no website password", logs.output[0])
+
+
+class SmokeAgainstTheRealConfig(unittest.TestCase):
+    """The repo's own config.json must load for the website, with and without an overlay."""
+
+    def test_real_config_loads(self):
+        settings, overrides = load_for_web(config.CONFIG_PATH, Path("/nonexistent/config.web.json"))
+        self.assertGreater(len(settings.watches), 0)
+        self.assertEqual(settings.web_port, 8765)
+        describe_settings(config.CONFIG_PATH, Path("/nonexistent/config.web.json"))
+
+
+if __name__ == "__main__":
+    unittest.main()

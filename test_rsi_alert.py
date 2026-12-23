@@ -430,6 +430,69 @@ class ConfigTests(unittest.TestCase):
             self.load({**self.BASE, "coins": ["BTCUSDT"], "market": "futures", "top_coins": {"enabled": True}})
         self.assertIn('needs rsi.market "spot"', str(cm.exception))
 
+    def load_with_overlay(self, base_text, overlay):
+        """config.json text + config.web.json (dict, or None for no file) in one temp dir."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config.json"
+            p.write_text(base_text)
+            if overlay is not None:
+                (Path(d) / ra.OVERLAY_NAME).write_text(json.dumps(overlay) if isinstance(overlay, dict) else overlay)
+            return ra.load_settings(p), p.read_text()
+
+    def test_web_overlay_wins_over_config_json_and_leaves_its_comments_alone(self):
+        text = ('{ // my notes\n'
+                '  "coins": ["BTCUSDT", "ETHUSDT"], // keep\n'
+                '  "rsi": {"interval": "1h"},\n'
+                '  "rsi_range": {"rsi_low": 20, "rsi_high": 30},\n'
+                '  "alerts": {"range": true, "level": false, "notify": {"bark": true}}\n'
+                '}')
+        plain, _ = self.load_with_overlay(text, None)
+        self.assertEqual((plain.watches[0].low, plain.range_enabled, plain.level_enabled, plain.paused),
+                         (20, True, False, False))
+        overlay = {"rsi_range": {"rsi_low": 25}, "alerts": {"level": True, "paused": True},
+                   "coins": ["SOLUSDT"], "coin_overrides": {"SOLUSDT": {"interval": "4h"}}}
+        s, after = self.load_with_overlay(text, overlay)
+        self.assertEqual([(w.symbol, w.low, w.high, w.interval) for w in s.watches], [("SOLUSDT", 25, 30, "4h")])
+        self.assertEqual((s.range_enabled, s.level_enabled, s.paused, s.notify_bark), (True, True, True, True))
+        self.assertEqual(after, text)  # config.json itself is never rewritten
+        # an overlay that uses the flat names still lands on the same setting
+        s, _ = self.load_with_overlay(text, {"level_alert": True})
+        self.assertTrue(s.level_enabled)
+        # explicit overlay path (the website validates a candidate this way); a missing file is no overlay
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config.json"
+            p.write_text(text)
+            self.assertEqual(ra.load_settings(p, Path(d) / "nope.json").watches[0].symbol, "BTCUSDT")
+            cand = Path(d) / "candidate.json"
+            cand.write_text('{"rsi_range": {"rsi_high": 99}}')
+            self.assertEqual(ra.load_settings(p, cand).watches[0].high, 99)
+
+    def test_web_overlay_errors_name_the_setting_or_the_file(self):
+        text = ('{"coins": ["BTCUSDT"], "rsi": {"interval": "1h"}, "rsi_range": {"rsi_low": 0, "rsi_high": 30}, '
+                '"alerts": {"level": true}}')
+        for overlay, expect in (({"rsi_range": {"nope": 1}}, "rsi_range.nope"),
+                                ({"alerts": {"level": "yes"}}, "alerts.level"),
+                                ({"web": {"port": 80}}, "web.port"),
+                                ('{"alerts": ', "config.web.json is not valid JSON"),
+                                ('[1]', "config.web.json must contain a JSON object")):
+            with self.assertRaises(ra.ConfigError, msg=overlay) as cm:
+                self.load_with_overlay(text, overlay)
+            self.assertIn(expect, str(cm.exception))
+
+    def test_paused_and_web_keys(self):
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
+        self.assertEqual((s.paused, s.web_port, s.web_refresh_minutes), (False, 8765, 5))
+        s = self.load({**self.BASE, "coins": ["BTCUSDT"], "alerts": {"paused": True},
+                       "web": {"port": 9000, "refresh_minutes": 15}})
+        self.assertEqual((s.paused, s.web_port, s.web_refresh_minutes), (True, 9000, 15))
+        for bad in ({"port": 1023}, {"port": 65536}, {"port": "8765"}, {"port": True},
+                    {"refresh_minutes": 0}, {"refresh_minutes": 61}, {"refresh_minutes": 2.5}, {"nope": 1}):
+            with self.assertRaises(ra.ConfigError, msg=bad) as cm:
+                self.load({**self.BASE, "coins": ["BTCUSDT"], "web": bad})
+            self.assertIn("web", str(cm.exception))
+        with self.assertRaises(ra.ConfigError):
+            self.load({**self.BASE, "coins": ["BTCUSDT"], "alerts": {"paused": "true"}})
+
     def test_alerts_per_entry(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
         self.assertEqual((s.alerts_per_entry, s.max_alerts_per_entry), (3, 3))
@@ -924,6 +987,40 @@ SNAP_UP = [float(i + 1) for i in range(300)]       # RSI 100, above EMA 200
 
 def _no_changes(symbols, window):
     raise ra.FetchError("ticker down")
+
+
+class TickerBatchTests(unittest.TestCase):
+    def test_calls_are_split_at_100_symbols_and_merged(self):
+        symbols = [f"C{i}USDT" for i in range(250)]
+        calls = []
+
+        def fetch(batch, window):
+            calls.append((window, len(batch)))
+            return {s: 1.0 for s in batch}
+        out = ra.snapshot_changes(symbols, fetch, lambda s: None)
+        self.assertEqual([n for w, n in calls if w == "1h"], [100, 100, 50])
+        self.assertEqual(sorted(out), ["1d", "1h", "4h", "7d"])
+        self.assertTrue(all(len(v) == 250 for v in out.values()))
+        calls.clear()
+        ra.snapshot_changes(symbols[:31], fetch, lambda s: None)
+        self.assertEqual(calls, [("1h", 31), ("4h", 31), ("1d", 31), ("7d", 31)])  # the phone snapshot: one call per window
+
+    def test_a_failed_batch_only_costs_its_own_coins(self):
+        symbols = [f"C{i}USDT" for i in range(150)]
+
+        def fetch(batch, window):
+            if "C0USDT" in batch:
+                raise ra.FetchError("bad symbol")
+            return {s: 2.0 for s in batch}
+        with self.assertLogs("rsi_alert", "WARNING") as logs:
+            out = ra.snapshot_changes(symbols, fetch, lambda s: None)
+        self.assertEqual(sorted(out["1h"]), sorted(symbols[100:]))
+        self.assertIn("for 100 coins", logs.output[0])
+
+        def always_down(batch, window):
+            raise ra.FetchError("down")
+        with self.assertLogs("rsi_alert", "WARNING"):
+            self.assertEqual(ra.snapshot_changes(symbols[:50], always_down, lambda s: None), {})  # candles for all
 
 
 class SnapshotTests(unittest.TestCase):
@@ -1849,6 +1946,31 @@ class MainFlowTests(unittest.TestCase):
         # the "Run workflow" button: sends now, whatever the time or the switch
         self.assertEqual(self.run_main(2026, 12, 21, 3, 0, "--fear-greed-now",
                                        config=dict(c, fear_greed_alert=False)), (0, ["fear"]))
+
+    def test_paused_run_sends_nothing_but_keeps_tracking_and_skips_scheduled_lists(self):
+        once = dict(self.config, alert_once_per_entry=True, fear_greed_alert=True, fear_greed_times=["00:00"],
+                    fear_greed_every_days=1, fear_greed_start_date="2026-12-19")
+        paused = dict(once, notifications_paused=True)
+        code, kinds = self.run_main(2026, 12, 19, 0, 3, config=paused)
+        self.assertEqual((code, kinds), (0, []))
+        st = self.state()
+        self.assertEqual(st["__daily_trend__"], {"last_slot": "2026-12-19 00:00"})  # done, not queued
+        self.assertEqual(st["__fear_greed__"], {"last_slot": "2026-12-19 00:00"})
+        btc = [v for k, v in st.items() if k.startswith("spot:BTCUSDT")][0]
+        self.assertEqual((btc["inside"], btc["alerts"]), (True, 1))  # muted: counted as already alerted
+        # resumed: the coins that are still in range stay quiet and no late list comes
+        self.assertEqual(self.run_main(2026, 12, 19, 0, 8, config=once), (0, []))
+        # explicit commands are not paused
+        self.run_main(2026, 12, 19, 0, 9, "--trend-now", config=paused)
+        self.assertEqual(len(self.pushes), 1)
+        self.run_main(2026, 12, 19, 0, 9, "--test-notify", config=paused)
+        self.assertEqual(len(self.pushes), 1)
+        self.run_main(2026, 12, 19, 0, 9, "--fear-greed-now", config=paused)
+        self.assertEqual(self.kinds(), ["fear"])
+
+    def test_paused_stops_the_hourly_fear_greed_command_too(self):
+        c = dict(self.fng_config(), notifications_paused=True)
+        self.assertEqual(self.run_main(2026, 12, 20, 23, 4, "--fear-greed-due", config=c), (0, []))
 
     def test_fear_greed_fetch_failure_is_retried_on_the_mac(self):
         from unittest import mock

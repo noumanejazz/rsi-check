@@ -31,7 +31,10 @@
     "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
     "fear_greed": true,        // crypto Fear & Greed Index push (settings in fear_greed)
     // Channels. Bark is the only one that works reliably in Pakistan.
-    "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
+    "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false },
+    // true = mute everything: coins are still checked (and shown on the website) but no push is sent,
+    // and the scheduled lists are skipped, not sent late. The website's pause switch sets this.
+    "paused": false
   },
 
   // ─── RSI: shared by every alert, keep it the same as TradingView ────────
@@ -93,6 +96,14 @@
     "times": ["23:00"],          // one or more 24h "HH:MM", e.g. ["09:00", "23:00"]
     "every_days": 1,             // 1 = every day, 2 = every 2 days ... 7 = once a week
     "start_date": "2026-12-20"   // first day it sends; every_days counts from this day
+  },
+
+  // ─── Website (webapp.py, ./web.sh on) ───────────────────────────────────
+  // Dashboard of every coin plus these settings. Changes made on the website are saved to config.web.json
+  // and win over this file; delete a key there (or use "reset" on the website) to go back to this file.
+  "web": {
+    "port": 8765,               // listens on 127.0.0.1 only; the tunnel makes it reachable (1024..65535)
+    "refresh_minutes": 5        // how often the coin table is recomputed (1..60)
   },
 
   // ─── Other ──────────────────────────────────────────────────────────────

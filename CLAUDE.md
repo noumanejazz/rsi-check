@@ -29,6 +29,13 @@ Optional **iPhone trigger** (macOS launchd deployment only): an iPhone Shortcut 
 🟢 (only with a regular bullish divergence on its own interval, owner's choice: not hidden divergence) + symbol + price,
 RSI + trend on 30m / 1h / 4h, and 1h / 4h / 1d / 7d price change. Owner's choices: the Mac does it, **not GitHub Actions**.
 
+Optional **website** (macOS launchd deployment only, `./web.sh on`): a dashboard of every coin (RSI, 30m/1h/4h trend,
+price changes, in range / at level / divergence, pushes sent) plus a settings page and a switch that mutes every push.
+Owner's choices: the audience is the owner alone (one password, no accounts), reached through a free Cloudflare quick
+tunnel (random address that changes when the tunnel restarts, each new one pushed through Bark) rather than a domain;
+settings are saved to an overlay file so `config.json` keeps its comments; "notifications off" means paused (mute),
+not queued.
+
 On a MacBook in lid-closed server mode, the lid watcher also sends a **critical** Bark push (🪫, rings on silent)
 when the Mac battery drops to 20 % and to 10 % on battery power (`rsi_alert.py --battery-alert`).
 
@@ -39,7 +46,8 @@ TradingView's RSI and EMA exactly (same length, source = close, chart timeframe)
 
 - **Python standard library only.** No pip dependencies. Must run on **Python 3.9** (macOS system
   `python3`) and newer. Keep `from __future__ import annotations`; use `typing.Dict/List/Optional`,
-  no `match`, no `X | Y` at runtime.
+  no `match`, no `X | Y` at runtime. The website (`rsiweb/`) follows the same rule: no framework, no CDN, no build
+  step; the one outside program is the optional `cloudflared` binary (Homebrew), and the site works without it.
 - **Spot market by default.** Futures support exists in code but the owner does not use it.
 - **Notifications: Bark only.** Telegram is blocked in Pakistan (TLS interference). ntfy's iOS
   pushes only appear when the app is open. Keep those notifiers but leave them off.
@@ -117,6 +125,39 @@ long-lived process must not share `rsi_alert.log`'s rotating handler). Like the 
 `NTFY_TOPIC`. A snapshot takes about 70 s for 31 coins (93 klines calls + 4 ticker calls + 1 Fear & Greed call, with
 `REQUEST_GAP_S`) and arrives as two Bark pushes `(1/2)`, `(2/2)` because it is over `BARK_MAX_CHARS`.
 
+**Website (macOS launchd deployment, opt-in).** `./web.sh on|off|status|password` installs the LaunchAgent
+`com.chnoumanejaz.rsiweb` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, `PATH` with Homebrew, stdout `/dev/null`,
+stderr `web.err.log`, own log `web.log`) running `webapp.py` (the `rsiweb/` package, see "rsiweb layout"). Independent of
+`install.sh` / `uninstall.sh`, like the menu bar icon and the trigger. It listens on **127.0.0.1 only** (`web.port`, default
+8765); `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>` (supervised, restart backoff 5..60 s, found in
+`PATH` or `/opt/homebrew/bin`) makes it public. The `https://*.trycloudflare.com` address (never Cloudflare's own `api.`
+one) goes to `web.url` and, when it changed, to the phone through Bark (group `rsi-web`).
+- **Login:** `WEB_PASSWORD_HASH` in `.env` (PBKDF2-HMAC-SHA256, 600k rounds, salted, min 12 characters), written by
+  `webapp.py --set-password`, which reads a terminal prompt or one stdin line, never an argument; `web.sh` needs a terminal
+  for it. One login per device lasts a year (max 20 devices, the oldest login makes room); sessions live in `web-sessions.json`
+  (0600, gitignored, only a SHA-256 of each token) so a restart keeps them, and changing the password discards them all. Wrong passwords: from the 6th per address (`CF-Connecting-IP`, validated as
+  an IP, else the socket address) the wait doubles from 60 s to 1 h; 60 wrong an hour from everyone blocks all logins.
+- **Security rules to keep:** loopback bind; cookie `HttpOnly; SameSite=Strict` (+ `Secure` when `X-Forwarded-Proto` is
+  https); every POST/PUT needs `X-RSI-Web: 1` and a same-origin `Origin`; body cap 64 KB; static files only from
+  `rsiweb/static` with known extensions (no hidden files, no traversal); CSP `default-src 'none'; script-src 'self'; ...`, so
+  no inline `<script>` or `style=` anywhere, and page text is set with `textContent` / `h()` (never `innerHTML`); no
+  secret, hash or `.env` value in any response; the editable settings are the whitelist in `rsiweb/settings.py`.
+- **Never writes `state.json`** (the alert run replaces it atomically; two writers would race). It reads it read-only
+  (`StateReader`) for the push counters and "alerts last checked", and keeps its own `web-cache.json`.
+- **The table** is its own `Refresher` thread (own Binance calls, so the alert path is untouched): per coin
+  `snapshot_frames()` (30m/1h/4h RSI + trend), `snapshot_changes()` for all spot coins, the Fear & Greed call, rows
+  replaced one coin at a time, every `web.refresh_minutes`. The rules it shows are the alerts' own functions
+  (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`), pinned by tests against the alert code.
+- **Settings overlay:** `load_settings(path, overlay_path=None)` also reads `config.web.json` next to `path` (missing is
+  fine), flattens it like `config.json` and lets its keys replace the same keys. The website only ever writes that file
+  (`apply_changes`: validate a candidate with `load_settings` first, atomic replace, file deleted when empty);
+  `config.json` is never rewritten. A hand edit of a key that the overlay also sets is shadowed; the page shows "set on
+  website" with a "Use config.json" link.
+- **Pause** = `alerts.paused`: `main()` runs `run_check(settings, None, state)` (state still advances and counts as
+  alerted, so resuming does not fire for coins already in range), records due trend / Fear & Greed slots without sending
+  them, and `--fear-greed-due` returns early. `--snapshot-now`, `--trend-now`, `--fear-greed-now`, `--test-notify`, the
+  iPhone trigger and the battery alert still send.
+
 **Lid-closed server mode (MacBook only, opt-in, macOS launchd deployment only).** `install.sh` offers it (default No)
 only when `ioreg -r -k AppleClamshellState` finds a lid and stdin is a TTY. `server-mode.sh on|off|status` does the work:
 - `on`: `sudo pmset -a disablesleep 1` plus `sudo pmset -c sleep 0`. The originals (`SleepDisabled` from `pmset -g`,
@@ -162,15 +203,19 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (157 tests, no network) |
-| `test_lidwatch.py` | unittest suite for the shell scripts (54 tests, incl. menubar.sh, trigger.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
+| `test_rsi_alert.py` | unittest suite (164 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (63 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_lidwatch.py` | unittest suite for the shell scripts (64 tests, incl. menubar.sh, trigger.sh, web.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
-| `.env.example` | Template for local secrets (`BARK_KEY`, optional ntfy/Telegram) |
+| `.env.example` | Template for local secrets (`BARK_KEY`, `WEB_PASSWORD_HASH`, optional ntfy/Telegram) |
 | `.github/workflows/*.yml` | GitHub Actions schedules |
 | `install.sh` / `uninstall.sh` | macOS launchd install (writes plist via `plistlib`); uninstall also runs `server-mode.sh off` |
 | `menubar.sh` / `menubar/RSIMenu.swift` | Menu bar icon `on\|off\|status`: builds the Swift app, LaunchAgent at login |
 | `trigger.sh` | iPhone trigger `on\|off\|status`: LaunchAgent running `rsi_alert.py --listen` |
+| `web.sh` | Website `on\|off\|status\|password`: LaunchAgent running `webapp.py` |
+| `webapp.py` | The command that runs the website (thin; the code is in `rsiweb/`) |
+| `rsiweb/` | The website package (layout below) and `rsiweb/static/`, the browser app |
 | `server-mode.sh` | Lid-closed server mode `on\|off\|status` (pmset, Low Power Mode sudoers rule, lid watcher agent) |
 | `lidwatch.sh` | Lid watcher loop run by `com.chnoumanejaz.lidwatch` |
 | `README.md` | User-facing setup guide |
@@ -179,7 +224,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 
 Top to bottom:
 1. **Config**: `Watch` (one coin's settings, `key` used for state), `Settings`, `load_settings()`
-   (`strip_json_comments()`, `flatten_config()` for the sections, then top-level defaults + `coin_overrides`,
+   (`read_config_file()` for `config.json` and the website's `config.web.json` overlay, `strip_json_comments()`,
+   `flatten_config()` for the sections, then top-level defaults + `coin_overrides`,
    strict validation with `section.key` names in errors, `_get_bool` rejects `"false"` strings),
    `load_env()` (`.env` then real env vars win).
 2. **HTTP**: `http_request()` retries network errors, 418/429 (honours `Retry-After`) and 5xx with
@@ -214,7 +260,7 @@ Top to bottom:
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only; `group` from
    `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`, `rsi-divergence`,
-   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-test`; iOS stacks notifications per group),
+   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-web`, `rsi-test`; iOS stacks notifications per group),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`; for Bark by `_chunk_blocks()`
    (only between blank-line separated blocks, so a coin never straddles two pushes) with ` (i/n)` added to the title.
@@ -237,8 +283,8 @@ Top to bottom:
    (state key `div:<watch.key>`; per-coin failures are isolated; on a
    failed notify, alerted coins are not marked so the next run retries; the 4h trend and the leading RSI are each
    fetched at most once per coin per run and only for coins that need them (an alerted coin, or one at the level);
-   `level_skip()` checks the level rules cheapest first (7d, then leading RSI, then 4h trend) and logs which one
-   failed; the level RSI is the range alert's RSI, so no extra klines call; level state keys are
+   `level_skip_reason()` (module level, shared with the website; `run_check`'s `level_skip` passes it lazy fetchers) checks
+   the level rules cheapest first (7d, then leading RSI, then 4h trend) and says which one failed; the level RSI is the range alert's RSI, so no extra klines call; level state keys are
    `level:<watch.key>:<level>+-<tol>` and the level state stores "at level AND every level rule holds"; every range,
    level and divergence state entry also has `alerts`, the pushes sent since the condition began: `alert_due()` sends
    while it is below `max_alerts_per_entry`, `condition_state()` resets it to 0 when the condition ends, `_unmark_alert()`
@@ -248,10 +294,10 @@ Top to bottom:
    late, never twice), `send_daily_trend()`. Fear & Greed: `pk_now()`,
    `fear_greed_day()`, `fear_greed_due_this_hour()` (GitHub, stateless), `due_fear_greed_slot()` (Mac, state key
    `__fear_greed__`, shares `_due_slot()` with the trend list), `send_fear_greed()`. Snapshot: `collect_snapshot()`
-   (one klines call per `snapshot_intervals()` = {`leading_rsi_interval`, own, `trend_interval`} per unique coin, each
+   (`snapshot_frames()` per coin, shared with the website: one klines call per `snapshot_intervals()` = {`leading_rsi_interval`, own, `trend_interval`} per unique coin, each
    giving RSI + trend; price, `divergence_of()` and the fallback `change_minutes()` from the own-interval candles; the
    changes come from `fetch_rolling_changes()`: Binance `/api/v3/ticker?symbols=[...]&windowSize=1h|4h|1d|7d&type=MINI`,
-   one call per window for all spot coins (one bad symbol fails the whole call, then candles are used); a coin fails only
+   one call per window per batch of at most `TICKER_MAX_SYMBOLS` = 100 spot coins, Binance's limit (one bad symbol fails its whole batch, whose coins then use candles); a coin fails only
    when every RSI is missing), `send_snapshot()` (also fetches Fear & Greed, left out on failure; sends even when every
    coin failed, so the phone always gets an answer). iPhone trigger: `trigger_topic()`, `parse_trigger_line()`, `trigger_command()`
    (`TRIGGER_COMMANDS`), `listen()` (injected `open_stream` / `sleep` / `clock` / `code_changed` / `restart`), `CodeWatcher`,
@@ -259,6 +305,40 @@ Top to bottom:
 
 Exit codes: `0` ok, `1` partial failure (some coin or notification failed), `2` config error.
 A red GitHub Actions run means exit code 1 or 2.
+
+## rsiweb layout (the website)
+
+One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra`), never copied.
+
+| Module | Concern |
+|---|---|
+| `config.py` | Paths and every tunable limit (no side effects) |
+| `auth.py` | Password hash / verify, `.env` writer, `Auth` (sessions, login slowdown), session cookie |
+| `state.py` | `StateReader`: read-only, mtime-cached `state.json`, `last_check()` |
+| `dashboard.py` | `compute_row()` (one coin), `DashboardStore`, `Refresher` thread, `dashboard_payload()`, cache file |
+| `settings.py` | `FIELD_GROUPS` (what the page may change), `describe_settings()`, `apply_changes()`, `load_for_web()` |
+| `app.py` | `App`: the services the handlers share (auth, store, state reader, wake event, paths, clock) |
+| `server.py` | `Request` / `Response` / `HttpError` / `Router`, the `BaseHTTPRequestHandler` glue (CSRF, login check, static files) |
+| `api.py` | The `/api/*` endpoints, `build_router()` is the route table |
+| `tunnel.py` | `cloudflared` supervisor, `announce_url()`, `push_url()` |
+| `cli.py` | `main()`: `--set-password`, `--check`, `--no-tunnel`, wiring and signals |
+| `static/` | `index.html`, `style.css`, `favicon.svg`, `js/` ES modules (below) |
+
+Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, pause
+chip), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
+`views/login.js`, `views/coins.js`, `views/settings.js` + `settings-fields.js` + `settings-coins.js`. A view exports
+`{ id, label, mount(root, ctx) -> { update?(dashboard), destroy?() } }`.
+
+**To add a feature**
+- *An API endpoint*: write `def name(app, req) -> Response` in `api.py` (raise `HttpError(status, message)` for
+  errors; `req.json()` reads the body) and add one line in `build_router()`. Test it in `test_webapp.py` `HttpTests`.
+- *A setting the page can change*: the key must exist in `rsi_alert.CONFIG_SECTIONS` and be validated in
+  `load_settings()`; then add one `Field` in `settings.py` (a test checks its default against the alert tool's own).
+- *A page*: add `static/js/views/<name>.js` and list it in `VIEWS` in `main.js`.
+- *Data for the page*: compute it in `dashboard.py` (one row field, or another store next to `DashboardStore`) and add
+  it to `dashboard_payload()`; never call Binance from a request handler.
+- *A background job*: a thread started in `cli.main()` next to the `Refresher`, sharing data through `App`.
+- Keep modules to one concern; tests use injected `fetch` / `sleep` / `clock`, never the network.
 
 ## Config reference (`config.json`)
 
@@ -285,10 +365,15 @@ commented in `config.json`.
 | `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; `trend_ema` on the coin's own candles also gives the push's 1h trend |
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
 | `alerts.fear_greed` | `fear_greed_alert` (default false) | Fear & Greed push on/off |
+| `alerts.paused` | `notifications_paused` (default false) | mute every scheduled push; set by the website's switch (see Pause) |
+| `web.port` / `web.refresh_minutes` | `web_port` (1024..65535, default 8765) / `web_refresh_minutes` (1..60, default 5) | the website's loopback port and how often it recomputes its table; `web.port` is not editable on the website |
 | `fear_greed.times` / `.every_days` / `.start_date` | `fear_greed_times` (default `["23:00"]`, PKT) / `fear_greed_every_days` (1..7, default 1) / `fear_greed_start_date` (`YYYY-MM-DD`, default 2026-01-01) | send days = start_date + k * every_days |
 | `other.alerts_per_entry` | `alerts_per_entry` (0..100, default 3) | pushes per coin and alert type while the condition holds, then quiet until it ends; 0 = every run |
 | `other.alert_once_per_entry` | `alert_once_per_entry` | true = 1 push per entry (`Settings.max_alerts_per_entry` = 1), overrides `alerts_per_entry` |
 | `other.use_closed_candle` | `use_closed_candle` | false = live candle, matches what TradingView shows now |
+
+`config.web.json` (the website's overlay, gitignored) uses the same sections and wins key by key; `alerts.notify`,
+`rsi.market` and `web.port` are deliberately not editable from the website.
 
 Owner's TradingView RSI setup for reference: RSI length 18, source close, chart timeframe 1h,
 bands 20 / 30 / 70. Read `config.json` for the current values rather than assuming.
@@ -296,7 +381,10 @@ bands 20 / 30 / 70. Read `config.json` for the current values rather than assumi
 ## Commands
 
 ```bash
-python3 -m unittest -v test_rsi_alert.py test_lidwatch.py   # run before every commit
+python3 -m unittest -v test_rsi_alert.py test_lidwatch.py test_webapp.py   # run before every commit
+./web.sh status                            # website state, port, tunnel address (read-only)
+python3 webapp.py --no-tunnel              # run the website in the foreground, local only (needs a password set)
+python3 webapp.py --check                  # exit 0 and print the port when the website can start
 ./server-mode.sh status                    # lid-closed server mode state (read-only)
 ./menubar.sh status                        # menu bar icon state (read-only)
 python3 rsi_alert.py --dry-run             # live RSI + trend for every coin, sends and saves nothing
@@ -324,7 +412,7 @@ Locally, `--dry-run` / `--test-notify` need `BARK_KEY` in `.env` (dry run only w
   `fetch`, or monkeypatch `rsi_alert.http_request`. Note that default arguments bind module paths at
   import time; for full `main()` simulations copy `rsi_alert.py` to a temp dir and import it there.
 - Run the suite on Python 3.9 as well when touching syntax or typing (e.g.
-  `uv run --python 3.9 --no-project python -m unittest test_rsi_alert.py test_lidwatch.py`).
+  `uv run --python 3.9 --no-project python -m unittest test_rsi_alert.py test_lidwatch.py test_webapp.py`).
 - Shell scripts: `set -euo pipefail`, bash 3.2 compatible (macOS `/bin/bash`; no `${var,,}`, no empty arrays under
   `set -u`). Check with `bash -n` and `uvx --from shellcheck-py shellcheck -x *.sh` (must be clean).
 - Keep notification lines short enough for a phone (the message test asserts <= 45 chars per line).

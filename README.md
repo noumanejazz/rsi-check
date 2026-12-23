@@ -17,6 +17,8 @@ combined message, never one per coin (plus an optional market-wide Fear & Greed 
 6. **Spot snapshot on demand** (optional, Mac only): send "notify" from your iPhone (one tap or "Hey Siri") and get
    the Fear & Greed mood plus every coin's price, 30m/1h/4h RSI with trends, 1h/4h/1d/7d change and a 🟢 on coins with
    a bullish divergence. See [iPhone trigger](#iphone-trigger-snapshot-on-demand).
+7. **Website** (optional, Mac only): every coin with its RSI, trend and alert status, and a settings page, in any
+   browser with nothing to install, plus one switch that mutes every push. See [Website](#website-every-coin-and-your-settings-in-any-browser).
 
 No paid services, no pip installs.
 
@@ -279,6 +281,45 @@ update) the listener restarts itself with the new code within a minute. If a req
 `./trigger.sh status` shows it, `./trigger.sh off` removes it. It is independent of `install.sh` / `uninstall.sh`
 (like the menu bar icon), so stopping the alerts does not stop the trigger.
 
+### Website: every coin and your settings in any browser
+
+`./web.sh on` starts a small website on the Mac, next to the alerts. Nothing to install on the phone or laptop you
+open it from. It shows **every coin** (yours and the top coins) with its RSI on its timeframe, the 30m / 1h / 4h RSI
+and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
+how many pushes have gone out for it. Search, filters and sorting are built in. A settings page changes what you
+would otherwise edit in `config.json`, and one switch, **Notifications on / paused**, mutes every push while the
+website keeps working.
+
+1. Optional, for opening it away from home: `brew install cloudflared`. Without it the site only works on the Mac
+   at `http://127.0.0.1:8765`.
+2. `./web.sh on`. The first time it asks for a password (12 characters or more; only a salted hash goes into
+   `.env`) and prints the address.
+
+Anyone with the address **and** the password can open it, so use a long password. The address is a free Cloudflare
+"quick tunnel" (`https://random-words.trycloudflare.com`): it changes whenever the tunnel restarts, and Cloudflare
+offers it for testing, without an uptime guarantee. Each new address is sent to your phone as a Bark push (group
+`rsi-web`) and kept in `web.url`; `./web.sh status` shows it. You log in once per device (the login lasts a year and
+survives restarts; iCloud Keychain can fill the password in); changing the password with `./web.sh password` logs every
+device out. Wrong passwords are slowed down (after 5 from one
+address the wait grows from 1 minute to 1 hour).
+
+- If the tunnel address does not open: it can take a while to become reachable after it is created, and
+  Cloudflare gives no guarantee for quick tunnels. `web.log` shows what `cloudflared` reports (a `Registered tunnel
+  connection` line means it is connected). For something dependable use a named tunnel on your own domain instead.
+- **Settings you save on the website** go to `config.web.json` and win over `config.json`, whose comments are never
+  touched. Each overridden setting is marked "set on website" with a "Use config.json" link; delete
+  `config.web.json` to go back to `config.json` entirely. The alert run and the iPhone trigger read both files on
+  their next run, so a change needs no restart.
+- **Pause notifications** sets `alerts.paused`: coins are still checked and tracked, but nothing is pushed, and the
+  uptrend list and Fear & Greed pushes due meanwhile are skipped rather than sent late. Coins already in range when
+  you resume stay quiet until they leave and come back. The iPhone snapshot, test pushes and the Mac battery alert
+  are not paused.
+- The table is recomputed by the website itself every `web.refresh_minutes` (default 5), a coin at a time, about 3
+  Binance requests per coin (200 coins take around 3 minutes). It never writes `state.json`.
+- `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `web.log`.
+  `./web.sh password` changes the password, `./web.sh off` removes the site (your password and `config.web.json`
+  stay). Like the menu bar icon, it is independent of `install.sh` / `uninstall.sh`.
+
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
 
 - Keep it on the charger with the lid open (or closed only with an external display attached).
@@ -348,7 +389,8 @@ Good to know:
 | Lid-closed server mode | `./server-mode.sh on\|off\|status` |
 | Menu bar icon | `./menubar.sh on\|off\|status` (then click instead of typing) |
 | iPhone trigger | `./trigger.sh on\|off\|status` (snapshot on demand from the phone) |
-| Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py` |
+| Website | `./web.sh on\|off\|status\|password` (dashboard and settings in any browser) |
+| Run tests | `python3 -m unittest -v test_rsi_alert.py test_lidwatch.py test_webapp.py` |
 | Send the uptrend list now | `python3 rsi_alert.py --trend-now` |
 | Send the Fear & Greed push now | `python3 rsi_alert.py --fear-greed-now` |
 | Send the spot snapshot now | `python3 rsi_alert.py --snapshot-now` |

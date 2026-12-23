@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
+OVERLAY_NAME = "config.web.json"  # written by the website: its values win over config.json (same sections)
 STATE_PATH = BASE_DIR / "state.json"
 ENV_PATH = BASE_DIR / ".env"
 LOG_PATH = BASE_DIR / "rsi_alert.log"
@@ -63,6 +64,7 @@ HTTP_TIMEOUT_S = 15
 MAX_ATTEMPTS = 3
 MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
+WEB_PORT_MIN, WEB_PORT_MAX = 1024, 65535  # web.port: unprivileged ports only
 MAX_ALERTS_PER_ENTRY = 100  # other.alerts_per_entry upper bound (0 = no limit)
 TOP_COINS_MAX = 300         # top_coins.total upper bound; also how many ranked pairs are kept
 USER_AGENT = "rsi-alert/1.0"
@@ -148,6 +150,9 @@ class Settings:
     top_coins_exclude: frozenset = frozenset()  # symbols never auto-added
     top_coin_template: Optional[Watch] = None   # rsi defaults for an auto-added coin (symbol replaced)
     top_coin_overrides: Tuple[Watch, ...] = ()  # coin_overrides for coins that are not in `coins`
+    paused: bool = False             # alerts.paused: keep checking and tracking, send nothing
+    web_port: int = 8765             # website (webapp.py) listens on 127.0.0.1:<port>
+    web_refresh_minutes: int = 5     # how often the website recomputes its coin table
 
     @property
     def max_alerts_per_entry(self) -> int:
@@ -249,6 +254,13 @@ def _get_number(data: Dict[str, Any], key: str, default: float, low: float, high
     return float(value)
 
 
+def _get_int(data: Dict[str, Any], key: str, default: int, low: int, high: int, label: str) -> int:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConfigError(f"{label} must be a whole number {low}..{high} (got {value!r})")
+    return value
+
+
 def _get_interval(data: Dict[str, Any], key: str, default: str, label: str) -> str:
     interval = str(data.get(key, default)).strip()
     if interval not in VALID_INTERVALS:
@@ -288,7 +300,8 @@ def strip_json_comments(text: str) -> str:
 # layout) still works; setting the same thing in both places is an error.
 CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "alerts": {"range": "range_alert", "level": "level_alert", "divergence": "divergence_alert",
-               "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify"},
+               "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify",
+               "paused": "notifications_paused"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
@@ -300,6 +313,7 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "top_coins": {"enabled": "top_coins_enabled", "total": "top_coins_total", "exclude": "top_coins_exclude"},
     "other": {"alert_once_per_entry": "alert_once_per_entry", "alerts_per_entry": "alerts_per_entry",
               "use_closed_candle": "use_closed_candle"},
+    "web": {"port": "web_port", "refresh_minutes": "web_refresh_minutes"},
 }
 
 
@@ -347,18 +361,33 @@ def _parse_overrides(raw: Any) -> Dict[str, Dict[str, Any]]:
     return overrides
 
 
-def load_settings(path: Path = CONFIG_PATH) -> Settings:
-    """Top-level market/interval/rsi_low/rsi_high/period apply to every coin in `coins`.
-    `coin_overrides` changes any of those for specific coins."""
+def read_config_file(path: Path, required: bool = True) -> Optional[Dict[str, Any]]:
+    """The JSON object in config.json (or its web overlay); `//` comments are allowed.
+    A missing file is a ConfigError when `required`, else None."""
     try:
         data = json.loads(strip_json_comments(path.read_text(encoding="utf-8")))
     except FileNotFoundError as exc:
+        if not required:
+            return None
         raise ConfigError(f"{path.name} not found next to rsi_alert.py") from exc
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{path.name} is not valid JSON: line {exc.lineno}, col {exc.colno}: {exc.msg}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{path.name} must contain a JSON object")
-    data, labels = flatten_config(data)
+    return data
+
+
+def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None) -> Settings:
+    """Top-level market/interval/rsi_low/rsi_high/period apply to every coin in `coins`.
+    `coin_overrides` changes any of those for specific coins.
+    The website saves its changes to config.web.json next to `path` (or `overlay_path`); each key in it
+    replaces the same key from config.json, so config.json keeps its comments. A missing overlay is fine."""
+    data, labels = flatten_config(read_config_file(path) or {})
+    overlay = read_config_file(path.with_name(OVERLAY_NAME) if overlay_path is None else overlay_path,
+                               required=False)
+    if overlay:
+        web_data, web_labels = flatten_config(overlay)
+        data, labels = {**data, **web_data}, {**labels, **web_labels}
 
     def name(key: str) -> str:
         return labels.get(key, key)
@@ -457,6 +486,9 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         top_coins_exclude=frozenset(x.strip().upper() for x in raw_exclude),
         top_coin_template=template,
         top_coin_overrides=tuple(top_overrides),
+        paused=_get_bool(data, "notifications_paused", False, name("notifications_paused")),
+        web_port=_get_int(data, "web_port", 8765, WEB_PORT_MIN, WEB_PORT_MAX, name("web_port")),
+        web_refresh_minutes=_get_int(data, "web_refresh_minutes", 5, 1, 60, name("web_refresh_minutes")),
     )
 
 
@@ -913,6 +945,26 @@ def at_level(rsi: float, settings: Settings) -> bool:
     return abs(rsi - settings.rsi_level) <= settings.rsi_level_tolerance
 
 
+def level_skip_reason(settings: Settings, rsi: float, gain_7d: Optional[float],
+                      leading: Callable[[], Optional[float]], trend: Callable[[], Optional[str]]) -> Optional[str]:
+    """For a coin at the RSI level: None when every level rule holds, else why it is skipped.
+    Cheapest first: the 7-day gain is already known; `leading` and `trend` may fetch, so each is called only
+    when the rules before it passed (the run check passes lazy fetchers, the website passes known values)."""
+    if gain_7d is None:
+        return "7d change unknown"
+    if not gain_7d > settings.rsi_level_min_gain_7d:
+        return f"7d {gain_7d:+.1f}% not above {settings.rsi_level_min_gain_7d:+g}%"
+    lead = leading()
+    if lead is None:
+        return f"{settings.leading_rsi_interval} RSI unknown"
+    if not lead > rsi:
+        return f"{settings.leading_rsi_interval} RSI {lead:.2f} not above {rsi:.2f}"
+    trend_now = trend()
+    if trend_now != UPTREND:
+        return f"{settings.trend_interval} trend {'unknown' if trend_now is None else 'down'}"
+    return None
+
+
 def level_state_key(watch: Watch, settings: Settings) -> str:
     """State key for the level alert; changing the level or tolerance starts from a clean slate."""
     return f"level:{watch.key}:{settings.rsi_level:g}+-{settings.rsi_level_tolerance:g}"
@@ -1013,6 +1065,7 @@ BARK_GROUP_TREND = "rsi-trend"
 BARK_GROUP_FEAR_GREED = "fear-greed"
 BARK_GROUP_BATTERY = "mac-battery"
 BARK_GROUP_SNAPSHOT = "rsi-snapshot"
+BARK_GROUP_WEB = "rsi-web"              # the website's tunnel address
 BARK_GROUP_TEST = "rsi-test"
 BARK_LEVEL_CRITICAL = "critical"      # sounds even on silent / Focus (Bark asks once to allow Critical Alerts)
 BARK_CRITICAL_VOLUME = 5              # 0..10
@@ -1594,22 +1647,9 @@ def run_check(
                        change_7d_pct=change_pct(closes, w.interval, 7))
 
     def level_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
-        """For a coin at the RSI level: None when every level rule holds, else why it is skipped.
-        Free checks first, then one fetch each."""
-        gain = change_pct(closes, w.interval, 7)
-        if gain is None:
-            return "7d change unknown"
-        if not gain > settings.rsi_level_min_gain_7d:
-            return f"7d {gain:+.1f}% not above {settings.rsi_level_min_gain_7d:+g}%"
-        lead = leading_rsi_of(w)
-        if lead is None:
-            return f"{settings.leading_rsi_interval} RSI unknown"
-        if not lead > rsi:
-            return f"{settings.leading_rsi_interval} RSI {lead:.2f} not above {rsi:.2f}"
-        trend = trend_of(w)
-        if trend != UPTREND:
-            return f"{settings.trend_interval} trend {'unknown' if trend is None else 'down'}"
-        return None
+        """For a coin at the RSI level: None when every level rule holds, else why it is skipped."""
+        return level_skip_reason(settings, rsi, change_pct(closes, w.interval, 7),
+                                 lambda: leading_rsi_of(w), lambda: trend_of(w))
 
     for i, watch in enumerate(settings.watches):
         if i:
@@ -1778,6 +1818,7 @@ def send_daily_trend(settings: Settings, notifier: Notifier, now: datetime,
     return True
 
 
+TICKER_MAX_SYMBOLS = 100  # Binance rejects a ticker call with more symbols than this
 SNAPSHOT_CHANGE_WINDOWS = (("1h", 60), ("4h", 240), ("1d", 1440), ("7d", 10080))  # label, minutes
 TICKER_ENDPOINTS = (
     "https://api.binance.com/api/v3/ticker",          # rolling-window price change (spot)
@@ -1833,19 +1874,27 @@ def snapshot_intervals(watch: Watch, settings: Settings) -> List[str]:
     return sorted(wanted, key=INTERVAL_ORDER.index)
 
 
-def _snapshot_changes(symbols: Sequence[str], fetch_changes: Callable[[Sequence[str], str], Dict[str, float]],
-                      sleep: Callable[[float], None]) -> Dict[str, Dict[str, float]]:
-    """{window: {symbol: %}}; a failed window is left out (the coins then use their candles)."""
+def snapshot_changes(symbols: Sequence[str], fetch_changes: Callable[[Sequence[str], str], Dict[str, float]],
+                     sleep: Callable[[float], None]) -> Dict[str, Dict[str, float]]:
+    """{window: {symbol: %}}, at most TICKER_MAX_SYMBOLS symbols per call. A failed call leaves its coins out
+    of that window (they then use their candles)."""
     out: Dict[str, Dict[str, float]] = {}
     if not symbols:
         return out
     for i, (label, _) in enumerate(SNAPSHOT_CHANGE_WINDOWS):
         if i:
             sleep(REQUEST_GAP_S)
-        try:
-            out[label] = fetch_changes(symbols, label)
-        except FetchError as exc:
-            log.warning("%s price change from the ticker unavailable, using candles: %s", label, exc)
+        merged: Dict[str, float] = {}
+        for start in range(0, len(symbols), TICKER_MAX_SYMBOLS):
+            if start:
+                sleep(REQUEST_GAP_S)
+            try:
+                merged.update(fetch_changes(symbols[start:start + TICKER_MAX_SYMBOLS], label))
+            except FetchError as exc:
+                log.warning("%s price change from the ticker unavailable for %d coins, using candles: %s", label,
+                            len(symbols[start:start + TICKER_MAX_SYMBOLS]), exc)
+        if merged:
+            out[label] = merged
     return out
 
 
@@ -1854,6 +1903,26 @@ def _safe_rsi(closes: Sequence[float], period: int) -> Optional[float]:
         return wilder_rsi(closes, period)
     except (ValueError, IndexError, AssertionError):  # too few candles
         return None
+
+
+def snapshot_frames(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]],
+                    sleep: Callable[[float], None]) -> Tuple[List[Frame], Optional[Sequence[float]]]:
+    """One coin: RSI + trend on each snapshot interval (one klines call each, `REQUEST_GAP_S` apart).
+    Returns (frames, the coin's own-interval candles or None when that fetch failed)."""
+    frames: List[Frame] = []
+    own: Optional[Sequence[float]] = None
+    for iv in snapshot_intervals(watch, settings):
+        sleep(REQUEST_GAP_S)
+        try:
+            closes = fetch(replace(watch, interval=iv), settings.use_closed_candle)
+        except FetchError as exc:
+            log.warning("%s %s candles unavailable: %s", watch.symbol, iv, exc)
+            frames.append((iv, None, None))
+            continue
+        if iv == watch.interval:
+            own = closes
+        frames.append((iv, _safe_rsi(closes, watch.period), own_trend(closes, settings)))
+    return frames, own
 
 
 def collect_snapshot(settings: Settings, fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
@@ -1867,23 +1936,11 @@ def collect_snapshot(settings: Settings, fetch: Callable[[Watch, bool], List[flo
     for watch in settings.watches:
         if watch.symbol not in {w.symbol for w in watches}:
             watches.append(watch)
-    changes = _snapshot_changes([w.symbol for w in watches if w.market == "spot"], fetch_changes, sleep)
+    changes = snapshot_changes([w.symbol for w in watches if w.market == "spot"], fetch_changes, sleep)
     rows: List[SnapshotRow] = []
     failed = 0
     for watch in watches:
-        frames: List[Frame] = []
-        own: Optional[Sequence[float]] = None
-        for iv in snapshot_intervals(watch, settings):
-            sleep(REQUEST_GAP_S)
-            try:
-                closes = fetch(replace(watch, interval=iv), settings.use_closed_candle)
-            except FetchError as exc:
-                log.warning("%s %s candles unavailable: %s", watch.symbol, iv, exc)
-                frames.append((iv, None, None))
-                continue
-            if iv == watch.interval:
-                own = closes
-            frames.append((iv, _safe_rsi(closes, watch.period), own_trend(closes, settings)))
+        frames, own = snapshot_frames(watch, settings, fetch, sleep)
         if all(rsi is None for _, rsi, _ in frames):
             failed += 1
             continue
@@ -2325,6 +2382,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 failures += _preview_fear_greed(settings)
             return EXIT_PARTIAL_FAILURE if failures else EXIT_OK
         if args.fear_greed_due:
+            if settings.paused:
+                log.info("notifications are paused (alerts.paused): Fear & Greed push skipped")
+                return EXIT_OK
             if not settings.fear_greed_enabled:
                 log.info("Fear & Greed push is off (alerts.fear_greed)")
                 return EXIT_OK
@@ -2378,20 +2438,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if settings.divergence_enabled:
         active_keys |= {divergence_state_key(w) for w in settings.watches}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
-    new_state, failures = run_check(settings, notifier, state)
+    if settings.paused:
+        # Muted: coins are still checked and tracked (so nothing piles up to be sent on resume), but no push
+        # goes out and each due scheduled push is recorded as done instead of sent late.
+        log.info("notifications are paused (alerts.paused): checking and tracking, sending nothing")
+    new_state, failures = run_check(settings, None if settings.paused else notifier, state)
     failures += top_failed
 
     now = datetime.now()
     slot = None if args.no_daily else due_trend_slot(settings, meta, now)
     if slot:
-        if send_daily_trend(settings, notifier, now):
+        if settings.paused or send_daily_trend(settings, notifier, now):
             meta[DAILY_TREND_KEY] = {"last_slot": slot}
         else:
             failures += 1
     pk = pk_now()
     fg_slot = None if args.no_daily else due_fear_greed_slot(settings, meta, pk)
     if fg_slot:
-        if send_fear_greed(notifier, pk):
+        if settings.paused or send_fear_greed(notifier, pk):
             meta[FEAR_GREED_KEY] = {"last_slot": fg_slot}
         else:
             failures += 1

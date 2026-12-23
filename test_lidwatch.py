@@ -1,4 +1,4 @@
-"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh, trigger.sh and uninstall.sh.
+"""Tests for lid-closed server mode (lidwatch.sh, server-mode.sh), menubar.sh, trigger.sh, web.sh and uninstall.sh.
 
 The shell scripts run against stub ioreg/osascript/shortcuts/pmset/sysadminctl/launchctl/sudo/sleep/visudo/install
 commands placed first on PATH, so nothing touches the real system, sudoers, launchd or the network.
@@ -22,6 +22,7 @@ SERVER_MODE = os.path.join(HERE, "server-mode.sh")
 MENUBAR = os.path.join(HERE, "menubar.sh")
 UNINSTALL = os.path.join(HERE, "uninstall.sh")
 TRIGGER = os.path.join(HERE, "trigger.sh")
+WEB = os.path.join(HERE, "web.sh")
 MENUBAR_SWIFT = os.path.join(HERE, "menubar", "RSIMenu.swift")
 
 PMSET_G = """\
@@ -73,7 +74,8 @@ STUBS = {
         esac
     """),
     "osascript": "",
-    "sleep": "",
+    # url_on_sleep: plays the website writing its tunnel address (web.sh polls for it with sleep 1)
+    "sleep": 'if [[ -f "$STUB/url_on_sleep" && -n "${WEB_URL_FILE:-}" ]]; then cp "$STUB/url_on_sleep" "$WEB_URL_FILE"; fi',
     "shortcuts": textwrap.dedent("""\
         if [[ "$1" == "list" ]]; then cat "$STUB/shortcut_names" 2>/dev/null; fi
     """),
@@ -115,6 +117,10 @@ STUBS = {
           *--trigger-url*)  [[ -f "$STUB/no_topic" ]] && { echo "config error: NTFY_TRIGGER_TOPIC is missing"; exit 2; }
                             echo "https://ntfy.sh/rsi-test-topic" ;;
           *--snapshot-now*) [[ -f "$STUB/snapshot_fails" ]] && exit 1; echo "snapshot sent" ;;
+          *--check*)        [[ -f "$STUB/no_password" ]] && { echo "error: no website password yet: run ./web.sh on" >&2; exit 2; }
+                            [[ -f "$STUB/bad_config" ]] && { echo "error: config.json is not valid JSON" >&2; exit 2; }
+                            echo "port 8765" ;;
+          *--set-password*) [[ -f "$STUB/password_fails" ]] && exit 2; rm -f "$STUB/no_password"; echo "Password saved" ;;
         esac
     """),
     # install -m 0440 -o root -g wheel SRC DST -> plain copy (no root in tests).
@@ -687,6 +693,130 @@ class TriggerTests(ShellHarness):
 
     def test_usage_error(self):
         self.assertEqual(self.trigger("bogus").returncode, 2)
+
+
+class WebTests(ShellHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.web_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.rsiweb.plist")
+        self.url_file = os.path.join(self.tmp, "web.url")
+        self.python = os.path.join(self.bin, "fakepy3")
+        self.script = os.path.join(HERE, "webapp.py")
+        self.write("cloudflared_present", "")
+
+    def web(self, *args: str, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        env = {"WEB_PLIST": self.web_plist, "WEB_PYTHON": self.python, "WEB_URL_FILE": self.url_file,
+               "WEB_URL_WAIT_S": "2"}
+        env.update(extra or {})
+        return self.run_script([WEB] + list(args), env)
+
+    def with_cloudflared(self) -> Dict[str, str]:
+        """PATH with a stub cloudflared first (the real one may not be installed)."""
+        path = os.path.join(self.tmp, "cfbin")
+        os.makedirs(path, exist_ok=True)
+        stub = os.path.join(path, "cloudflared")
+        with open(stub, "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        os.chmod(stub, 0o755)
+        return {"PATH": path + os.pathsep + self.bin + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def test_on_starts_the_agent_and_says_when_the_address_is_not_ready(self):
+        with open(self.url_file, "w") as f:   # left over from an earlier tunnel
+            f.write("https://quiet-lion-1.trycloudflare.com\n")
+        result = self.web("on", extra=self.with_cloudflared())
+        self.assertEqual(result.returncode, 0, result.stdout)
+        with open(self.web_plist, "rb") as f:
+            job = plistlib.load(f)
+        self.assertEqual(job["Label"], "com.chnoumanejaz.rsiweb")
+        self.assertEqual(job["ProgramArguments"], [self.python, self.script])
+        self.assertEqual(job["WorkingDirectory"], HERE)
+        self.assertTrue(job["RunAtLoad"])
+        self.assertIs(job["KeepAlive"], True)
+        self.assertEqual(job["ThrottleInterval"], 10)
+        self.assertEqual(job["StandardOutPath"], "/dev/null")
+        self.assertIn("/opt/homebrew/bin", job["EnvironmentVariables"]["PATH"])
+        self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertIn("Website is ON", result.stdout)
+        self.assertIn("This Mac:       http://127.0.0.1:8765", result.stdout)
+        self.assertNotIn("quiet-lion-1", result.stdout)          # the old tunnel's address is dropped, not shown
+        self.assertFalse(os.path.exists(self.url_file))
+        self.assertIn("not ready yet", result.stdout)
+
+    def test_on_prints_the_address_once_the_site_wrote_it(self):
+        self.write("url_on_sleep", "https://fresh-fox-2.trycloudflare.com\n")
+        result = self.web("on", extra=self.with_cloudflared())
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("From anywhere:  https://fresh-fox-2.trycloudflare.com", result.stdout)
+        self.assertNotIn("not ready yet", result.stdout)
+
+    def test_on_without_cloudflared_says_it_is_local_only(self):
+        result = self.web("on", extra={"PATH": self.bin + os.pathsep + "/usr/bin:/bin", "WEB_EXTRA_PATH": ""})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cloudflared is not installed", result.stdout)
+        self.assertNotIn("From anywhere", result.stdout)
+        self.assertTrue(os.path.exists(self.web_plist))
+
+    def test_on_without_a_password_needs_a_terminal_and_changes_nothing(self):
+        self.write("no_password", "")
+        result = self.web("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("run ./web.sh on in a terminal", result.stdout)
+        self.assertFalse(os.path.exists(self.web_plist))
+        self.assertEqual(self.calls("launchctl bootstrap"), [])
+        self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])
+
+    def test_on_with_a_settings_error_stops_and_shows_it(self):
+        self.write("bad_config", "")
+        result = self.web("on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("config.json is not valid JSON", result.stdout)
+        self.assertIn("fix the settings error", result.stdout)
+        self.assertFalse(os.path.exists(self.web_plist))
+        self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])
+
+    def test_on_twice_restarts_the_agent(self):
+        self.assertEqual(self.web("on").returncode, 0)
+        self.assertEqual(self.web("on").returncode, 0)
+        self.assertEqual(len(self.calls("launchctl bootout")), 1)
+        self.assertEqual(len(self.calls("launchctl bootstrap")), 2)
+
+    def test_off_removes_it_keeps_the_password_and_is_idempotent(self):
+        self.assertEqual(self.web("on").returncode, 0)
+        with open(self.url_file, "w") as f:
+            f.write("https://x-y.trycloudflare.com\n")
+        result = self.web("off")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Website is OFF", result.stdout)
+        self.assertFalse(os.path.exists(self.web_plist))
+        self.assertFalse(os.path.exists(os.path.join(self.stub, "loaded")))
+        self.assertFalse(os.path.exists(self.url_file))
+        self.assertEqual(self.calls("fakepy3 " + self.script + " --set-password"), [])   # the password is not touched
+        result = self.web("off")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("already off", result.stdout)
+
+    def test_status(self):
+        out = self.web("status").stdout
+        self.assertIn("Website:   not installed", out)
+        self.assertIn("Password:  set; port 8765", out)
+        self.assertIn("Address:   none", out)
+        self.assertEqual(self.web("on").returncode, 0)
+        with open(self.url_file, "w") as f:
+            f.write("https://x-y.trycloudflare.com\n")
+        self.write("no_password", "")
+        out = self.web("status").stdout
+        self.assertIn("Website:   running", out)
+        self.assertIn("Address:   https://x-y.trycloudflare.com", out)
+        self.assertIn("Password:  not set", out)
+
+    def test_password_command_needs_a_terminal(self):
+        result = self.web("password")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("in a terminal", result.stdout)
+        self.assertEqual(self.calls("launchctl"), [])
+
+    def test_usage_error(self):
+        self.assertEqual(self.web("bogus").returncode, 2)
 
 
 class MenuBarTests(ShellHarness):

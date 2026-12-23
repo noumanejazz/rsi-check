@@ -6,6 +6,12 @@
 .server-mode-backup.tmp
 state.json
 state.*.json
+# The website: its saved settings, current tunnel address and last table
+config.web.json
+web.url
+web-cache.json
+web-sessions.json
+*.json.tmp
 *.log
 *.log.*
 __pycache__/

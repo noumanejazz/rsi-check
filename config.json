@@ -19,7 +19,7 @@
   // Re-ranked once an hour. The iPhone Spot snapshot keeps to the coins above.
   "top_coins": {
     "enabled": true,          // true = check these extra coins in every alert and the trend list
-    "total": 100,              // coins checked in all, yours included (1..300)
+    "total": 200,              // coins checked in all, yours included (1..300)
     "exclude": []              // never add these, e.g. ["PEPEUSDT", "MEMEUSDT"]
   },
 
@@ -72,7 +72,7 @@
   // Price makes a lower low while RSI makes a higher low (TradingView's
   // "RSI Divergence Indicator" rules). Arrives 5 candles after the low.
   "divergence": {
-    "max_age": 5               // candles it keeps alerting after it is confirmed
+    "max_age": 1               // candles it keeps alerting after it is confirmed
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────

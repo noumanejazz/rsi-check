@@ -21,11 +21,11 @@ Pakistan time): by cron on GitHub Actions, by `trend.daily_list_times` on the ma
 Optional **strategy pushes** (`alerts.strategies` master switch + `alerts.v1_scalping` sub-switch; both must be on): one push
 listing every coin that follows **V1 Scalping**: 1h trend up AND 1d trend up (price above the EMA of `trend.ema`, the same
 length for both, owner's choice) AND 1h RSI inside `v1_scalping.rsi_low..rsi_high` (50..55, inclusive) AND 30m RSI strictly
-above the 1h RSI. The 7-day gain is shown, never a rule (owner's choice). Those four rules make a coin **READY** (amber); a fifth condition
-makes it a **BUY** (green): the owner's TradingView indicator "Smoothed Heiken Ashi Candles" by jackvmk (Len 10 / Len2 10 as `SHA_LEN` / `SHA_LEN2`;
+above the 1h RSI. The 7-day gain is shown, never a rule (owner's choice). Those four rules make a coin **READY** (amber); two more conditions
+make it a **BUY** (green): the 1h RSI is RISING (`rsi_rising()`: the latest 1h RSI strictly above the previous 1h candle's RSI, equal / unknown is not rising; the owner's LTC example, 2026-12-24: a coin with its RSI in the band but clearly turning down must not be a BUY) AND the owner's TradingView indicator "Smoothed Heiken Ashi Candles" by jackvmk (Len 10 / Len2 10 as `SHA_LEN` / `SHA_LEN2`;
 red when the smoothed open is above the smoothed close, else lime, so equal is green) must be green on 1h AND 30m. Unknown (no open / high, under
-`SHA_MIN_CANDLES`) is not green. The fifth condition never removes a coin from the list or the push, it only picks BUY or READY (owner's choice:
-"the fifth rule is not a must"). `smoothed_ha_green()` needs candles with open / high / low, so `Closes` carries `opens` / `highs`; the website reads the 30m and 1h
+`SHA_MIN_CANDLES`) is not green. Neither extra condition removes a coin from the list or the push, they only pick BUY or READY (owner's choice:
+"the fifth rule is not a must"; and for the rising RSI: "not a BUY, stays READY"). `rsi_direction()` reads the 1h candles from the cache for the website (`rsiRising`, `rsiPrev1h`). `smoothed_ha_green()` needs candles with open / high / low, so `Closes` carries `opens` / `highs`; the website reads the 30m and 1h
 candles through the same cache (`sha_status()`, only for coins on the list). A READY coin turning BUY (or back) is a new entry in the state (`status`) with its own
 push count. The rule is always read on 30m / 1h / 1d, whatever
 the coin's own timeframe. The website's **Strategies** page lists the same coins (a green BUY SIGNAL or amber READY badge, RSIs, trends, 7d gain, the Heiken Ashi
@@ -127,7 +127,7 @@ should be active at a time.
 
 **iPhone trigger (macOS launchd deployment, opt-in).** `./trigger.sh on|off|status` installs the LaunchAgent
 `com.chnoumanejaz.rsitrigger` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, stdout `/dev/null`, stderr
-`trigger.err.log`) running `rsi_alert.py --listen`. `on` first validates the topic with `--trigger-url` and sends one
+`logs/trigger.err.log`) running `rsi_alert.py --listen`. `on` first validates the topic with `--trigger-url` and sends one
 `--snapshot-now` as a test, then prints the Shortcut URL `https://ntfy.sh/<topic>/publish?message=notify` (ntfy's
 publish-by-GET, so the Shortcut is one "Get Contents of URL" with the default GET). The listener streams
 `<server>/<topic>/json?since=<start time | last message id>` (read timeout 70 s; ntfy keepalive is 45 s), reconnects
@@ -137,15 +137,15 @@ restarts itself when `rsi_alert.py` changes (`CodeWatcher`, checked on every str
 and between reconnects; only if the new file compiles; `os.execve` keeps the PID, and `RSI_TRIGGER_SINCE` hands over the
 last message id so the line that noticed the change is fetched again and answered by the new code), pushes
 `⚠️ Spot snapshot failed` + the redacted reason when a request raises (`report_trigger_failure()`, plain Bark from
-`BARK_KEY` when `config.json` itself is broken; a bad `config.json` at start no longer stops the listener), and logs to its own `trigger.log` (a second
-long-lived process must not share `rsi_alert.log`'s rotating handler). It is a separate login item from the website
+`BARK_KEY` when `config.json` itself is broken; a bad `config.json` at start no longer stops the listener), and logs to its own `logs/trigger.log` (a second
+long-lived process must not share `logs/rsi_alert.log`'s rotating handler). It is a separate login item from the website
 (`./stop.sh` leaves it alone). `NTFY_TRIGGER_TOPIC` must differ from
 `NTFY_TOPIC`. A snapshot takes about 70 s for 31 coins (93 klines calls + 4 ticker calls + 1 Fear & Greed call, with
 `REQUEST_GAP_S`) and arrives as two Bark pushes `(1/2)`, `(2/2)` because it is over `BARK_MAX_CHARS`.
 
 **Website (macOS, the main program).** `./start.sh` / `./stop.sh` install / remove the LaunchAgent
 `com.chnoumanejaz.rsiweb` (`RunAtLoad`, `KeepAlive true`, `ThrottleInterval 10`, `PATH` with Homebrew, stdout `/dev/null`,
-stderr `web.err.log`, own log `web.log`) running `webapp.py` (the `rsiweb/` package, see "rsiweb layout"). Independent of
+stderr `logs/web.err.log`, own log `logs/web.log`) running `webapp.py` (the `rsiweb/` package, see "rsiweb layout"). Independent of
 `start.sh` is the only install. It listens on **127.0.0.1 only** (`web.port`, default
 8765); `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>` (supervised, restart backoff 5..60 s, found in
 `PATH` or `/opt/homebrew/bin`) makes it public. The `https://*.trycloudflare.com` address (never Cloudflare's own `api.`
@@ -190,7 +190,7 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   `/api/v3/ping`: before a pass and every `QUOTA_CHECK_EVERY` coins, SLOW at 65 % pauses all workers 15 s, STOP at 80 % ends the
   pass and waits 60 s. The first `HTTP 429` / `418` from a fetch pauses every worker (`RateGate.cool_down`, 60 s / 300 s) and
   ends the pass. Do not raise `REFRESH_WORKERS` / `REFRESH_WEIGHT_BUDGET` or lower `REFRESH_REQUEST_GAP_S` without
-  re-measuring the peak printed in `web.log`. A row is flagged "Not read in the latest refresh" only when it is older than
+  re-measuring the peak printed in `logs/web.log`. A row is flagged "Not read in the latest refresh" only when it is older than
   the start of the last *finished* pass.
 - **Settings overlay:** `load_settings(path, overlay_path=None)` also reads `config.web.json` next to `path` (missing is
   fine), flattens it like `config.json` and lets its keys replace the same keys. The website only ever writes that file
@@ -230,7 +230,7 @@ refuse up front, changing nothing, when that fails (a half-done `off` would stop
   warning is logged if not), then `pmset displaysleepnow` to lock. Opening: put Low Power Mode back to the backup's
   `lowpower_*` (0 when missing or not 0/1, because the sudo rule only allows 0 and 1), wait 1 s, run `RSI Brightness 100`
   (3 tries), then volume 20 unmuted. Media is never resumed. It never unlocks. Every failure is logged
-  to `lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
+  to `logs/lidwatch.log` (rotated at 256 KB to `.1`) and the loop continues.
 - Battery alert: every `BATTERY_CHECK_EVERY` polls (20, so about 1 min) `check_battery` parses `pmset -g batt`. On
   battery power it sends the lowest threshold reached in `BATTERY_LEVELS` ("20 10") once, via
   `$LIDWATCH_PYTHON rsi_alert.py --battery-alert T --battery-now P [--battery-left H:MM]`. `LIDWATCH_PYTHON` is set in
@@ -252,6 +252,10 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 `credential.useHttpPath true`. Never put a token in the remote URL or any file.
 
 ## Files
+
+**Logs:** every log is in `logs/` (gitignored): `web.log`, `web.err.log`, `rsi_alert.log`, `trigger.log`, `trigger.err.log`, `lidwatch.log`, `lidwatch.err.log` (and their rotated `.1`..`.3`). The Python side builds the paths from `ra.LOG_DIR` and `setup_logging()` creates the folder; each script that writes a LaunchAgent plist (`start.sh`, `trigger.sh`, `server-mode.sh`) creates `logs/` first, because launchd never creates the folder of `StandardErrorPath`. A LaunchAgent plist written before the move keeps its old path until that script runs again (`./start.sh`).
+
+**Menu bar icon (added 2026-12-24 at the owner's request; the earlier, bigger one was removed on purpose):** `menubar/RSIMenu.swift` (about 120 lines, AppKit, no menu items) built by `menubar.sh install` into `~/Applications/RSI Alert.app` with `swiftc`, started at login by the LaunchAgent `com.chnoumanejaz.menubar` (`RunAtLoad`, no `KeepAlive`, so Quit stays quit). One left click runs `./stop.sh` when `launchctl print gui/<uid>/com.chnoumanejaz.rsiweb` succeeds, else `./start.sh` (with no terminal, so the scripts never wait for a password; the icon is dimmed while the website is off; a script that fails shows its last lines in a dialog). Right click / Ctrl-click: one "Quit" item. `./start.sh` runs `menubar.sh install` itself, from a terminal only (`[[ -t 0 ]]`, so the icon never rebuilds or restarts itself when it runs `./start.sh`), and it is a no-op when the app, the folder and the python3 path are unchanged (a stamp in Info.plist); a build problem is a note, never an error. `./stop.sh` leaves the icon alone so it can start everything again. `./menubar.sh remove` deletes it. Owner's choice: nothing but start / stop on a click.
 
 | File | Purpose |
 |---|---|
@@ -383,7 +387,7 @@ Front-end (`static/js/`, plain ES modules, no build step): `tradingview.js` (`ch
 `views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, the RSI zone bar, status line, search / sort, the grid) +
 `coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
-search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` (5 tabs, one panel each, all built once and only hidden so unsaved edits survive a tab change) + `settings-tabs.js` (the tab strip with arrow keys, a dot on a tab with unsaved edits, the remembered tab in localStorage; `linkFields()`: options follow their switch, a switch-child is hidden and any other child dimmed but still editable while it is off, with the section's `offNote`; `tabForError()`: a save error opens the tab of the setting it names) + `settings-fields.js` + `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
+search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` (5 tabs, one panel each, all built once and only hidden so unsaved edits survive a tab change) + `settings-tabs.js` (the tab strip with arrow keys, a dot on a tab with unsaved edits, the remembered tab in localStorage; `linkFields()`: options follow their switch, a switch-child is hidden and any other child dimmed but still editable while it is off, with the section's `offNote`; `tabForError()`: a save error opens the tab of the setting it names) + `settings-fields.js` + `views/strategies.js` (the Strategies page: a tile per strategy from `data.strategies` (coin count, BUY / READY counts, push on / off); a click opens `#strategies/<id>` (`viewId()` in `main.js` reads only the part before the slash, so the back button works): a way back, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
 range, orange = at the RSI level. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
 use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.

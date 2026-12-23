@@ -189,10 +189,11 @@ job = {
     "RunAtLoad": True,
     "KeepAlive": True,          # restart if it ever exits
     "ThrottleInterval": 10,     # ...but at most once per 10 s, so it can never crash-loop hot
-    "StandardOutPath": f"{d}/lidwatch.err.log",
-    "StandardErrorPath": f"{d}/lidwatch.err.log",
+    "StandardOutPath": f"{d}/logs/lidwatch.err.log",
+    "StandardErrorPath": f"{d}/logs/lidwatch.err.log",
     "EnvironmentVariables": {"LIDWATCH_PYTHON": python},  # same python3 as the RSI job, for the battery alert
 }
+os.makedirs(os.path.join(d, "logs"), exist_ok=True)   # launchd does not create the log folder
 with open(path + ".tmp", "wb") as f:
     plistlib.dump(job, f)
 os.replace(path + ".tmp", path)
@@ -229,7 +230,7 @@ cmd_on() {
   echo
   echo "Lid-closed server mode is ON:"
   echo "  - sleep disabled (pmset disablesleep 1, AC idle sleep 0); originals saved in $BACKUP"
-  echo "  - lid watcher $LW_LABEL running; log: $DIR/lidwatch.log"
+  echo "  - lid watcher $LW_LABEL running; log: $DIR/logs/lidwatch.log"
   echo "  - $SUDOERS lets the website and the watcher change only these power settings (no password)"
   echo "  - lid closed: pause media, mute, brightness 0, Low Power Mode on (charger + battery), lock."
   echo "  - lid opened: Low Power Mode back to normal, brightness 100, volume 20 %, stays locked, media stays paused."

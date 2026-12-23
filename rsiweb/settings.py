@@ -103,7 +103,7 @@ SECTIONS: Tuple[Section, ...] = (
         Field("alerts.strategies", "bool", "Send strategy pushes", "Turn it on, then choose the strategies below.", False),
     )),
     Section("V1 Scalping", "strategies",
-            "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the band, 30m RSI above the 1h RSI. BUY when the Heiken Ashi candle is green too, else READY.", (
+            "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the band, 30m RSI above the 1h RSI. BUY when the 1h RSI is rising and the Heiken Ashi candle is green too, else READY.", (
         Field("alerts.v1_scalping", "bool", "Send this push", "", False, parent="alerts.strategies"),
         Field("v1_scalping.rsi_low", "float", "1h RSI from", "Inclusive.", 50, 0, 100, parent="alerts.v1_scalping"),
         Field("v1_scalping.rsi_high", "float", "1h RSI to", "Inclusive.", 55, 0, 100, parent="alerts.v1_scalping"),

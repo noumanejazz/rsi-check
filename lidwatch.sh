@@ -14,8 +14,8 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="${LIDWATCH_LOG:-$DIR/lidwatch.log}"
-ERR_LOG="${LIDWATCH_ERR_LOG:-$DIR/lidwatch.err.log}"   # launchd's stdout/stderr for this job
+LOG="${LIDWATCH_LOG:-$DIR/logs/lidwatch.log}"
+ERR_LOG="${LIDWATCH_ERR_LOG:-$DIR/logs/lidwatch.err.log}"   # launchd's stdout/stderr for this job
 LOG_MAX_BYTES="${LIDWATCH_LOG_MAX_BYTES:-262144}"       # 256 KB, then rotate to .1 (one backup)
 POLL_SECONDS="${LIDWATCH_POLL_SECONDS:-3}"
 MAX_POLLS="${LIDWATCH_MAX_POLLS:-0}"                    # 0 = run forever (tests set a limit)
@@ -38,6 +38,7 @@ rotate_log() {
 }
 
 log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
   rotate_log
   printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
 }

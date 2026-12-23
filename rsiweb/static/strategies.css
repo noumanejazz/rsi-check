@@ -36,3 +36,18 @@
 .ha { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
 .ha-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .s-pushes { margin: 0; font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 8px; }
+
+/* The strategy tiles (the page's first screen) and the way back from one strategy's page. */
+.strat-tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); }
+.strat-tile {
+  display: flex; flex-direction: column; gap: 12px; padding: 16px 18px; text-decoration: none; color: var(--text);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+.strat-tile:hover, .strat-tile:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.tile-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tile-top h2 { margin: 0; font-size: 19px; }
+.tile-big { font-size: 34px; font-weight: 800; line-height: 1; }
+.tile-big small { font-size: 14px; font-weight: 600; }
+.tile-go { font-size: 13px; font-weight: 700; color: var(--accent); }
+.back-link { display: inline-block; margin: 0 0 10px; font-weight: 700; text-decoration: none; color: var(--accent); }
+.back-link:hover { text-decoration: underline; }

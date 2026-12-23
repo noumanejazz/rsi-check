@@ -285,7 +285,7 @@ class Engine(threading.Thread):
                 self.run_cycle()
             except Exception:
                 log.exception("website: cycle crashed")
-                self.store.set_error("the run crashed, see web.log")
+                self.store.set_error("the run crashed, see logs/web.log")
             wait = max(config.MIN_PASS_GAP_S, started + self.minutes * 60 - self.clock(), self.extra_wait)
             self.extra_wait = 0.0
             self.wake.wait(wait)

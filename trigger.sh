@@ -42,9 +42,10 @@ job = {
     "KeepAlive": True,             # restart if it ever exits (also after a config error is fixed)
     "ThrottleInterval": 10,        # never restart more often than every 10 s
     "ProcessType": "Background",
-    "StandardOutPath": "/dev/null",               # everything is logged to trigger.log (rotated)
-    "StandardErrorPath": f"{d}/trigger.err.log",  # crashes only
+    "StandardOutPath": "/dev/null",               # everything is logged to logs/trigger.log (rotated)
+    "StandardErrorPath": f"{d}/logs/trigger.err.log",  # crashes only
 }
+os.makedirs(os.path.join(d, "logs"), exist_ok=True)   # launchd does not create the log folder
 with open(path + ".tmp", "wb") as f:
     plistlib.dump(job, f)
 os.replace(path + ".tmp", path)
@@ -80,7 +81,7 @@ cmd_on() {
     launchctl bootstrap "gui/$uid" "$TR_PLIST" || die "launchctl bootstrap failed"
   fi
   echo
-  echo "iPhone trigger is ON (also after every login). Log: $DIR/trigger.log"
+  echo "iPhone trigger is ON (also after every login). Log: $DIR/logs/trigger.log"
   echo
   echo "On the iPhone, make a Shortcut (Shortcuts app > +) named for example \"RSI\":"
   echo "  1. Add the action \"Get Contents of URL\" with this URL (keep it private, it is the only key):"

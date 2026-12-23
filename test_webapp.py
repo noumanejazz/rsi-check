@@ -1282,7 +1282,8 @@ class StrategyPayloadTests(TempCase):
         self.assertEqual((v1["id"], v1["name"]), ("v1_scalping", "V1 Scalping"))
         self.assertEqual(v1["rules"], ["1h trend is up (price above EMA 20)", "1d trend is up (price above EMA 20)",
                                        "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI",
-                                       "Smoothed Heiken Ashi candle is green on 1h and 30m"])
+                                       "Smoothed Heiken Ashi candle is green on 1h and 30m",
+                                       "1h RSI is rising (above the previous 1h candle's RSI)"])
         self.assertEqual([c["symbol"] for c in v1["coins"]], ["BTCUSDT"])      # ETH fails the 1d rule
         coin = v1["coins"][0]
         self.assertEqual((coin["trend1h"], coin["trend1d"], coin["pushes"]), ("up", "up", 0))
@@ -1290,9 +1291,9 @@ class StrategyPayloadTests(TempCase):
         self.assertEqual((v1["push"], v1["limit"]), ({"strategies": False, "strategy": False, "on": False}, 3))
         json.dumps(payload)
 
-    def test_buy_needs_all_five_conditions_ready_is_the_four_rules_only(self):
-        both = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "30m": with_ohlc(RISING)})
-        red = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "30m": with_ohlc(walk(101))})
+    def test_buy_needs_all_six_conditions_ready_is_the_four_rules_only(self):
+        both = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "30m": with_ohlc(RISING)})     # walk(213): the 1h RSI is rising
+        red = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "30m": with_ohlc(walk(101))})
         _, payload = self.payload(series={"BTCUSDT": both, "ETHUSDT": red})
         v1 = payload["strategies"][0]
         coins = {c["symbol"]: c for c in v1["coins"]}
@@ -1302,7 +1303,17 @@ class StrategyPayloadTests(TempCase):
         self.assertEqual((coins["BTCUSDT"]["ha1h"], coins["BTCUSDT"]["ha30m"], coins["BTCUSDT"]["haConfirmed"]), (True, True, True))
         self.assertEqual((coins["ETHUSDT"]["ha1h"], coins["ETHUSDT"]["ha30m"], coins["ETHUSDT"]["haConfirmed"]), (True, False, False))
         self.assertIn("READY", v1["note"])
-        self.assertEqual(len(v1["rules"]), 5)                                           # the candle is the fifth condition
+        self.assertEqual(len(v1["rules"]), 6)                                           # the candle and the RSI move are 5 and 6
+        self.assertEqual((coins["BTCUSDT"]["rsiRising"], coins["BTCUSDT"]["rsiPrev1h"] is not None), (True, True))
+
+    def test_a_falling_1h_rsi_is_ready_not_buy_even_with_green_candles(self):
+        falling = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "30m": with_ohlc(RISING)})   # walk(127): RSI 62.5 -> 52.8, falling
+        rising = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "30m": with_ohlc(RISING)})
+        _, payload = self.payload(series={"BTCUSDT": falling, "ETHUSDT": rising})
+        coins = {c["symbol"]: c for c in payload["strategies"][0]["coins"]}
+        self.assertEqual((coins["BTCUSDT"]["haConfirmed"], coins["BTCUSDT"]["rsiRising"]), (True, False))
+        self.assertAlmostEqual(coins["BTCUSDT"]["rsiPrev1h"], 62.46, places=1)
+        self.assertEqual((coins["BTCUSDT"]["status"], coins["ETHUSDT"]["status"]), ("ready", "buy"))   # listed, but not a BUY
 
     def test_unknown_heiken_ashi_is_not_confirmed(self):
         _, payload = self.payload()      # plain candles: no open / high, so the status is unknown
@@ -1396,7 +1407,7 @@ class EngineStrategyTests(TempCase):
         self.assertEqual({s for s, ok in rows.items() if ok}, set(page))
 
     def test_buy_and_ready_are_the_same_on_the_page_and_on_the_phone(self):
-        buy = dict(V1_OK, **{"1h": with_ohlc(walk(127)), "4h": with_ohlc(walk(127)), "30m": with_ohlc(RISING)})
+        buy = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "4h": with_ohlc(walk(213)), "30m": with_ohlc(RISING)})
         ready = dict(V1_OK, **{"1h": with_ohlc(walk(213)), "4h": with_ohlc(walk(213)), "30m": with_ohlc(walk(101))})  # red 30m candle
         self.SERIES = {"AAAUSDT": ready, "BBBUSDT": buy}
         self.config.write_text(strategy_config(strategies=True, v1_scalping=True).replace(

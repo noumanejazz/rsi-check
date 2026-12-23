@@ -51,6 +51,15 @@ function pushes(coin, strategy) {
     `Pushes sent: ${coin.pushes}/${limit}`) : null;
 }
 
+// Is the 1h RSI rising? A BUY needs it to be: a coin whose RSI is in the band but turning down stays READY. Arrow and word,
+// no colour (green / red stay price direction).
+function rsiMoveCell(coin) {
+  if (coin.rsiRising == null) return cell('1h RSI move', h('b', { class: 'muted' }, 'n/a'));
+  const was = coin.rsiPrev1h == null ? null : h('small', { class: 'muted' }, ` was ${rsi(coin.rsiPrev1h, 1)}`);
+  return cell('1h RSI move', h('b', { title: "The latest 1h RSI against the previous 1h candle's RSI" },
+    coin.rsiRising ? '▲ Rising' : '▼ Falling'), was);
+}
+
 function gainCell(value) {
   const gain = change(value);
   return cell('7d gain', h('b', { class: `num ${gain.cls}` }, gain.arrow ? `${gain.arrow} ${gain.text}` : gain.text));
@@ -87,13 +96,14 @@ function coinCard(coin, strategy, copySymbol, copyLink, meta) {
     h('div', { class: 's-top' },
       h('div', { class: 's-badges' },
         buy
-          ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
-          : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
+          ? h('span', { class: 'status-badge buy-badge', title: 'All six conditions hold: the 1h RSI is rising and the Heiken Ashi candle is green on 1h and 30m' }, '✅ BUY SIGNAL')
+          : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; BUY also needs the 1h RSI rising and the Heiken Ashi candle green on both 1h and 30m' }, '⏳ READY'),
         staleBadge(coin.updatedAt, meta)),
       chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
       cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
       cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
+      rsiMoveCell(coin),
       cell('1h trend', trendText(coin.trend1h)),
       cell('1d trend', trendText(coin.trend1d)),
       gainCell(coin.gain7d)),
@@ -101,14 +111,35 @@ function coinCard(coin, strategy, copySymbol, copyLink, meta) {
     pushes(coin, strategy));
 }
 
+// One tile per strategy: its name, how many coins follow it (BUY / READY) and whether its phone push is on. Clicking it opens
+// that strategy's page (#strategies/<id>): its rules and its coins.
+function tally(strategy) {
+  const n = strategy.coins.length;
+  const buys = strategy.coins.filter((c) => c.status === 'buy').length;
+  return { n, buys, ready: n - buys };
+}
+
+function tile(strategy, meta) {
+  const { n, buys, ready } = tally(strategy);
+  const state = pushState(strategy, meta);
+  return h('a', { class: 'strat-tile', href: `#strategies/${strategy.id}`, 'aria-label': `${strategy.name}: ${n} coin${n === 1 ? '' : 's'}. Show them` },
+    h('div', { class: 'tile-top' },
+      h('h2', null, strategy.name),
+      h('span', { class: state.on ? 'push-state on' : 'push-state', title: state.text }, state.on ? 'Push on' : 'Push off')),
+    h('div', { class: 'tile-big num' }, String(n), h('small', { class: 'muted' }, n === 1 ? ' coin' : ' coins')),
+    h('div', { class: 's-badges' },
+      h('span', { class: 'status-badge buy-badge' }, `\u2705 ${buys} BUY`),
+      h('span', { class: 'status-badge ready-badge' }, `\u23F3 ${ready} READY`)),
+    h('span', { class: 'tile-go' }, 'Show the coins \u2192'));
+}
+
 export const strategiesView = {
   id: 'strategies',
   label: 'Strategies',
   mount(root, ctx) {
     const body = h('div');
-    root.append(
-      h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow its rules right now. V1 Scalping shows READY when its main rules hold and a green BUY SIGNAL when every condition does; SMC shows READY on the candle that makes the lower low and a green BUY SIGNAL when the 30m RSI is above the 1h RSI too. Turn on a strategy\'s phone push in Settings.'),
-      body);
+    root.append(body);
+    const picked = decodeURIComponent(location.hash.split('/')[1] || '');   // "#strategies/smc" -> "smc"
 
     const copyLink = (symbol, url) => copyChartLink(ctx.toast, symbol, url);
 
@@ -119,9 +150,8 @@ export const strategiesView = {
     function section(strategy, data) {
       const { meta } = data;
       const state = pushState(strategy, meta);
-      const n = strategy.coins.length;
-      const buys = strategy.coins.filter((c) => c.status === 'buy').length;
-      const tally = n && strategy.coins[0].status !== undefined ? ` (${buys} buy, ${n - buys} ready)` : '';
+      const { n, buys } = tally(strategy);
+      const counts = n && strategy.coins[0].status !== undefined ? ` (${buys} buy, ${n - buys} ready)` : '';
       const age = meta.updatedAt == null ? null : meta.now - meta.updatedAt;
       const empty = data.rows.length
         ? `No coin follows ${strategy.name} right now. The list is checked every time the table refreshes${meta.refreshMinutes ? ` (every ${meta.refreshMinutes} min)` : ''}.`
@@ -130,7 +160,7 @@ export const strategiesView = {
         h('header', { class: 'strat-head' },
           h('div', null,
             h('h2', null, strategy.name),
-            h('p', { class: 'muted s-count' }, `${n} coin${n === 1 ? '' : 's'}${tally} · table updated ${ago(age)}`)),
+            h('p', { class: 'muted s-count' }, `${n} coin${n === 1 ? '' : 's'}${counts} \u00B7 table updated ${ago(age)}`)),
           h('a', { class: state.on ? 'push-state on' : 'push-state', href: '#settings', title: 'Open Settings' }, state.text)),
         h('ul', { class: 'rules', 'aria-label': `${strategy.name} rules, all must hold` }, strategy.rules.map((r) => h('li', null, r))),
         strategy.note ? h('p', { class: 'muted s-note' }, strategy.note) : null,
@@ -142,8 +172,15 @@ export const strategiesView = {
       update(data) {
         clear(body);
         const list = data.strategies || [];
-        if (!list.length) body.append(h('p', { class: 'empty' }, 'No strategies to show yet.'));
-        for (const strategy of list) body.append(section(strategy, data));
+        if (!list.length) { body.append(h('p', { class: 'empty' }, 'No strategies to show yet.')); return; }
+        const chosen = list.find((st) => st.id === picked);
+        if (chosen) {   // one strategy: a way back, its rules and its coins
+          body.append(h('a', { class: 'back-link', href: '#strategies' }, '\u2190 All strategies'), section(chosen, data));
+          return;
+        }
+        body.append(
+          h('p', { class: 'muted intro' }, 'Pick a strategy to see the coins that follow its rules right now. READY means its main rules hold; a green BUY means every condition does. Turn on a strategy\'s phone push in Settings.'),
+          h('div', { class: 'strat-tiles' }, list.map((st) => tile(st, data.meta))));
       },
       destroy() {},
     };

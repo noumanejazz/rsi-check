@@ -15,7 +15,7 @@ STATE_PATH = ra.STATE_PATH                  # read only
 ENV_PATH = ra.ENV_PATH
 CACHE_PATH = BASE_DIR / "web-cache.json"    # the last table, so a restart does not start empty
 URL_PATH = BASE_DIR / "web.url"             # the current quick-tunnel address
-LOG_PATH = BASE_DIR / "web.log"
+LOG_PATH = ra.LOG_DIR / "web.log"           # in logs/, with every other log
 ICON_DIR = BASE_DIR / "icons"               # coin icons downloaded from Binance (see icons.py); safe to delete
 SESSIONS_PATH = BASE_DIR / "web-sessions.json"  # logged-in devices (hashed tokens), so a restart keeps them
 

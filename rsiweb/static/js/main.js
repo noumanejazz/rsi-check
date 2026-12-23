@@ -20,7 +20,7 @@ let latest = null;      // last dashboard payload
 let timer = null;
 let lastError = '';
 
-const viewId = () => (VIEWS.find((v) => `#${v.id}` === location.hash) || VIEWS[0]).id;
+const viewId = () => (VIEWS.find((v) => `#${v.id}` === location.hash.split('/')[0]) || VIEWS[0]).id;   // "#strategies/smc": the page reads the rest
 
 function toast(text) {
   shell.toast.textContent = text;

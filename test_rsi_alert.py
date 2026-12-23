@@ -402,6 +402,22 @@ class ConfigTests(unittest.TestCase):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "alert_once_per_entry": True})
         self.assertFalse(s.repeat_alerts)
 
+    def test_every_log_lives_in_the_logs_folder_and_is_created_on_demand(self):
+        for path in (ra.LOG_PATH, ra.TRIGGER_LOG_PATH):
+            self.assertEqual(path.parent, ra.BASE_DIR / "logs")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "a" / "logs" / "x.log"
+            before = list(ra.log.handlers)
+            try:
+                ra.setup_logging(to_file=True, path=target)
+                ra.log.info("hello")
+                self.assertTrue(target.exists())
+            finally:
+                for handler in list(ra.log.handlers):
+                    if handler not in before:
+                        ra.log.removeHandler(handler)
+                        handler.close()
+
     def test_top_coins_total_goes_up_to_500_and_no_further(self):
         self.assertEqual(ra.TOP_COINS_MAX, 500)
         base = {**self.BASE, "coins": ["BTCUSDT"]}
@@ -2292,6 +2308,7 @@ def _ohlc(closes):
 
 V1_1H = _walk(17)       # 1h: RSI 52.8 (inside 50-55), price above its EMA 200, 7d change +13.9 %
 V1_1H_RSI = ra.wilder_rsi(V1_1H, 14)
+V1_1H_RISING = _walk(206)  # 1h: RSI 50.1 -> 54.2 (inside 50-55 and RISING), uptrend, green smoothed candle: what a BUY needs
 V1_1H_DOWNTREND = _walk(61)  # 1h: RSI 51.0 (inside 50-55) but price below its EMA 200
 V1_1H_LOSING = _walk(53)  # 1h: RSI 51.8, uptrend, but the 7-day change is -9 %
 V1_30M = RISING           # 30m: RSI 100, above any 1h RSI
@@ -2497,11 +2514,32 @@ class V1ScalpingRunTests(unittest.TestCase):
         self.assertIn("2 READY", title)
         self.assertLess(body.index("AAAUSDT"), body.index("BBBUSDT"))   # 51.8 before 52.8
 
-    BUY_1H = _ohlc(V1_1H)                                # candles with open / high / low: the Heiken Ashi status can be worked out
+    BUY_1H = _ohlc(V1_1H_RISING)                         # candles with open / high / low: the Heiken Ashi status can be worked out; RSI rising
     BUY_30M = _ohlc([100.0 + i for i in range(100)])     # RSI 100 and a green smoothed candle
     RED_30M = _ohlc(_walk(187))                          # RSI 58.2 (above the 1h RSI) but a red smoothed candle
 
-    def test_all_five_conditions_make_it_a_buy(self):
+    def test_a_falling_1h_rsi_is_never_a_buy_even_with_green_candles(self):
+        # the LTC case: the 1h RSI is in the band, both trends up, 30m above, both candles green, but the RSI is falling
+        falling = _ohlc(V1_1H)
+        self.assertIs(ra.rsi_rising(falling, 14), False)
+        self.assertIs(ra.smoothed_ha_green(falling), True)
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, one_h=falling, thirty=self.BUY_30M)
+        self.assertEqual((fails, len(n.sent)), (0, 1))                   # still listed and pushed ...
+        self.assertEqual(n.sent[0][0], "\u23F3 V1 Scalping \u00B7 1 READY")   # ... but as READY
+        self.assertEqual(state[ra.v1_scalping_state_key(w, s)]["status"], "ready")
+
+    def test_rsi_rising_means_strictly_above_the_previous_candle(self):
+        self.assertIs(ra.rsi_rising(V1_1H_RISING, 14), True)
+        self.assertIs(ra.rsi_rising(V1_1H, 14), False)
+        flat = [100.0 + i for i in range(40)]                          # RSI 100 on both candles: equal is not rising
+        self.assertEqual(ra.rsi_last_two(flat, 14), (100.0, 100.0))
+        self.assertIs(ra.rsi_rising(flat, 14), False)
+        self.assertIsNone(ra.rsi_rising([1.0, 2.0, 3.0], 14))            # too few candles: unknown
+        self.assertIsNone(ra.rsi_last_two([1.0] * 14, 14))
+
+    def test_all_six_conditions_make_it_a_buy(self):
         w = watch(low=0, high=10)
         s = self.settings(w)
         self.assertIs(ra.smoothed_ha_green(self.BUY_1H), True)
@@ -2663,7 +2701,7 @@ class V1ScalpingMessageTests(unittest.TestCase):
         self.assertEqual(short, "SOLUSDT 52.3, ADAUSDT 50.5, ETHUSDT 51.0")     # BUY first, then the lowest 1h RSI
         self.assertIn("1h + 1d uptrend", body)
         self.assertIn("1h RSI 50-55 \u00B7 30m above 1h", body)
-        self.assertIn("BUY = Heiken Ashi green 1h + 30m", body)
+        self.assertIn("BUY = 1h RSI up + HA green 1h/30m", body)
         self.assertIn("SOLUSDT  \u2705 BUY", body)
         self.assertIn("ETHUSDT  \u23F3 READY", body)
         self.assertIn("RSI 52.30 \u2502 30m 54.10   \U0001F4B5 $120.50", body)

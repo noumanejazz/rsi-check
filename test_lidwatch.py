@@ -21,6 +21,7 @@ LIDWATCH = os.path.join(HERE, "lidwatch.sh")
 SERVER_MODE = os.path.join(HERE, "server-mode.sh")
 TRIGGER = os.path.join(HERE, "trigger.sh")
 START = os.path.join(HERE, "start.sh")
+MENUBAR = os.path.join(HERE, "menubar.sh")
 STOP = os.path.join(HERE, "stop.sh")
 
 PMSET_G = """\
@@ -140,6 +141,12 @@ STUBS = {
     """),
     "pkill": "exit 1",   # no process matched
     # `loaded` = the job being started/stopped is loaded (any label); `loaded.<label>` = only that label (legacy jobs).
+    "swiftc": textwrap.dedent("""\
+        out=""
+        while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && out="$2"; shift; done
+        [[ -n "$out" ]] && { mkdir -p "$(dirname "$out")"; echo built > "$out"; }
+        exit 0
+    """),
     "launchctl": textwrap.dedent("""\
         label="${2##*/}"
         case "$1" in
@@ -249,6 +256,13 @@ class ShellHarness(unittest.TestCase):
 
 
 class LidWatchTests(ShellHarness):
+    def test_the_log_folder_is_created_when_missing(self):
+        log = os.path.join(self.tmp, "newdir", "logs", "lidwatch.log")
+        self.write("lid_states", "open\n")
+        result = self.run_script([LIDWATCH], {"LIDWATCH_MAX_POLLS": "1", "LIDWATCH_LOG": log})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(os.path.isfile(log))
+
     def watch(self, states: List[str], extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
         self.write("lid_states", "".join(s + "\n" for s in states))
         env = {"LIDWATCH_MAX_POLLS": str(len(states))}
@@ -471,6 +485,8 @@ class ServerModeTests(ShellHarness):
         self.assertEqual(job["Label"], "com.chnoumanejaz.lidwatch")
         self.assertEqual(job["ProgramArguments"], ["/bin/bash", os.path.join(HERE, "lidwatch.sh")])
         self.assertTrue(job["KeepAlive"])
+        self.assertEqual((job["StandardOutPath"], job["StandardErrorPath"]), (os.path.join(HERE, "logs", "lidwatch.err.log"),) * 2)
+        self.assertTrue(os.path.isdir(os.path.join(HERE, "logs")))   # launchd would not start the job without the folder
         self.assertTrue(job["EnvironmentVariables"]["LIDWATCH_PYTHON"].endswith("python3"))
         self.assertEqual(job["ThrottleInterval"], 10)
         self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
@@ -727,6 +743,8 @@ class TriggerTests(ShellHarness):
         self.assertTrue(job["RunAtLoad"])
         self.assertIs(job["KeepAlive"], True)
         self.assertEqual(job["ThrottleInterval"], 10)
+        self.assertEqual(job["StandardErrorPath"], os.path.join(HERE, "logs", "trigger.err.log"))
+        self.assertTrue(os.path.isdir(os.path.join(HERE, "logs")))
         self.assertEqual(job["StandardOutPath"], "/dev/null")
         self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
         self.assertIn("https://ntfy.sh/rsi-test-topic/publish?message=notify", result.stdout)
@@ -776,6 +794,110 @@ class TriggerTests(ShellHarness):
 
     def test_usage_error(self):
         self.assertEqual(self.trigger("bogus").returncode, 2)
+
+
+class MenubarTests(ShellHarness):
+    """./menubar.sh: the one-click icon (menubar/RSIMenu.swift). swiftc and launchctl are stubs; plutil is the real one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = os.path.join(self.tmp, "Applications", "RSI Alert.app")
+        self.mb_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.menubar.plist")
+
+    def mb(self, *args: str, extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        env = {"MENUBAR_APP": self.app, "MENUBAR_PLIST": self.mb_plist}
+        env.update(extra or {})
+        return self.run_script([MENUBAR] + list(args), env)
+
+    def info(self, key: str) -> str:
+        return subprocess.run(["plutil", "-extract", key, "raw", "-o", "-", os.path.join(self.app, "Contents", "Info.plist")],
+                              stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout.strip()
+
+    def test_install_builds_the_app_and_starts_it_at_login(self):
+        result = self.mb("install")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self.calls("swiftc")), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.app, "Contents", "MacOS", "RSIMenu")))
+        self.assertEqual(self.info("CFBundleIdentifier"), "com.chnoumanejaz.menubar")
+        self.assertEqual(self.info("LSUIElement"), "true")                      # a menu bar icon only, no Dock icon
+        self.assertEqual(self.info("RSIAlertDir"), HERE)                        # the folder whose start.sh / stop.sh it runs
+        self.assertIn("/usr/bin", self.info("RSIAlertPath"))
+        with open(self.mb_plist, "rb") as f:
+            job = plistlib.load(f)
+        self.assertEqual(job["Label"], "com.chnoumanejaz.menubar")
+        self.assertEqual(job["ProgramArguments"], [os.path.join(self.app, "Contents", "MacOS", "RSIMenu")])
+        self.assertTrue(job["RunAtLoad"])
+        self.assertNotIn("KeepAlive", job)                                       # Quit stays quit until the next login
+        self.assertEqual(len(self.calls("launchctl bootstrap")), 1)
+
+    def test_install_again_changes_nothing(self):
+        self.assertEqual(self.mb("install").returncode, 0)
+        self.write("calls", "")
+        result = self.mb("install")                                              # what every ./start.sh in a terminal does
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.calls("swiftc"), [])
+        self.assertEqual(self.calls("launchctl bootstrap"), [])
+        self.assertEqual(self.calls("launchctl bootout"), [])
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_different_python_or_folder_rebuilds_it(self):
+        self.assertEqual(self.mb("install").returncode, 0)
+        other = os.path.join(self.tmp, "otherpy")
+        os.makedirs(other)
+        py = os.path.join(other, "python3")
+        with open(py, "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        os.chmod(py, 0o755)
+        self.write("calls", "")
+        result = self.mb("install", extra={"PATH": other + os.pathsep + self.bin + os.pathsep + "/usr/bin:/bin"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self.calls("swiftc")), 1)
+        self.assertIn(other, self.info("RSIAlertPath"))                          # the scripts run with the python found now
+        self.assertEqual((len(self.calls("launchctl bootout")), len(self.calls("launchctl bootstrap"))), (1, 1))
+
+    def test_remove_deletes_the_app_and_the_login_item(self):
+        self.assertEqual(self.mb("install").returncode, 0)
+        result = self.mb("remove")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(os.path.exists(self.app))
+        self.assertFalse(os.path.exists(self.mb_plist))
+        self.assertEqual(len(self.calls("launchctl bootout")), 1)
+
+    def test_it_never_replaces_or_deletes_an_app_that_is_not_its_own(self):
+        os.makedirs(os.path.join(self.app, "Contents"))
+        with open(os.path.join(self.app, "Contents", "Info.plist"), "w") as f:
+            f.write('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.other.app</string></dict></plist>')
+        result = self.mb("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not this icon", result.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.app, "Contents", "Info.plist")))
+        self.assertEqual(self.mb("remove").returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.app, "Contents", "Info.plist")))   # left alone
+
+    def test_a_failed_build_is_an_error_and_installs_nothing(self):
+        self.write("fail_swiftc", "")
+        result = self.mb("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("swiftc failed", result.stdout)
+        self.assertFalse(os.path.exists(self.app))
+        self.assertFalse(os.path.exists(self.mb_plist))
+        self.assertEqual(self.calls("launchctl bootstrap"), [])
+
+    def test_status_says_installed_and_running(self):
+        self.assertIn("not installed", self.mb("status").stdout)
+        self.assertEqual(self.mb("install").returncode, 0)
+        out = self.mb("status").stdout
+        self.assertIn("installed:", out)
+        self.assertIn("running", out)
+
+    def test_start_sh_without_a_terminal_never_installs_the_icon(self):
+        # the icon itself runs ./start.sh with no terminal: it must not rebuild or restart itself
+        web_plist = os.path.join(self.home, "Library", "LaunchAgents", "com.chnoumanejaz.rsiweb.plist")
+        env = {"WEB_PLIST": web_plist, "WEB_PYTHON": os.path.join(self.bin, "fakepy3"), "WEB_URL_FILE": os.path.join(self.tmp, "web.url"),
+               "WEB_URL_WAIT_S": "1", "WEB_EXTRA_PATH": "", "MENUBAR_APP": self.app, "MENUBAR_PLIST": self.mb_plist}
+        self.run_script([START], env)
+        self.assertEqual(self.calls("swiftc"), [])
+        self.assertFalse(os.path.exists(self.app))
 
 
 class StartStopTests(ShellHarness):
@@ -836,6 +958,8 @@ class StartStopTests(ShellHarness):
         self.assertIs(job["KeepAlive"], True)
         self.assertEqual(job["ThrottleInterval"], 10)
         self.assertEqual(job["StandardOutPath"], "/dev/null")
+        self.assertEqual(job["StandardErrorPath"], os.path.join(HERE, "logs", "web.err.log"))   # every log is in logs/
+        self.assertTrue(os.path.isdir(os.path.join(HERE, "logs")))                              # launchd needs the folder to exist
         self.assertNotIn("ProcessType", job)                       # the Background class made a run 1.7x slower
         path = job["EnvironmentVariables"]["PATH"]
         self.assertIn("/opt/homebrew/bin", path)                   # cloudflared

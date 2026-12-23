@@ -63,7 +63,9 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "trend1h": v1.trend_1h, "trend1d": v1.trend_1d,
         "gain7d": ra.change_pct(candles, watch.interval, 7) if candles else None}}   # shown beside a signal, never a rule
     sha = ra.sha_status(watch, settings, fetch) if v1.ok else {}   # the Heiken Ashi status, only for a coin on the list
-    strategies[ra.V1_SCALPING].update({"ha1h": sha.get(ra.V1_MAIN), "ha30m": sha.get(ra.V1_FAST)})
+    move = ra.rsi_direction(watch, settings, fetch) if v1.ok else {}   # is the 1h RSI rising (needed for BUY)
+    strategies[ra.V1_SCALPING].update({"ha1h": sha.get(ra.V1_MAIN), "ha30m": sha.get(ra.V1_FAST),
+                                       "rsiRising": move.get("rising"), "rsiPrev1h": move.get("prev")})
     smc, smc_gain = ra.smc_status(watch, settings, fetch)   # SMC reads the coin's 1h candles (in the cycle's cache already)
     rsi_30m = _frame(frames, ra.V1_FAST)[0]
     strategies[ra.SMC] = {"ok": smc.ok, "reason": smc.reason, "rsi1h": smc.rsi, "rsi30m": rsi_30m, "prevRsi": smc.prev_rsi,
@@ -202,9 +204,10 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
                           "gain7d": v1.get("gain7d"), "pushes": (row.get("alerts") or {}).get("v1Scalping", 0),
                           "ha1h": v1.get("ha1h"), "ha30m": v1.get("ha30m"),
                           "haConfirmed": v1.get("ha1h") is True and v1.get("ha30m") is True,
+                          "rsiRising": v1.get("rsiRising"), "rsiPrev1h": v1.get("rsiPrev1h"),
                           "updatedAt": row.get("updatedAt")})
-    for coin in coins:   # BUY = all five conditions, READY = the four rules without a green candle on both timeframes
-        coin["status"] = "buy" if coin["haConfirmed"] else "ready"
+    for coin in coins:   # BUY = all six conditions, READY = the four rules without a rising 1h RSI and a green candle on both timeframes
+        coin["status"] = "buy" if coin["haConfirmed"] and coin["rsiRising"] is True else "ready"
     coins.sort(key=lambda c: (c["status"] != "buy", c["gain7d"] is None, -(c["gain7d"] or 0), c["symbol"]))   # BUY first
     ema = settings.trend_ema
     return [{
@@ -214,8 +217,9 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
                   f"{ra.V1_HIGHER} trend is up (price above EMA {ema})",
                   f"{ra.V1_MAIN} RSI is between {settings.v1_scalping_rsi_low:g} and {settings.v1_scalping_rsi_high:g}",
                   f"{ra.V1_FAST} RSI is above the {ra.V1_MAIN} RSI",
-                  f"Smoothed Heiken Ashi candle is green on {ra.V1_MAIN} and {ra.V1_FAST}"],
-        "note": "A coin that follows rules 1 to 4 is READY. When rule 5 holds too it is a BUY.",
+                  f"Smoothed Heiken Ashi candle is green on {ra.V1_MAIN} and {ra.V1_FAST}",
+                  f"{ra.V1_MAIN} RSI is rising (above the previous {ra.V1_MAIN} candle's RSI)"],
+        "note": "A coin that follows rules 1 to 4 is READY. When rules 5 and 6 hold too it is a BUY.",
         "push": {"strategies": settings.strategies_enabled, "strategy": settings.v1_scalping_enabled,
                  "on": settings.v1_scalping_push},
         "limit": settings.max_alerts_per_entry,

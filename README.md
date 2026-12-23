@@ -160,10 +160,12 @@ A coin is a **buy signal** when **all four** hold:
 
 The **7-day gain** is shown next to the signal but is not a rule.
 
-A coin that follows these four rules is **READY** (amber). It becomes a **BUY** (green) when a fifth condition holds too:
-the **smoothed Heiken Ashi** candle, the "Smoothed Heiken Ashi Candles" indicator (jackvmk, Len 10 and Len2 10, the one on your
+A coin that follows these four rules is **READY** (amber). It becomes a **BUY** (green) when two more conditions hold too.
+**Fifth, the 1h RSI is rising**: the latest 1h RSI is above the previous 1h candle's RSI (equal or lower, or unknown, is not rising),
+so a coin whose RSI is in the band but turning down stays READY. **Sixth, the
+**smoothed Heiken Ashi** candle, the "Smoothed Heiken Ashi Candles" indicator (jackvmk, Len 10 and Len2 10, the one on your
 TradingView chart), is **green on 1h and on 30m**. It is red when the smoothed open is above the smoothed close and lime
-otherwise, exactly as the script colours it (an unknown candle counts as not green). The fifth condition never hides a
+otherwise, exactly as the script colours it (an unknown candle counts as not green). Neither extra condition hides a
 coin: a READY coin stays on the list and in the push, it is just not a BUY yet. It uses the 30m and 1h candles already
 read, so it costs no extra Binance calls. It always reads the 30m, 1h and 1d candles
 whatever the coin's own timeframe is (the coin's RSI length is used), so on the website it costs one extra Binance
@@ -173,7 +175,7 @@ call per coin when your Trend timeframe is not 1d.
 ✅ V1 Scalping · 1 BUY · 1 READY
 📈 1h + 1d uptrend
 🎯 1h RSI 50-55 · 30m above 1h
-🟢 BUY = Heiken Ashi green 1h + 30m
+🟢 BUY = 1h RSI up + HA green 1h/30m
 
 📈 SOLUSDT  ✅ BUY
      RSI 52.30 │ 30m 54.10   💵 $120.50
@@ -184,7 +186,7 @@ call per coin when your Trend timeframe is not 1d.
      1h 📈 │ 1d 📈 │ 7d +4.0%
 ```
 
-- **Website:** the **Strategies** tab lists every coin that follows the four rules, each with a green **BUY SIGNAL** or an
+- **Website:** the **Strategies** tab opens on one tile per strategy (how many coins follow it, how many BUY and READY, push on or off); click a tile to see that strategy's rules and coins, and use the back link or your browser's back button to return. A strategy's page lists every coin that follows the four rules, each with a green **BUY SIGNAL** or an
   amber **READY** badge, its 1h and 30m RSI, both trends, the 7-day gain and the Heiken Ashi candle on 1h and 30m. BUY coins
   come first, then the biggest gain, whether or not the phone push is on.
 - **Phone push:** turn on **Strategy pushes** in Settings; the **V1 Scalping** switch appears under it. One combined
@@ -263,6 +265,15 @@ dashboard), and on a MacBook switches server mode on. It also starts again at ev
 notifications, server mode on and off, the password) is on the website, see [Website](#website-the-main-program).
 The first `./start.sh` asks in the terminal for a website password (once) and, on a MacBook, for your Mac password (once).
 
+**Menu bar icon.** The first `./start.sh` run in a terminal also puts a small chart icon in the menu bar (it needs the Xcode
+Command Line Tools: `xcode-select --install`; without them you just get a note). One click on it runs `./stop.sh` when the website
+is running and `./start.sh` when it is not; the icon is dimmed while everything is off. Nothing else: no menu. Right-click it
+(or Ctrl-click) for a single **Quit**. It comes back at the next login, and `./stop.sh` leaves it alone. If a click cannot finish
+(for example the very first `./start.sh` was never run in a terminal, so there is no password yet) it shows the last lines of
+the script; run `./start.sh` in a terminal once. To delete the icon: `./menubar.sh remove`.
+
+**Logs** are all in the `logs/` folder (`web.log`, `rsi_alert.log`, `trigger.log`, `lidwatch.log`, and the `.err.log` files for crashes).
+
 - **One run does it all.** Each run (every `web.refresh_minutes`, 5 by default, set on the page) reads all coins in
   parallel, then checks the range, level and strategy alerts and the trend list and Fear & Greed pushes on those same
   candles, saves `state.json`, and refreshes the table. A manual `python3 rsi_alert.py` waits for the website's run and
@@ -322,7 +333,7 @@ The push arrives in about a minute (three Binance requests per coin). Only `noti
 words are ignored and logged. Requests older than 2 minutes (sent while the Mac slept) and repeats within 30 s are
 ignored. Edits to `config.json` apply to the next request, no restart needed, and when `rsi_alert.py` changes (an
 update) the listener restarts itself with the new code within a minute. If a request fails (for example a mistake in
-`config.json`) you get a short **⚠️ Spot snapshot failed** push with the reason instead of nothing. Log: `trigger.log`.
+`config.json`) you get a short **⚠️ Spot snapshot failed** push with the reason instead of nothing. Log: `logs/trigger.log`.
 `./trigger.sh status` shows it, `./trigger.sh off` removes it. It is a separate login item from the website, so
 stopping the website does not stop the trigger.
 
@@ -357,7 +368,7 @@ Forgot it? Delete the `WEB_PASSWORD_HASH=` line in `.env` and run `./start.sh`: 
 slowed down (after 5 from one address the wait grows from 1 minute to 1 hour).
 
 - If the tunnel address does not open: it can take a while to become reachable after it is created, and
-  Cloudflare gives no guarantee for quick tunnels. `web.log` shows what `cloudflared` reports (a `Registered tunnel
+  Cloudflare gives no guarantee for quick tunnels. `logs/web.log` shows what `cloudflared` reports (a `Registered tunnel
   connection` line means it is connected). For something dependable use a named tunnel on your own domain instead.
 - **Settings you save on the website** go to `config.web.json` and win over `config.json`, whose comments are never
   touched. Each overridden setting is marked "set on website" with a "Use config.json" link; delete
@@ -378,12 +389,12 @@ slowed down (after 5 from one address the wait grows from 1 minute to 1 hour).
   itself at 1500 weight in any rolling minute (a bigger run is stretched, never dropped), it reads Binance's own
   used-weight meter every 25 coins (above 40 % it pauses 15 s, above 60 % it ends the run and waits a minute), and
   a single HTTP 429 or 418 pauses every request (1 minute, or 5 minutes for 418); a run cut short like that sends no
-  alerts from half-read data. `web.log` prints the peak after each run. The 1h / 4h / 1d / 7d price changes on the cards
+  alerts from half-read data. `logs/web.log` prints the peak after each run. The 1h / 4h / 1d / 7d price changes on the cards
   are worked out from the candles already read (no extra requests); the phone snapshot uses Binance's rolling figures,
   so the two can differ slightly.
 - Check before trusting it: `python3 webapp.py --once --dry` runs one real cycle, sends nothing and saves nothing, and
   prints how many coins are in range and which pushes it would have sent.
-- `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `web.log`. `./stop.sh` stops the
+- `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `logs/web.log`. `./stop.sh` stops the
   website and turns server mode off (your password and `config.web.json` stay); `./start.sh` starts it again.
 
 ## 5. Keep the Mac awake (locking the screen is fine; sleep is not)
@@ -415,7 +426,7 @@ What it does:
   `sudo -n` (never prompts) and never sees your Mac password. `./stop.sh` keeps the rule (so the next `./start.sh` asks nothing); `./server-mode.sh off`
   in a terminal removes it.
 - A small watcher (LaunchAgent `com.chnoumanejaz.lidwatch`, `lidwatch.sh`) checks the lid every 3 s and acts only when
-  it changes. Its log is `lidwatch.log`, capped at 256 KB (rotated to `lidwatch.log.1`).
+  it changes. Its log is `logs/lidwatch.log`, capped at 256 KB (rotated to `logs/lidwatch.log.1`).
 - **Battery alert**: while on battery power, it sends one **critical** Bark push, `🪫 Mac battery 20%`, when the battery
   drops to 20 %, and one more at 10 %. Critical pushes sound even when the iPhone is on silent or in a Focus mode. The first
   time, Bark asks on the iPhone to allow Critical Alerts: tap **Allow**. Plugging in the charger re-arms both alerts.
@@ -452,7 +463,7 @@ Good to know:
 
 | Task | Command |
 |---|---|
-| See activity | the website, or `tail -f ~/rsi-alert/web.log` |
+| See activity | the website, or `tail -f ~/rsi-alert/logs/web.log` |
 | Change coins or range | the website's Settings page (or edit `config.json`; takes effect next run) |
 | Start / stop everything | `./start.sh` / `./stop.sh` (stop also turns server mode off) |
 | Settings, pause, server mode, password, address | on the website |

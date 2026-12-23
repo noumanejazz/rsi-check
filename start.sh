@@ -9,6 +9,7 @@
 #   - a website password (12+ characters; only a salted hash is kept)
 #   - on a MacBook, your Mac password ONCE, to allow the website to switch server mode (a narrow sudo rule that lists
 #     exactly the power commands needed, see server-mode.sh)
+# It also puts a small icon in the menu bar (once): a click on it runs ./stop.sh or ./start.sh for you.
 # Stop everything with ./stop.sh
 set -euo pipefail
 
@@ -53,9 +54,10 @@ job = {
     # instead of 10 s), and this is the page you wait for
     # a LaunchAgent's PATH has no Homebrew (cloudflared) and no /usr/sbin (ioreg, for the lid check)
     "EnvironmentVariables": {"PATH": os.path.dirname(python) + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
-    "StandardOutPath": "/dev/null",               # everything is logged to web.log (rotated)
-    "StandardErrorPath": f"{d}/web.err.log",      # crashes only
+    "StandardOutPath": "/dev/null",               # everything is logged to logs/web.log (rotated)
+    "StandardErrorPath": f"{d}/logs/web.err.log", # crashes only
 }
+os.makedirs(os.path.join(d, "logs"), exist_ok=True)   # launchd does not create the log folder
 with open(path + ".tmp", "wb") as f:
     plistlib.dump(job, f)
 os.replace(path + ".tmp", path)
@@ -122,6 +124,13 @@ start_server_mode() {
     || echo "warning: server mode could not be switched on; try the Server page on the website."
 }
 
+# The menu bar icon: one click runs ./start.sh or ./stop.sh. Installed only from a terminal run (the icon itself runs this script
+# without a terminal, and must never replace itself while it is running); a build problem never stops the website.
+ensure_menubar() {
+  [[ -t 0 && -f "$DIR/menubar.sh" ]] || return 0
+  bash "$DIR/menubar.sh" install || echo "note: the menu bar icon could not be installed (it needs: xcode-select --install); everything else works."
+}
+
 is_macos || die "this is for the Mac (launchd) deployment only"
 # macOS privacy (TCC) blocks background jobs from reading these folders.
 case "$DIR" in
@@ -139,7 +148,7 @@ rm -f "$WEB_URL_FILE"      # so the address printed below is the new tunnel's
 write_agent "$python"
 start_agent
 echo
-echo "Website started (also after every login). Log: $DIR/web.log"
+echo "Website started (also after every login). Log: $DIR/logs/web.log"
 echo "  This Mac:       http://127.0.0.1:$port"
 if have_cloudflared; then
   echo "Opening the tunnel (up to ${URL_WAIT_S} s)..."
@@ -147,9 +156,10 @@ if have_cloudflared; then
     echo "  From anywhere:  $url"
     echo "  (the address changes whenever the tunnel restarts; the new one is pushed to your phone)"
   else
-    echo "  The tunnel address is not ready yet; it is pushed to your phone, or read it in web.log."
+    echo "  The tunnel address is not ready yet; it is pushed to your phone, or read it in logs/web.log."
   fi
 fi
 start_server_mode
+ensure_menubar
 echo
 echo "Everything else (settings, pause, server mode, password) is on the website. Stop everything with ./stop.sh"

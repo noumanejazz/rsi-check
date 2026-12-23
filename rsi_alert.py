@@ -49,7 +49,8 @@ CONFIG_PATH = BASE_DIR / "config.json"
 OVERLAY_NAME = "config.web.json"  # written by the website: its values win over config.json (same sections)
 STATE_PATH = BASE_DIR / "state.json"
 ENV_PATH = BASE_DIR / ".env"
-LOG_PATH = BASE_DIR / "rsi_alert.log"
+LOG_DIR = BASE_DIR / "logs"           # every log of this tool lives here (gitignored)
+LOG_PATH = LOG_DIR / "rsi_alert.log"
 LOCK_PATH = BASE_DIR / ".engine.lock"  # held for the length of one run: only one program checks and pushes at a time
 
 KLINE_ENDPOINTS: Dict[str, Tuple[str, ...]] = {
@@ -1233,6 +1234,34 @@ def smc_state_key(watch: Watch, settings: Settings) -> str:
     return f"strategy:{SMC}:{watch.key}:{settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}"
 
 
+def rsi_last_two(candles: Sequence[float], period: int) -> Optional[Tuple[float, float]]:
+    """(the previous candle's RSI, the latest RSI), or None with too few candles. On a live candle the latest still moves."""
+    try:
+        series = rsi_series(list(candles), period)
+    except ValueError:
+        return None
+    if len(series) < 2 or series[-1] is None or series[-2] is None:
+        return None
+    return series[-2], series[-1]
+
+
+def rsi_rising(candles: Sequence[float], period: int) -> Optional[bool]:
+    """True when the latest RSI is strictly above the previous candle's RSI (equal or lower is False, unknown is None).
+    V1 Scalping needs it on the 1h candles for a BUY: an RSI that is falling is not a buy, whatever its level."""
+    pair = rsi_last_two(candles, period)
+    return None if pair is None else pair[1] > pair[0]
+
+
+def rsi_direction(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> Dict[str, Any]:
+    """{"rising": bool | None, "prev": the previous 1h candle's RSI | None} for a coin. On the website `fetch` is the cycle's
+    candle cache, which already holds the 1h candles, so this costs no Binance call."""
+    try:
+        pair = rsi_last_two(fetch(replace(watch, interval=V1_MAIN), settings.use_closed_candle), watch.period)
+    except FetchError:
+        pair = None
+    return {"rising": None if pair is None else pair[1] > pair[0], "prev": None if pair is None else pair[0]}
+
+
 def sha_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> Dict[str, Optional[bool]]:
     """{"1h": green?, "30m": green?} for a coin (None = unknown). On the website `fetch` is the cycle's candle cache, which
     already holds both, so this costs no Binance call."""
@@ -1722,7 +1751,7 @@ def build_v1_scalping_message(hits: Sequence[V1Hit], settings: Settings,
     rules = (f"{TREND_ICONS[UPTREND]} {V1_MAIN} + {V1_HIGHER} uptrend\n"
              f"\U0001F3AF {V1_MAIN} RSI {settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
              f" \u00B7 {V1_FAST} above {V1_MAIN}\n"
-             f"\U0001F7E2 BUY = Heiken Ashi green {V1_MAIN} + {V1_FAST}")
+             f"\U0001F7E2 BUY = {V1_MAIN} RSI up + HA green {V1_MAIN}/{V1_FAST}")
     body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
     short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _, _ in hits)
     return title, body, short
@@ -1896,6 +1925,11 @@ def run_check(
         candles = own_closes if interval == w.interval else candles_on(w, interval)
         return None if candles is None else smoothed_ha_green(candles)
 
+    def rising_on(w: Watch, interval: str, own_closes: Sequence[float]) -> Optional[bool]:
+        """Is the RSI on `interval` rising (latest above the previous candle's)? None: unknown."""
+        candles = own_closes if interval == w.interval else candles_on(w, interval)
+        return None if candles is None else rsi_rising(candles, w.period)
+
     def v1_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
         """None when every V1 Scalping rule holds, else why not."""
         return v1_scalping_check(settings, lambda: rsi_on(w, V1_MAIN, rsi), lambda: trend_on(w, V1_MAIN, closes),
@@ -1959,8 +1993,9 @@ def run_check(
 
         if settings.v1_scalping_push:
             skip = v1_skip(watch, rsi, closes)
-            active = skip is None  # the four V1 Scalping rules hold: READY, and BUY when the candle is green on 1h and 30m too
-            buy = active and sha_on(watch, V1_MAIN, closes) is True and sha_on(watch, V1_FAST, closes) is True
+            active = skip is None  # the four V1 Scalping rules hold: READY; BUY when the 1h RSI is rising and the candle is green on 1h and 30m too
+            buy = (active and rising_on(watch, V1_MAIN, closes) is True and sha_on(watch, V1_MAIN, closes) is True
+                   and sha_on(watch, V1_FAST, closes) is True)
             status = None if not active else ("buy" if buy else "ready")
             log.info("%-28s V1 Scalping: %s", watch.label, status.upper() if status else f"skip, {skip}")
             # READY turning into BUY (or back) is a new entry with its own push count, so the BUY moment is never silent
@@ -2425,7 +2460,7 @@ TRIGGER_MAX_AGE_S = 120       # older messages (e.g. sent while the Mac slept) a
 TRIGGER_MIN_GAP_S = 30        # at most one action per 30 s; extra requests in between are ignored
 TRIGGER_BACKOFF_MIN_S = 5
 TRIGGER_BACKOFF_MAX_S = 60
-TRIGGER_LOG_PATH = BASE_DIR / "trigger.log"
+TRIGGER_LOG_PATH = LOG_DIR / "trigger.log"
 TRIGGER_SINCE_ENV = "RSI_TRIGGER_SINCE"   # last message id, handed to the listener restarted with new code
 TRIGGER_SINCE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SCRIPT_PATH = Path(__file__).resolve()
@@ -2657,6 +2692,7 @@ def setup_logging(to_file: bool, path: Path = LOG_PATH) -> None:
     console.setFormatter(fmt)
     log.addHandler(console)
     if to_file:
+        path.parent.mkdir(parents=True, exist_ok=True)
         file_handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
         file_handler.setFormatter(fmt)
         log.addHandler(file_handler)

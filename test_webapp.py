@@ -391,7 +391,7 @@ class EngineTableTests(TempCase):
     def test_ranking_from_state_json_is_used_and_state_is_never_written(self):
         import time
         state_path = self.tmp / "state.json"
-        state_path.write_text(json.dumps({ra.TOP_COINS_KEY: {"symbols": ["ADAUSDT"], "fetched_at": int(time.time())}}))
+        state_path.write_text(json.dumps({ra.TOP_COINS_KEY: {"symbols": ["ADAUSDT"], "fetched_at": int(time.time()), "cap": ra.TOP_COINS_MAX}}))
         before = state_path.read_bytes()
         text = MINIMAL_CONFIG.replace('"rsi":', '"top_coins": {"enabled": true, "total": 3}, "rsi":')
 

@@ -1556,11 +1556,17 @@ class TopCoinsTests(unittest.TestCase):
 
         def broken():
             raise ra.FetchError("down")
-        meta = {ra.TOP_COINS_KEY: {"symbols": ["OLDUSDT"], "fetched_at": 1000}}
+        meta = {ra.TOP_COINS_KEY: {"symbols": ["OLDUSDT"], "fetched_at": 1000, "cap": ra.TOP_COINS_MAX}}
         self.assertEqual(ra.top_coin_symbols(meta, 1000 + 3599, fetch), (["OLDUSDT"], None, False))
         self.assertEqual(calls, [])
         self.assertEqual(ra.top_coin_symbols(meta, 1000 + 3600, fetch),
-                         (["NEWUSDT"], {"symbols": ["NEWUSDT"], "fetched_at": 4600}, False))
+                         (["NEWUSDT"], {"symbols": ["NEWUSDT"], "fetched_at": 4600, "cap": ra.TOP_COINS_MAX}, False))
+        # a list saved under another cap (before the cap went from 300 to 500) is re-fetched even while it is young
+        for old in ({"symbols": ["OLDUSDT"], "fetched_at": 1000}, {"symbols": ["OLDUSDT"], "fetched_at": 1000, "cap": 300}):
+            calls.clear()
+            self.assertEqual(ra.top_coin_symbols({ra.TOP_COINS_KEY: old}, 1100, fetch)[0], ["NEWUSDT"])
+            self.assertEqual(len(calls), 1)
+        calls.clear()
         with self.assertLogs("rsi_alert", "WARNING"):
             self.assertEqual(ra.top_coin_symbols(meta, 9999, broken), (["OLDUSDT"], None, False))
         with self.assertLogs("rsi_alert", "ERROR"):
@@ -1586,7 +1592,7 @@ class TopCoinsTests(unittest.TestCase):
         with self.assertLogs("rsi_alert", "INFO"):
             s, failed = ra.with_top_coins(self.settings("ETHUSDT"), meta, 50.0, lambda: ["BTCUSDT"])
         self.assertEqual(([w.symbol for w in s.watches], failed), (["ETHUSDT", "BTCUSDT"], 0))
-        self.assertEqual(meta, {ra.TOP_COINS_KEY: {"symbols": ["BTCUSDT"], "fetched_at": 50}})
+        self.assertEqual(meta, {ra.TOP_COINS_KEY: {"symbols": ["BTCUSDT"], "fetched_at": 50, "cap": ra.TOP_COINS_MAX}})
         off = dataclasses.replace(self.settings("ETHUSDT"), top_coins_enabled=False)
         self.assertEqual(ra.with_top_coins(off, meta, 50.0, lambda: 1 / 0), (off, 0))
 

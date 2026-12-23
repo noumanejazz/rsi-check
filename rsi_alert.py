@@ -751,14 +751,16 @@ def fetch_top_coins() -> List[str]:
 
 def top_coin_symbols(meta: Dict[str, Any], now_ts: float, fetch: Callable[[], List[str]] = fetch_top_coins
                      ) -> Tuple[List[str], Optional[Dict[str, Any]], bool]:
-    """Ranked symbols from state.json while under an hour old, else freshly fetched.
+    """Ranked symbols from state.json while under an hour old, else freshly fetched. The saved list is cut at
+    TOP_COINS_MAX, so one saved under another cap (the entry's `cap`) is too short or too long and counts as old.
     Returns (symbols, new state entry or None, failed): on a failed fetch the saved list is used, and
     `failed` is True only when there is none (that run checks only the configured coins)."""
     cached = meta.get(TOP_COINS_KEY) or {}
     symbols = cached.get("symbols") if isinstance(cached, dict) else None
     fetched_at = cached.get("fetched_at") if isinstance(cached, dict) else None
     valid = isinstance(symbols, list) and all(isinstance(x, str) for x in symbols)
-    if valid and isinstance(fetched_at, (int, float)) and 0 <= now_ts - fetched_at < TOP_COINS_REFRESH_S:
+    same_cap = isinstance(cached, dict) and cached.get("cap") == TOP_COINS_MAX
+    if valid and same_cap and isinstance(fetched_at, (int, float)) and 0 <= now_ts - fetched_at < TOP_COINS_REFRESH_S:
         return list(symbols), None, False
     try:
         fresh = fetch()
@@ -768,7 +770,7 @@ def top_coin_symbols(meta: Dict[str, Any], now_ts: float, fetch: Callable[[], Li
             return list(symbols), None, False
         log.error("top coins unavailable, checking only the coins in config.json: %s", exc)
         return [], None, True
-    return fresh, {"symbols": fresh, "fetched_at": int(now_ts)}, False
+    return fresh, {"symbols": fresh, "fetched_at": int(now_ts), "cap": TOP_COINS_MAX}, False
 
 
 def expand_watches(settings: Settings, ranked: Sequence[str]) -> Settings:

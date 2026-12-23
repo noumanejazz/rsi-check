@@ -145,9 +145,25 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
 - **Never writes `state.json`** (the alert run replaces it atomically; two writers would race). It reads it read-only
   (`StateReader`) for the push counters and "alerts last checked", and keeps its own `web-cache.json`.
 - **The table** is its own `Refresher` thread (own Binance calls, so the alert path is untouched): per coin
-  `snapshot_frames()` (30m/1h/4h RSI + trend), `snapshot_changes()` for all spot coins, the Fear & Greed call, rows
-  replaced one coin at a time, every `web.refresh_minutes`. The rules it shows are the alerts' own functions
-  (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`), pinned by tests against the alert code.
+  `snapshot_frames()` (30m/1h/4h RSI + trend, 3 klines calls), rows replaced one coin at a time, every
+  `web.refresh_minutes`. Coins are read `REFRESH_WORKERS` (40) at once; every request first passes the `RateGate`:
+  one start every `REFRESH_REQUEST_GAP_S` (15 ms = 66 a second) and at most `REFRESH_WEIGHT_BUDGET` (1500) weight in any rolling
+  `REFRESH_WEIGHT_WINDOW_S` (60 s; a bigger pass is stretched, never dropped). 200 coins take 10 to 11 s (measured; the
+  first version, sequential, took about 15 min because each call takes 0.35 s plus the pause). Measured facts that
+  shaped it: a klines call weighs 2 and takes about 0.3 s whether it asks for 3 candles or 1000 (so fetching only the
+  new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
+  price changes from the candles (`change_minutes`) and uses the ticker only when `fetch_changes` is passed; and
+  `ProcessType: Background` in the LaunchAgent made a pass 1.7x slower (16 s instead of 10 s), so `web.sh` sets none. The
+  rules it shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `divergence_of`), pinned
+  by tests against the alert code. `RateGate` stores each request's *expiry time* and only compares it (never
+  `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
+- **Binance quota (keep it safe):** limit 6000 weight/minute/IP, klines = 2 (both read from Binance, not assumed). A
+  pass = 1200 weight, peak measured 21 to 22 %. `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
+  `/api/v3/ping`: before a pass and every `QUOTA_CHECK_EVERY` coins, SLOW at 40 % pauses all workers 15 s, STOP at 60 % ends the
+  pass and waits 60 s. The first `HTTP 429` / `418` from a fetch pauses every worker (`RateGate.cool_down`, 60 s / 300 s) and
+  ends the pass. Do not raise `REFRESH_WORKERS` / `REFRESH_WEIGHT_BUDGET` or lower `REFRESH_REQUEST_GAP_S` without
+  re-measuring the peak printed in `web.log`. A row is flagged "Not read in the latest refresh" only when it is older than
+  the start of the last *finished* pass.
 - **Settings overlay:** `load_settings(path, overlay_path=None)` also reads `config.web.json` next to `path` (missing is
   fine), flattens it like `config.json` and lets its keys replace the same keys. The website only ever writes that file
   (`apply_changes`: validate a candidate with `load_settings` first, atomic replace, file deleted when empty);
@@ -203,8 +219,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (164 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (63 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (166 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (85 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (64 tests, incl. menubar.sh, trigger.sh, web.sh, uninstall.sh and a `swiftc -typecheck` of the app; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -322,11 +338,16 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `api.py` | The `/api/*` endpoints, `build_router()` is the route table |
 | `tunnel.py` | `cloudflared` supervisor, `announce_url()`, `push_url()` |
 | `cli.py` | `main()`: `--set-password`, `--check`, `--no-tunnel`, wiring and signals |
+| `quota.py` | `QuotaGuard`: reads Binance's used-weight meter, says OK / SLOW / STOP |
 | `static/` | `index.html`, `style.css`, `favicon.svg`, `js/` ES modules (below) |
 
 Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tabs from the `VIEWS` list, 15 s poll, pause
 chip), `api.js` (every fetch; sends `X-RSI-Web`, a 401 returns to the login form), `dom.js` (`h()` builder), `format.js`,
-`views/login.js`, `views/coins.js`, `views/settings.js` + `settings-fields.js` + `settings-coins.js`. A view exports
+`views/login.js`, `views/coins.js` (summary tiles that are also the filters, status line, search / sort, the grid) +
+`coin-card.js` (one coin card) + `coins-legend.js` ("How to read these cards"), `views/settings.js` + `settings-fields.js` +
+`settings-coins.js`. Styles: `style.css` (tokens, shell, settings) and `coins.css` (the Coins page).
+**Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
+range, orange = at the RSI level, purple = bullish divergence. Every colour is repeated by an arrow or a word, never alone. A view exports
 `{ id, label, mount(root, ctx) -> { update?(dashboard), destroy?() } }`.
 
 **To add a feature**

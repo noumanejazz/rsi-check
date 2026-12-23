@@ -55,7 +55,24 @@ CONTENT_TYPES = {  # the only file types the static server hands out
 }
 
 # table
-MIN_PASS_GAP_S = 30              # a pass that takes longer than web.refresh_minutes still waits this long
+REFRESH_WORKERS = 40             # requests in flight at once (each takes about 0.35 s, so 40 keep ~66 a second going)
+REFRESH_REQUEST_GAP_S = 0.015    # at most one request STARTS every 15 ms (66 a second): a pass of 600 calls takes about 10 s
+KLINES_WEIGHT = 2                # Binance weight of one klines call (read from its used-weight header; same for limit 3 or 1000)
+REFRESH_WEIGHT_BUDGET = 1500     # the website's own cap: at most this much weight in any rolling REFRESH_WEIGHT_WINDOW_S
+REFRESH_WEIGHT_WINDOW_S = 60     # (a pass of 200 coins is 1200, so one pass fits and runs at full speed)
+# Binance allows 6000 request weight per minute per IP (checked on exchangeInfo.rateLimits); a klines call weighs 2.
+# A pass of 200 coins is 600 calls = 1200 weight. The guard reads Binance's own used-weight header, which counts every
+# program on this IP (the alert run, the phone snapshot), and keeps the website far below the limit.
+BINANCE_WEIGHT_LIMIT = 6000
+QUOTA_SLOW_FRACTION = 0.40       # at 40 % of the minute's weight: pause the workers for QUOTA_SLOW_PAUSE_S
+QUOTA_STOP_FRACTION = 0.60       # at 60 %: end the pass and wait QUOTA_STOP_PAUSE_S
+QUOTA_CHECK_EVERY = 25           # coins between checks (75 calls, 150 weight)
+QUOTA_SLOW_PAUSE_S = 15
+QUOTA_STOP_PAUSE_S = 60
+RATE_LIMIT_PAUSE_S = 60          # Binance answered HTTP 429: everyone waits this long
+BAN_PAUSE_S = 300                # HTTP 418 (IP banned for a while): back right off
+QUOTA_PROBE_URL = "https://api.binance.com/api/v3/ping"   # weight 1; every weighted answer carries the used weight
+MIN_PASS_GAP_S = 10              # a pass that takes longer than web.refresh_minutes still waits this long
 ENGINE_STALE_S = 15 * 60         # "alerts last checked" older than this is shown as a warning
 
 # tunnel

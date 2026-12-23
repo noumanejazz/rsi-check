@@ -734,6 +734,7 @@ class WebTests(ShellHarness):
         self.assertIs(job["KeepAlive"], True)
         self.assertEqual(job["ThrottleInterval"], 10)
         self.assertEqual(job["StandardOutPath"], "/dev/null")
+        self.assertNotIn("ProcessType", job)   # Background class made the refresh ~1.7x slower
         self.assertIn("/opt/homebrew/bin", job["EnvironmentVariables"]["PATH"])
         self.assertTrue(os.path.exists(os.path.join(self.stub, "loaded")))
         self.assertIn("Website is ON", result.stdout)

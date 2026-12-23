@@ -49,7 +49,8 @@ job = {
     "RunAtLoad": True,             # start now and at every login
     "KeepAlive": True,             # restart if it ever exits
     "ThrottleInterval": 10,        # never restart more often than every 10 s
-    "ProcessType": "Background",
+    # no "ProcessType": launchd's Background class slows the CPU, timers and network (a 200-coin refresh took 16 s
+    # instead of 10 s), and this is the page you wait for
     # a LaunchAgent's PATH has no Homebrew, where cloudflared lives
     "EnvironmentVariables": {"PATH": os.path.dirname(python) + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
     "StandardOutPath": "/dev/null",               # everything is logged to web.log (rotated)

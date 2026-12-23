@@ -314,8 +314,18 @@ address the wait grows from 1 minute to 1 hour).
   uptrend list and Fear & Greed pushes due meanwhile are skipped rather than sent late. Coins already in range when
   you resume stay quiet until they leave and come back. The iPhone snapshot, test pushes and the Mac battery alert
   are not paused.
-- The table is recomputed by the website itself every `web.refresh_minutes` (default 5), a coin at a time, about 3
-  Binance requests per coin (200 coins take around 3 minutes). It never writes `state.json`.
+- The table is recomputed by the website itself every `web.refresh_minutes` (default 5). It reads up to 40 coins at once
+  at about 66 Binance requests a second, so **200 coins take about 10 seconds** (10 to 11 s measured), and each row
+  appears as soon as its coin is done. It never writes `state.json`.
+- **Binance quota.** Binance allows 6000 request weight a minute per IP, shared by everything on this Mac; a candle
+  request weighs 2 (the same for 3 candles or 1000, so fetching less would not help). A pass of 200 coins is 600
+  requests = 1200 weight and peaks at about 21 % of the limit (measured). Three guards keep it safe: the website caps
+  itself at 1500 weight in any rolling minute (a bigger pass is stretched, never dropped), it reads Binance's own
+  used-weight meter every 25 coins (above 40 % it pauses 15 s, above 60 % it ends the pass and waits a minute), and
+  a single HTTP 429 or 418 pauses every request (1 minute, or 5 minutes for 418). `web.log` prints the peak after each
+  pass. The 1h / 4h / 1d / 7d price changes on the cards are worked out from the candles already read (no extra
+  requests); the phone snapshot uses Binance's rolling figures, so the two can differ slightly. With
+  `web.refresh_minutes` at 1 the website uses about a fifth of the limit for 10 s out of every minute.
 - `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `web.log`.
   `./web.sh password` changes the password, `./web.sh off` removes the site (your password and `config.web.json`
   stay). Like the menu bar icon, it is independent of `install.sh` / `uninstall.sh`.

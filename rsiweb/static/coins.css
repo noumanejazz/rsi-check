@@ -1,0 +1,96 @@
+/* The Coins page: summary tiles, the legend and the coin cards.
+   Colour roles: green / red = price direction only; blue = in alert range; orange = at RSI level; purple = divergence. */
+
+.empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 40px 0; }
+.count { margin: 0 0 10px; font-size: 13px; }
+.tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); margin-left: 8px; vertical-align: 2px; }
+
+/* summary tiles (they are the filters) */
+.tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 12px; }
+.tile {
+  text-align: left; background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--muted);
+  border-radius: var(--radius); padding: 10px 14px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 2px;
+}
+.tile:hover { border-color: var(--muted); }
+.tile[aria-pressed="true"] { background: var(--surface-2); outline: 2px solid var(--text); outline-offset: -1px; }
+.tile-n { font-size: 28px; font-weight: 750; line-height: 1.1; }
+.tile-l { font-weight: 700; }
+.tile-s { font-size: 12px; color: var(--muted); }
+.acc-alert { border-top-color: var(--alert); }
+.acc-level { border-top-color: var(--level); }
+.acc-signal { border-top-color: var(--signal); }
+.acc-up { border-top-color: var(--up); }
+
+/* legend */
+.legend { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 16px; margin: 0 0 12px; }
+.legend summary { cursor: pointer; font-weight: 700; }
+.legend-grid { display: grid; gap: 14px 24px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-top: 12px; }
+.lg h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.lg p { margin: 6px 0; font-size: 13px; }
+.lg .gauge { margin-bottom: 6px; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; }
+.swatch.alert { background: var(--alert); }
+.swatch.level { background: var(--level); }
+.swatch.signal { background: var(--signal); }
+
+/* the grid of coin cards */
+.coin-grid { display: grid; gap: 14px; align-items: start; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); }
+.coin-card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px 12px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.coin-card.in-range { border-color: var(--alert); box-shadow: 0 0 0 1px var(--alert); }
+
+.cc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.cc-name { margin: 0; font-size: 19px; line-height: 1.2; }
+.cc-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.cc-price { font-size: 17px; font-weight: 700; text-align: right; }
+
+.cc-rsi-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.rsi-val { font-size: 34px; font-weight: 750; line-height: 1; }
+.rsi-val small { font-size: 13px; font-weight: 600; color: var(--muted); margin-left: 6px; }
+.pill { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
+.pill.in { background: var(--alert-bg); color: var(--alert); }
+
+.gauge-track { position: relative; height: 10px; margin: 8px 8px 6px; border-radius: 999px; background: var(--surface-2); }
+.gauge-band { position: absolute; top: 0; bottom: 0; background: var(--alert-band); border-radius: 999px; }
+.gauge-dot {
+  position: absolute; top: 50%; width: 16px; height: 16px; transform: translate(-50%, -50%); border-radius: 50%;
+  background: var(--muted); border: 3px solid var(--surface); box-shadow: 0 0 0 1px var(--muted);
+}
+.gauge-dot.in { background: var(--alert); box-shadow: 0 0 0 1px var(--alert); }
+.gauge-scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.gauge-scale .band-name { color: var(--alert); font-weight: 600; }
+.gauge.demo .gauge-track { margin-top: 10px; }
+
+.cc-block { display: flex; flex-direction: column; gap: 6px; }
+.cc-label { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 700; }
+.tcells { display: grid; gap: 6px; grid-template-columns: repeat(3, 1fr); }
+.tcell { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 6px 4px; border: 1px solid var(--line); border-radius: 10px; }
+.tcell.own { border-color: var(--muted); background: var(--surface-2); }
+.tf { font-size: 12px; font-weight: 700; color: var(--muted); }
+.tdir { font-size: 13px; font-weight: 700; }
+.trsi { font-size: 12px; color: var(--muted); }
+.ccells { display: grid; gap: 6px; grid-template-columns: repeat(4, 1fr); }
+.ccell { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 0; }
+.cval { font-size: 13px; font-weight: 700; }
+.flat { color: var(--muted); }
+
+.cc-flags { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; font-size: 12.5px; }
+.flag { padding: 6px 10px; border-radius: 8px; border-left: 3px solid var(--line); background: var(--surface-2); color: var(--muted); }
+.flag b { display: block; color: var(--text); }
+.flag.level { border-left-color: var(--level); background: var(--level-bg); }
+.flag.level b { color: var(--level); }
+.flag.signal { border-left-color: var(--signal); background: var(--signal-bg); }
+.flag.signal b { color: var(--signal); }
+.flag.sent { background: none; padding: 0; border: 0; }
+.flag.stale { background: var(--warn-bg); color: var(--warn); border-left-color: var(--warn); }
+
+@media (max-width: 640px) {
+  .tiles { grid-template-columns: repeat(2, 1fr); }
+  .tile:last-child:nth-child(odd) { grid-column: 1 / -1; }  /* an odd tile out takes the whole row */
+  .controls select { flex: 1 1 100%; }
+}
+
+.refreshing { display: inline-flex; align-items: center; gap: 8px; }
+.refreshing progress { width: 90px; height: 8px; accent-color: var(--text); }

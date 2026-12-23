@@ -584,6 +584,17 @@ def parse_klines(raw: bytes, closed_only: bool, now_ms: int) -> Closes:
     return Closes(closes, lows, forming)
 
 
+def _gunzip_if_needed(raw: bytes) -> bytes:
+    """Binance gzips a klines answer when asked (61 KB instead of 180 KB, about 30 % faster per call). urllib does not
+    unpack it, so look for the gzip magic number; a plain answer passes through."""
+    if raw[:2] != b"\x1f\x8b":
+        return raw
+    try:
+        return gzip.decompress(raw)
+    except (OSError, EOFError, ValueError) as exc:
+        raise FetchError(f"broken gzip from Binance: {exc}") from None
+
+
 def fetch_closes(watch: Watch, closed_only: bool) -> Closes:
     params = urllib.parse.urlencode({"symbol": watch.symbol, "interval": watch.interval, "limit": KLINE_LIMIT})
     errors = []
@@ -591,9 +602,9 @@ def fetch_closes(watch: Watch, closed_only: bool) -> Closes:
     if os.environ.get("GITHUB_ACTIONS") == "true":
         endpoints = endpoints[::-1]  # US runners get HTTP 451 from api.binance.com; use the mirror first
     for base in endpoints:
-        req = urllib.request.Request(f"{base}?{params}", headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(f"{base}?{params}", headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
         try:
-            return parse_klines(http_request(req), closed_only, int(time.time() * 1000))
+            return parse_klines(_gunzip_if_needed(http_request(req)), closed_only, int(time.time() * 1000))
         except FetchError as exc:
             errors.append(f"{urllib.parse.urlparse(base).netloc}: {exc}")
     raise FetchError("; ".join(errors))

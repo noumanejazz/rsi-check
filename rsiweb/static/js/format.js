@@ -49,3 +49,13 @@ export function fearClass(value) {
   if (value < 75) return 'fg-4';
   return 'fg-5';
 }
+
+// A price change as { arrow, text, cls }: the arrow repeats what the colour says (up / down / flat), so the
+// meaning never depends on colour alone. Under 0.05 % counts as flat.
+export function change(value) {
+  if (value == null) return { arrow: '', text: DASH, cls: 'muted' };
+  const abs = Math.abs(value);
+  if (abs < 0.05) return { arrow: '•', text: '0.0%', cls: 'flat' };
+  const text = (abs >= 10 ? abs.toFixed(0) : abs.toFixed(1)) + '%';
+  return value > 0 ? { arrow: '▲', text, cls: 'up' } : { arrow: '▼', text, cls: 'down' };
+}

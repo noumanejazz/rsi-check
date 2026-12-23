@@ -24,7 +24,8 @@ from rsiweb.api import build_router
 from rsiweb.app import App
 from rsiweb.auth import (Auth, LoginBlocked, hash_password, parse_password_hash, session_cookie,
                          verify_password, write_env_value)
-from rsiweb.dashboard import (DashboardStore, Refresher, compute_row, dashboard_payload, load_cache)
+from rsiweb.dashboard import (DashboardStore, RateGate, Refresher, compute_row, dashboard_payload, load_cache)
+from rsiweb.quota import OK, SLOW, STOP, QuotaGuard, read_used_weight
 from rsiweb.server import make_server, resolve_static
 from rsiweb.settings import (FIELD_GROUPS, FIELDS, apply_changes, describe_settings, flat_name, load_for_web)
 from rsiweb.state import StateReader
@@ -350,7 +351,7 @@ class RefresherTests(TempCase):
         stop = threading.Event()
         args = dict(fetch=fake_fetch(), fetch_changes=no_changes, fetch_fear_greed=fear_greed,
                     fetch_top=lambda: ["BTCUSDT", "SOLUSDT", "DOGEUSDT", "PEPEUSDT"], sleep=lambda s: None,
-                    clock=lambda: 777.0, cache_path=self.tmp / "web-cache.json")
+                    clock=lambda: 777.0, cache_path=self.tmp / "web-cache.json", quota=QuotaGuard(read=lambda: 120))
         args.update(kw)
         return Refresher(self.store, lambda: load_for_web(self.config, self.overlay), self.state, stop,
                          threading.Event(), **args)
@@ -457,6 +458,320 @@ class RefresherTests(TempCase):
         self.assertEqual(self.store.view()["rows"], [])
 
 
+class SpeedTests(TempCase):
+    """The table is built in parallel, politely, and still correctly."""
+
+    def test_rate_gate_spaces_request_starts_across_threads(self):
+        now = [100.0]
+        slept = []
+        gate = RateGate(0.5, clock=lambda: now[0], sleep=slept.append)
+        for _ in range(4):
+            gate.wait()                       # four requests at the same instant
+        self.assertEqual(slept, [0.5, 1.0, 1.5])
+        now[0] += 10
+        slept.clear()
+        gate.wait()                           # a quiet spell resets the queue
+        self.assertEqual(slept, [])
+        RateGate(0.0, clock=lambda: now[0], sleep=slept.append).wait()
+        self.assertEqual(slept, [])
+
+    def refresher(self, fetch, **kw):
+        self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]',
+                                                      '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(40)) + "]"))
+        store = DashboardStore()
+        args = dict(fetch=fetch, fetch_changes=no_changes, fetch_fear_greed=fear_greed, sleep=lambda s: None,
+                    cache_path=None, request_gap_s=0.0, quota=QuotaGuard(read=lambda: 120))
+        args.update(kw)
+        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+                              threading.Event(), threading.Event(), **args)
+        return store, refresher
+
+    def test_coins_are_read_at_the_same_time_but_never_more_than_the_workers(self):
+        lock = threading.Lock()
+        running, peak, calls = [0], [0], [0]
+        gate = threading.Barrier(4, timeout=5)
+
+        def fetch(watch, closed_only):
+            with lock:
+                running[0] += 1
+                calls[0] += 1
+                peak[0] = max(peak[0], running[0])
+            try:
+                if calls[0] <= 4:
+                    gate.wait()               # the first four calls only return once four are in flight together
+            finally:
+                with lock:
+                    running[0] -= 1
+            return RISING
+        store, refresher = self.refresher(fetch, workers=8)
+        refresher.run_pass()
+        self.assertEqual(len(store.view()["rows"]), 40)
+        self.assertGreaterEqual(peak[0], 4)   # genuinely parallel (a sequential loop would deadlock the barrier)
+        self.assertLessEqual(peak[0], 8)
+        self.assertEqual(calls[0], 40 * 3)    # 30m, 1h, 4h per coin: nothing more, nothing less
+
+    def test_every_request_goes_through_the_gate_with_its_weight(self):
+        store, refresher = self.refresher(fake_fetch(), workers=4)
+        waits = []
+        refresher.gate.wait = lambda weight=2: waits.append(weight)
+        refresher.run_pass()
+        self.assertEqual(sorted(waits), [2] * 120 + [160] * 4)   # 40 coins x 3 klines (2 each) + 4 ticker calls (4 x 40)
+
+    def test_the_gate_keeps_any_rolling_minute_inside_the_budget(self):
+        now = [0.0]
+        starts = []
+
+        def sleep(delay):
+            now[0] += delay
+        gate = RateGate(0.0, clock=lambda: now[0], sleep=sleep, budget=10, window=60)
+        for _ in range(11):
+            gate.wait(2)
+            starts.append(now[0])
+        self.assertEqual(starts, [0.0] * 5 + [60.0] * 5 + [120.0])   # five fit, the sixth waits for the first to age out
+        events = list(gate._events)
+        for t, _ in events:
+            in_window = sum(w for t2, w in events if t - 60 < t2 <= t)
+            self.assertLessEqual(in_window, 10)
+        big = RateGate(0.0, clock=lambda: now[0], sleep=sleep, budget=10, window=60)
+        before = now[0]
+        big.wait(200)                                            # one request heavier than the whole budget still goes
+        self.assertEqual(now[0], before)
+
+    def test_the_budget_loop_cannot_stall_on_float_rounding(self):
+        t = next(x for x in (1000.0 + i * 0.37 for i in range(100000)) if (x + 60.0) - 60.0 < x)   # a clock value that bit
+        now = [t]
+
+        def sleep(delay):
+            now[0] += delay
+        gate = RateGate(0.0, clock=lambda: now[0], sleep=sleep, budget=4, window=60)
+        done = []
+
+        def run():
+            for _ in range(9):
+                gate.wait(2)
+            done.append(True)
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the gate spun forever")
+        self.assertEqual(done, [True])
+
+    def test_a_pass_bigger_than_the_budget_is_stretched_not_dropped(self):
+        self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]',
+                                                      '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(400)) + "]"))
+        store = DashboardStore()
+        delays = []
+        lock = threading.Lock()
+
+        def record(seconds):                                     # what the gate asks the workers to wait
+            with lock:
+                delays.append(seconds)
+        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+                              threading.Event(), threading.Event(), fetch=fake_fetch(), fetch_fear_greed=fear_greed,
+                              sleep=record, cache_path=None, request_gap_s=0.0, workers=8,
+                              quota=QuotaGuard(read=lambda: 120))
+        refresher.run_pass()                                     # 400 coins = 2400 weight, over the 1500 budget
+        self.assertEqual(len(store.view()["rows"]), 400)         # every coin still read
+        self.assertGreaterEqual(max(delays), config.REFRESH_WEIGHT_WINDOW_S - 1)   # the overflow waits for the minute to pass
+        self.assertLessEqual(sum(w for _, w in refresher.gate._events), config.REFRESH_WEIGHT_BUDGET)
+
+    def test_fear_and_greed_is_read_once_per_pass_alongside_the_candles(self):
+        reads = []
+
+        def fg():
+            reads.append(1)
+            return fear_greed()
+        store, refresher = self.refresher(fake_fetch(), fetch_fear_greed=fg)
+        refresher.run_pass()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(store.view()["fearGreed"]["value"], 20)
+
+    def test_price_changes_are_fetched_in_batches_of_100_and_merged(self):
+        batches = []
+        lock = threading.Lock()
+
+        def changes(symbols, window):
+            with lock:
+                batches.append((window, len(symbols)))
+            return {s: 2.5 for s in symbols}
+        self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]',
+                                                      '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(230)) + "]"))
+        store = DashboardStore()
+        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+                              threading.Event(), threading.Event(), fetch=fake_fetch(), fetch_changes=changes,
+                              fetch_fear_greed=fear_greed, sleep=lambda s: None, cache_path=None, request_gap_s=0.0,
+                              quota=QuotaGuard(read=lambda: 120))
+        refresher.run_pass()
+        self.assertEqual(sorted(n for w, n in batches if w == "1h"), [30, 100, 100])
+        rows = store.view()["rows"]
+        self.assertEqual(len(rows), 230)
+        self.assertTrue(all(r["changes"]["1h"] == 2.5 for r in rows))   # the ticker value, not the candle fallback
+
+    def test_a_failed_ticker_batch_falls_back_to_candles_for_its_coins_only(self):
+        def changes(symbols, window):
+            if "C0USDT" in symbols:
+                raise ra.FetchError("bad symbol")
+            return {s: 9.0 for s in symbols}
+        store, refresher = self.refresher(fake_fetch(), fetch_changes=changes)
+        with self.assertLogs("rsi_alert", "WARNING"):
+            refresher.run_pass()
+        self.assertEqual(len(store.view()["rows"]), 40)           # nothing lost; the 40 coins are one batch here
+        self.assertNotEqual(store.view()["rows"][0]["changes"]["1h"], 9.0)
+
+    def test_stopping_mid_pass_returns_without_finishing(self):
+        store, refresher = self.refresher(fake_fetch(), workers=2)
+        refresher.stop_event.set()
+        refresher.run_pass()
+        self.assertIsNone(store.view()["updatedAt"])
+
+    def test_progress_and_start_time_are_reported(self):
+        store, refresher = self.refresher(fake_fetch(), workers=4, clock=lambda: 1234.0)
+        refresher.run_pass()
+        view = store.view()
+        self.assertEqual((view["startedAt"], view["progress"], view["refreshing"]), (1234.0, [40, 40], False))
+        payload = dashboard_payload(store, StateReader(self.tmp / "s.json"), None, None, 1300.0)
+        self.assertEqual(payload["meta"]["passStartedAt"], 1234.0)
+
+
+class QuotaTests(TempCase):
+    """Binance allows 6000 weight a minute per IP; the website must stay far below it and obey 429 / 418 at once."""
+
+    def pass_with(self, readings, fetch=None, coins=60, **kw):
+        """A pass over `coins` coins where the used-weight meter returns `readings` in turn (the last one repeats)."""
+        feed = list(readings)
+        meter = QuotaGuard(read=lambda: feed.pop(0) if len(feed) > 1 else feed[0])
+        text = MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(coins)) + "]")
+        self.config.write_text(text)
+        store = DashboardStore()
+        refresher = Refresher(store, lambda: load_for_web(self.config, self.overlay), StateReader(self.tmp / "s.json"),
+                              threading.Event(), threading.Event(), fetch=fetch or fake_fetch(), sleep=lambda s: None,
+                              fetch_fear_greed=fear_greed, cache_path=None, request_gap_s=0.0, quota=meter, workers=4, **kw)
+        refresher.gate.cool_down = mock.Mock(wraps=refresher.gate.cool_down)
+        return store, refresher
+
+    def test_thresholds_are_40_and_60_percent_of_the_limit(self):
+        for used, verdict in ((0, OK), (2399, OK), (2400, SLOW), (3599, SLOW), (3600, STOP), (6000, STOP)):
+            self.assertEqual(QuotaGuard(read=lambda used=used: used).check(), (verdict, used))
+        guard = QuotaGuard(read=lambda: None)
+        self.assertEqual(guard.check(), (OK, None))     # an unreadable meter never blocks the website
+        readings = iter([100, 900, 300])
+        guard = QuotaGuard(read=lambda: next(readings))
+        for _ in range(3):
+            guard.check()
+        self.assertEqual((guard.peak, guard.last), (900, 300))
+        guard.reset()
+        self.assertEqual(guard.peak, 0)
+
+    def test_the_meter_reads_binances_own_header(self):
+        class Resp:
+            headers = {"X-MBX-USED-WEIGHT-1M": "1234"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        with mock.patch("urllib.request.urlopen", return_value=Resp()) as opened:
+            self.assertEqual(read_used_weight(), 1234)
+        self.assertIn("/api/v3/ping", opened.call_args[0][0].full_url)   # weight 1: the cheapest call there is
+        import urllib.error
+        for code, expect in ((429, 6000), (418, 6000), (500, None)):
+            err = urllib.error.HTTPError("u", code, "x", {}, None)
+            with mock.patch("urllib.request.urlopen", side_effect=err):
+                self.assertEqual(read_used_weight(), expect, code)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertIsNone(read_used_weight())
+
+        class NoHeader(Resp):
+            headers = {}
+        with mock.patch("urllib.request.urlopen", return_value=NoHeader()):
+            self.assertIsNone(read_used_weight())
+
+    def test_a_quiet_pass_reports_its_peak_and_stays_small(self):
+        store, refresher = self.pass_with([150, 400, 900])
+        with self.assertLogs("rsi_alert", "INFO") as logs:
+            refresher.run_pass()
+        self.assertEqual(len(store.view()["rows"]), 60)
+        self.assertEqual(refresher.quota.peak, 900)
+        line = [x for x in logs.output if "table refreshed" in x][0]
+        self.assertIn("weight peak 900 of 6000 (15%)", line)
+        refresher.gate.cool_down.assert_not_called()
+
+    def test_a_high_meter_makes_every_worker_pause_but_the_pass_finishes(self):
+        store, refresher = self.pass_with([150, 2600, 2700, 300])
+        with self.assertLogs("rsi_alert", "WARNING") as logs:
+            refresher.run_pass()
+        self.assertEqual(len(store.view()["rows"]), 60)
+        refresher.gate.cool_down.assert_any_call(15)
+        self.assertTrue(any("pausing 15 s" in x for x in logs.output))
+
+    def test_a_very_high_meter_ends_the_pass_early_and_waits(self):
+        store, refresher = self.pass_with([150, 3700], coins=100)
+        with self.assertLogs("rsi_alert", "ERROR"):
+            refresher.run_pass()
+        view = store.view()
+        self.assertIsNone(view["updatedAt"])                      # the pass did not finish
+        self.assertLess(len(view["rows"]), 100)
+        self.assertIn("slow down", view["error"])
+        self.assertEqual(refresher.extra_wait, 60)
+
+    def test_a_pass_does_not_even_start_when_the_meter_is_already_high(self):
+        calls = []
+        store, refresher = self.pass_with([3800], fetch=lambda w, c: calls.append(w) or RISING)
+        with self.assertLogs("rsi_alert", "ERROR"):
+            refresher.run_pass()
+        self.assertEqual(calls, [])                               # not one candle was requested
+        self.assertIn("3800 of 6000", store.view()["error"])
+        self.assertEqual(refresher.extra_wait, 60)
+
+    def test_http_429_stops_everyone_at_once_and_http_418_backs_right_off(self):
+        for text, pause in (("gave up after 3 attempts: HTTP 429 {\"code\":-1003}", 60), ("gave up after 3 attempts: HTTP 418", 300)):
+            real = fake_fetch()
+            calls = []
+
+            def fetch(watch, closed, real=real, calls=calls, text=text):
+                calls.append(watch.symbol)
+                if len(calls) >= 12:
+                    raise ra.FetchError(text)
+                return real(watch, closed)
+            store, refresher = self.pass_with([100], fetch=fetch, coins=100)
+            with self.assertLogs("rsi_alert", "ERROR"):
+                refresher.run_pass()
+            self.assertTrue(refresher.limited.is_set())
+            refresher.gate.cool_down.assert_any_call(pause)
+            self.assertEqual(refresher.extra_wait, pause)
+            self.assertLess(len(calls), 100 * 3, "the workers kept hammering after the limit hit")
+            self.assertIsNone(store.view()["updatedAt"])
+
+    def test_other_errors_do_not_trigger_the_backoff(self):
+        store, refresher = self.pass_with([100], fetch=fake_fetch(fail=("C3USDT",)), coins=10)
+        refresher.run_pass()
+        self.assertFalse(refresher.limited.is_set())
+        self.assertEqual(store.view()["failed"], 1)
+        self.assertEqual(refresher.extra_wait, 0)
+
+    def test_the_table_makes_no_ticker_call_unless_asked_and_changes_come_from_candles(self):
+        store, refresher = self.pass_with([100], coins=5)
+        self.assertIsNone(refresher.fetch_changes)
+        refresher.run_pass()
+        row = store.view()["rows"][0]
+        self.assertEqual(row["changes"]["4h"], ra.change_minutes(RISING, "1h", 240))
+        self.assertEqual(row["changes"]["7d"], ra.change_minutes(RISING, "1h", 10080))
+
+    def test_the_weight_budget_of_a_full_pass(self):
+        coins, calls_per_coin = 200, 3
+        per_pass = coins * calls_per_coin * config.KLINES_WEIGHT       # klines = weight 2 (checked on Binance)
+        self.assertEqual(per_pass, 1200)
+        self.assertLessEqual(config.REFRESH_WEIGHT_BUDGET, ra_limit() * 0.25)   # the website's own cap: a quarter of the limit
+        self.assertLessEqual(per_pass, config.REFRESH_WEIGHT_BUDGET)             # so one pass of 200 coins runs flat out
+        self.assertLess(config.QUOTA_SLOW_FRACTION, config.QUOTA_STOP_FRACTION)
+        self.assertGreater(config.REFRESH_WEIGHT_BUDGET, 0)
+
+
+def ra_limit():
+    return config.BINANCE_WEIGHT_LIMIT
+
+
 class PayloadTests(TempCase):
     def test_alert_counters_come_from_state_json_at_request_time(self):
         settings = settings_for(self.tmp, MINIMAL_CONFIG.replace('"level": false', '"level": true, "divergence": true'))
@@ -477,6 +792,22 @@ class PayloadTests(TempCase):
         self.assertFalse(later["engineStale"])
         self.assertTrue(dashboard_payload(store, state, settings, None, 1798020000.0 + 3600)["meta"]["engineStale"])
         json.dumps(payload)
+
+    def test_a_coin_is_only_late_when_it_missed_the_last_finished_pass(self):
+        store = DashboardStore()
+        settings = settings_for(self.tmp)
+        store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(), lambda s: None, {}, 100.0))
+        state = StateReader(self.tmp / "none.json")
+        payload = dashboard_payload(store, state, settings, None, 500.0)
+        self.assertIsNone(payload["meta"]["lastPassStartedAt"])   # nothing finished yet: no coin is "late"
+        store.begin(1, 400.0)
+        store.put(compute_row(settings.watches[1], settings, "coin", fake_fetch(), lambda s: None, {}, 410.0))
+        store.finish(["BTCUSDT", "ETHUSDT"], None, 420.0)
+        meta = dashboard_payload(store, state, settings, None, 500.0)["meta"]
+        self.assertEqual(meta["lastPassStartedAt"], 400.0)
+        rows = {r["symbol"]: r["updatedAt"] for r in dashboard_payload(store, state, settings, None, 500.0)["rows"]}
+        self.assertLess(rows["BTCUSDT"], meta["lastPassStartedAt"])      # missed that pass: the page flags it
+        self.assertGreaterEqual(rows["ETHUSDT"], meta["lastPassStartedAt"])
 
     def test_broken_settings_still_give_a_payload(self):
         payload = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), None, "bad config", 1.0)
@@ -603,8 +934,9 @@ class StaticTests(TempCase):
         self.assertNotIn("<style", index)
         self.assertEqual(index.count("<script"), 1)
         self.assertIn('<script type="module" src="/js/main.js">', index)
-        for url in ("/", "/style.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js",
-                    "/js/views/login.js", "/js/views/coins.js", "/js/views/settings.js"):
+        for url in ("/", "/style.css", "/coins.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js",
+                    "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js",
+                    "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js"):
             self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)
 
 

@@ -989,6 +989,38 @@ def _no_changes(symbols, window):
     raise ra.FetchError("ticker down")
 
 
+class KlinesGzipTests(unittest.TestCase):
+    ROWS = [[i, "0", str(100 + i + 1), str(100 + i - 1), str(100 + i), "1", 1000 + i, "0", 1, "0", "0", "0"] for i in range(30)]
+
+    def fetch_with(self, payload):
+        import gzip as gz
+        seen = {}
+
+        def fake(req, sleep=None):
+            seen["accept"] = req.get_header("Accept-encoding")
+            return payload
+        with mock.patch.object(ra, "http_request", fake):
+            closes = ra.fetch_closes(watch(), closed_only=False)
+        return closes, seen
+
+    def test_gzip_is_asked_for_and_unpacked(self):
+        import gzip as gz
+        raw = json.dumps(self.ROWS).encode()
+        plain, seen = self.fetch_with(raw)
+        packed, _ = self.fetch_with(gz.compress(raw))
+        self.assertEqual(seen["accept"], "gzip")
+        self.assertEqual(list(plain), list(packed))
+        self.assertEqual(len(packed), 30)
+        self.assertEqual(packed.lows[0], 99.0)
+
+    def test_broken_gzip_is_a_fetch_error_not_a_crash(self):
+        import gzip as gz
+        packed = gz.compress(json.dumps(self.ROWS).encode())
+        with self.assertRaises(ra.FetchError) as cm:
+            self.fetch_with(packed[:40])
+        self.assertIn("broken gzip", str(cm.exception))
+
+
 class TickerBatchTests(unittest.TestCase):
     def test_calls_are_split_at_100_symbols_and_merged(self):
         symbols = [f"C{i}USDT" for i in range(250)]

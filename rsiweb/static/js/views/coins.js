@@ -1,16 +1,23 @@
 import { h, clear } from '../dom.js';
 import { api } from '../api.js';
-import { ago, fearClass, price, pct, rsi, signClass, trendMark } from '../format.js';
+import { ago, fearClass } from '../format.js';
+import { coinCard } from './coin-card.js';
+import { makeLegend } from './coins-legend.js';
 
 // What the user picked survives switching to Settings and back.
 const ui = { filter: 'all', sort: 'rsi-asc', query: '' };
 
+// The summary tiles double as filters. `accent` ties a tile to the colour its cards use.
 const FILTERS = [
-  { id: 'all', label: 'All', test: () => true },
-  { id: 'range', label: 'In range', test: (r) => r.inRange === true },
-  { id: 'level', label: 'At level', test: (r) => !!(r.level && r.level.atLevel) },
-  { id: 'div', label: 'Divergence', test: (r) => !!r.divergence },
-  { id: 'up', label: 'Uptrend', test: (r) => r.trend === 'up' },
+  { id: 'all', label: 'All coins', accent: 'all', sub: () => 'being watched', test: () => true },
+  { id: 'range', label: 'In alert range', accent: 'alert', sub: () => 'RSI inside its range', test: (r) => r.inRange === true },
+  {
+    id: 'level', label: 'At RSI level', accent: 'level',
+    sub: (m) => (m.levelAlert === false ? 'level alert is off' : `RSI ${m.level} ± ${m.tolerance}`),
+    test: (r) => !!(r.level && r.level.atLevel),
+  },
+  { id: 'div', label: 'Bullish divergence', accent: 'signal', sub: () => 'lower low, higher RSI low', test: (r) => !!r.divergence },
+  { id: 'up', label: 'Uptrend', accent: 'up', sub: (m) => `price above EMA ${m.trendEma || 200} on ${m.trendInterval || '4h'}`, test: (r) => r.trend === 'up' },
 ];
 
 const bySymbol = (a, b) => a.symbol.localeCompare(b.symbol);
@@ -24,49 +31,11 @@ const nullsLast = (get, dir) => (a, b) => {
 const SORTS = [
   { id: 'rsi-asc', label: 'RSI, lowest first', cmp: nullsLast((r) => r.rsi, 1) },
   { id: 'rsi-desc', label: 'RSI, highest first', cmp: nullsLast((r) => r.rsi, -1) },
-  { id: 'd1', label: '1 day change', cmp: nullsLast((r) => r.changes['1d'], -1) },
-  { id: 'd7', label: '7 day change', cmp: nullsLast((r) => r.changes['7d'], -1) },
-  { id: 'symbol', label: 'Name', cmp: bySymbol },
+  { id: 'd1', label: '1 day change, biggest rise', cmp: nullsLast((r) => r.changes['1d'], -1) },
+  { id: 'd1-down', label: '1 day change, biggest fall', cmp: nullsLast((r) => r.changes['1d'], 1) },
+  { id: 'd7', label: '7 day change, biggest rise', cmp: nullsLast((r) => r.changes['7d'], -1) },
+  { id: 'symbol', label: 'Name A to Z', cmp: bySymbol },
 ];
-
-function coinCard(row, meta) {
-  const limit = meta.alertLimit ? String(meta.alertLimit) : '∞';
-  const flags = [];
-  if (row.inRange) flags.push(h('span', { class: 'flag on' }, 'In range'));
-  if (row.level && row.level.atLevel) {
-    flags.push(row.level.ok
-      ? h('span', { class: 'flag on' }, 'At level, passes every rule')
-      : h('span', { class: 'flag skip' }, `At level, skipped: ${row.level.reason}`));
-  }
-  if (row.divergence) {
-    const d = row.divergence;
-    flags.push(h('span', { class: 'flag div' },
-      `Bullish divergence · RSI ${rsi(d.prevRsi, 1)} → ${rsi(d.rsi, 1)} · ${d.candlesAgo} candle${d.candlesAgo === 1 ? '' : 's'} ago`));
-  }
-  const sent = row.alerts || {};
-  for (const [key, label] of [['range', 'Range'], ['level', 'Level'], ['divergence', 'Divergence']]) {
-    if (sent[key] > 0) flags.push(h('span', { class: 'flag' }, `${label} pushes ${sent[key]}/${limit}`));
-  }
-
-  const frames = row.frames.map((f) => {
-    const t = trendMark(f.trend);
-    return h('span', { class: f.interval === row.interval ? 'num own' : 'num' },
-      `${f.interval} ${rsi(f.rsi, 1)} `, h('span', { class: t.cls, title: t.label }, t.text));
-  });
-  const moves = Object.entries(row.changes).map(([label, value]) =>
-    h('span', { class: `num ${signClass(value)}` }, `${label} ${pct(value)}`));
-
-  return h('article', { class: row.inRange ? 'coin in-range' : 'coin' },
-    h('div', { class: 'name' }, row.symbol.replace(/USDT$/, ''),
-      h('small', null, `${row.interval} · RSI ${row.period} · ${row.low}–${row.high}`),
-      row.source === 'top' ? h('span', { class: 'tag' }, 'TOP') : null,
-      row.source === 'override' ? h('span', { class: 'tag' }, 'CUSTOM') : null),
-    h('div', { class: 'price num' }, price(row.price)),
-    h('div', { class: 'rsi num' }, rsi(row.rsi), h('small', null, 'RSI')),
-    h('div', { class: 'frames' }, frames),
-    h('div', { class: 'moves' }, moves),
-    flags.length ? h('div', { class: 'flags' }, flags) : null);
-}
 
 export const coinsView = {
   id: 'coins',
@@ -74,17 +43,19 @@ export const coinsView = {
   mount(root, ctx) {
     const banner = h('div');
     const status = h('div', { class: 'status' });
+    const tiles = h('div', { class: 'tiles', role: 'group', 'aria-label': 'Filter the coins' });
+    const legend = makeLegend();
     const search = h('input', {
       type: 'search', placeholder: 'Search a coin', 'aria-label': 'Search a coin', value: ui.query,
-      oninput: () => { ui.query = search.value.trim().toUpperCase(); draw(); },
+      oninput: () => { ui.query = search.value.trim().toUpperCase(); drawList(); drawCount(); },
     });
     const sort = h('select', {
       'aria-label': 'Sort', value: ui.sort,
-      onchange: () => { ui.sort = sort.value; draw(); },
+      onchange: () => { ui.sort = sort.value; drawList(); },
     }, SORTS.map((s) => h('option', { value: s.id }, s.label)));
-    const filters = h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter' });
-    const list = h('div', { class: 'list' });
-    root.append(banner, status, h('div', { class: 'controls' }, search, sort), filters, list);
+    const count = h('p', { class: 'count muted', role: 'status' });
+    const list = h('div', { class: 'coin-grid' });
+    root.append(banner, tiles, status, legend.el, h('div', { class: 'controls' }, search, sort), count, list);
 
     let data = null;
 
@@ -92,22 +63,32 @@ export const coinsView = {
       const { meta, fearGreed } = data;
       clear(status);
       if (fearGreed) {
-        const bits = [`${fearGreed.label}`];
+        const bits = [fearGreed.label];
         if (fearGreed.yesterday != null) bits.push(`yesterday ${fearGreed.yesterday}`);
         if (fearGreed.weekAgo != null) bits.push(`last week ${fearGreed.weekAgo}`);
-        status.append(h('span', { class: `fg ${fearClass(fearGreed.value)}`, title: 'Crypto Fear & Greed Index' },
+        status.append(h('span', { class: `fg ${fearClass(fearGreed.value)}`, title: 'Crypto Fear & Greed Index, 0 = extreme fear, 100 = extreme greed' },
           h('b', { class: 'num' }, fearGreed.value), bits.join(' · ')));
       }
       const age = meta.updatedAt == null ? null : meta.now - meta.updatedAt;
-      const progress = meta.refreshing ? ` · refreshing ${meta.progress[0]}/${meta.progress[1]}` : '';
-      status.append(h('span', null, `Table updated ${ago(age)}${progress}`));
-      status.append(h('span', { class: meta.engineStale ? 'down' : '' },
+      if (meta.refreshing) {
+        const [done, total] = meta.progress;
+        const elapsed = meta.passStartedAt == null ? 0 : meta.now - meta.passStartedAt;
+        const left = done >= 5 && elapsed > 0 ? (elapsed / done) * (total - done) : null;
+        const eta = left == null ? '' : left < 60 ? ', under a minute left' : `, about ${Math.round(left / 60)} min left`;
+        status.append(h('span', { class: 'refreshing' },
+          h('progress', { max: total, value: done, 'aria-label': 'Reading the coins' }),
+          age == null ? `Reading the coins for the first time: ${done} of ${total}${eta}`
+            : `Table updated ${ago(age)} · refreshing ${done} of ${total}${eta}`));
+      } else {
+        status.append(h('span', null, `Table updated ${ago(age)}`));
+      }
+      status.append(h('span', { class: meta.engineStale ? 'down' : '', title: 'The alert run that sends your pushes' },
         `Alerts last checked ${ago(meta.engineLastRun == null ? null : meta.now - meta.engineLastRun)}`));
       if (meta.failed) status.append(h('span', null, `${meta.failed} coin${meta.failed === 1 ? '' : 's'} could not be read`));
       status.append(h('button', { class: 'link', onclick: refreshNow }, 'Refresh now'));
 
       clear(banner);
-      if (meta.paused) banner.append(h('p', { class: 'warn' }, 'Notifications are paused. Coins are still checked, nothing is pushed.'));
+      if (meta.paused) banner.append(h('p', { class: 'warn' }, 'Notifications are paused. Coins are still checked, nothing is pushed to your phone.'));
       if (meta.error) banner.append(h('p', { class: 'warn err' }, meta.error));
     }
 
@@ -120,41 +101,49 @@ export const coinsView = {
       }
     }
 
-    function drawFilters() {
-      clear(filters);
+    function drawTiles() {
+      clear(tiles);
       for (const f of FILTERS) {
         const n = data.rows.filter(f.test).length;
-        filters.append(h('button', {
-          class: 'filter', 'aria-pressed': String(ui.filter === f.id),
-          onclick: () => { ui.filter = f.id; draw(); },
-        }, f.label, h('span', { class: 'n num' }, n)));
+        tiles.append(h('button', {
+          class: `tile acc-${f.accent}`, type: 'button', 'aria-pressed': String(ui.filter === f.id),
+          onclick: () => { ui.filter = f.id; drawTiles(); drawList(); drawCount(); },
+        }, h('span', { class: 'tile-n num' }, n), h('span', { class: 'tile-l' }, f.label), h('span', { class: 'tile-s' }, f.sub(data.meta))));
       }
     }
 
-    function drawList() {
+    function visible() {
       const test = FILTERS.find((f) => f.id === ui.filter).test;
       const cmp = SORTS.find((s) => s.id === ui.sort).cmp;
-      const rows = data.rows
-        .filter((r) => test(r) && (!ui.query || r.symbol.includes(ui.query)))
-        .sort(cmp);
+      return data.rows.filter((r) => test(r) && (!ui.query || r.symbol.includes(ui.query))).sort(cmp);
+    }
+
+    function drawCount() {
+      const shown = visible().length;
+      const filter = FILTERS.find((f) => f.id === ui.filter);
+      count.textContent = `Showing ${shown} of ${data.rows.length} coins` + (ui.filter === 'all' ? '' : ` · ${filter.label}`);
+    }
+
+    function drawList() {
+      const rows = visible();
       clear(list);
       if (!rows.length) {
         list.append(h('p', { class: 'empty' },
-          data.rows.length ? 'No coin matches.' : 'The first table is being built. This takes a few minutes.'));
+          data.rows.length ? 'No coin matches.' : 'The coins are being read. They appear here as each one is done.'));
         return;
       }
       for (const row of rows) list.append(coinCard(row, data.meta));
     }
 
-    function draw() {
-      if (!data) return;
-      drawStatus();
-      drawFilters();
-      drawList();
-    }
-
     return {
-      update(next) { data = next; draw(); },
+      update(next) {
+        data = next;
+        legend.update(data.meta);
+        drawStatus();
+        drawTiles();
+        drawCount();
+        drawList();
+      },
       destroy() {},
     };
   },

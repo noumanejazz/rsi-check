@@ -9,10 +9,17 @@
   --accent-text: #ffffff;
   --up: #12805c;
   --down: #c2362f;
-  --warn: #b45309;
+  --warn: #9a4a06;
   --warn-bg: #fdf1dc;
   --good-bg: #e2f4ec;
   --focus: #2563eb;
+  --alert: #1d4ed8;          /* RSI inside the alert range */
+  --alert-bg: #e5edfd;
+  --alert-band: rgba(37, 99, 235, .28);
+  --level: #9a4505;          /* RSI at the level */
+  --level-bg: #fdeadb;
+  --signal: #7c3aed;         /* bullish divergence */
+  --signal-bg: #efe7fd;
   --radius: 12px;
   color-scheme: light dark;
 }
@@ -32,6 +39,13 @@
     --warn-bg: #2d2412;
     --good-bg: #12291f;
     --focus: #60a5fa;
+    --alert: #60a5fa;
+    --alert-bg: #14243d;
+    --alert-band: rgba(96, 165, 250, .32);
+    --level: #fb923c;
+    --level-bg: #33200f;
+    --signal: #a78bfa;
+    --signal-bg: #251b40;
   }
 }
 * { box-sizing: border-box; }
@@ -44,7 +58,7 @@ body {
   padding: env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom));
 }
 .boot { text-align: center; color: var(--muted); margin-top: 30vh; }
-.wrap { max-width: 1100px; margin: 0 auto; }
+.wrap { max-width: 1400px; margin: 0 auto; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
   outline: 2px solid var(--focus); outline-offset: 2px;
@@ -83,38 +97,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; min-height: 40px;
 }
 .controls input[type=search] { flex: 1 1 180px; min-width: 0; }
-.filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.filter { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
-.filter[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
-.filter .n { opacity: .75; margin-left: 4px; }
-
-/* coins */
-.list { display: grid; gap: 10px; }
-.coin {
-  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px;
-  display: grid; gap: 8px 16px; grid-template-columns: 1fr auto;
-}
-.coin.in-range { border-left: 4px solid var(--accent); }
-.coin .name { font-weight: 700; font-size: 16px; }
-.coin .name small { font-weight: 500; color: var(--muted); margin-left: 6px; }
-.tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
-.coin .price { text-align: right; font-weight: 600; }
-.coin .rsi { font-size: 22px; font-weight: 700; line-height: 1.1; }
-.coin .rsi small { font-size: 12px; color: var(--muted); font-weight: 500; margin-left: 4px; }
-.frames, .moves, .flags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
-.frames span, .moves span { white-space: nowrap; }
-.flag { border-radius: 8px; padding: 2px 8px; font-size: 12px; font-weight: 600; background: var(--surface-2); color: var(--muted); }
-.flag.on { background: var(--good-bg); color: var(--up); }
-.flag.div { background: var(--good-bg); color: var(--up); }
-.flag.skip { background: var(--surface-2); color: var(--muted); font-weight: 500; }
-.empty { text-align: center; color: var(--muted); padding: 40px 0; }
-@media (min-width: 820px) {
-  .coin { grid-template-columns: 210px 100px 100px 1fr 1.25fr; align-items: center; column-gap: 12px; }
-  .moves { gap: 4px 10px; }
-  .coin .price { text-align: left; }
-  .frames, .moves { grid-column: auto; }
-  .flags { grid-column: 1 / -1; }
-}
 
 /* settings */
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px; }
@@ -171,7 +153,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .fg-2 b { color: var(--warn); }
 .fg-3 b { color: var(--muted); }
 .fg-4 b, .fg-5 b { color: var(--up); }
-.frames .own { font-weight: 700; }
 .intro { margin: 4px 0 12px; font-size: 13px; }
 a.tab { text-decoration: none; display: inline-block; }
 .top .link { margin-left: 0; }

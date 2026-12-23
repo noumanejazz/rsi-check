@@ -2,6 +2,7 @@ import { h, clear, copyText } from '../dom.js';
 import { coinIcon } from '../coin-icon.js';
 import { chartLinks, copyChartLink } from '../tradingview.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
+import { staleBadge } from '../freshness.js';
 
 // The Strategies page: each strategy with its rules, and the coins that follow every rule right now. A coin on the
 // list is a buy signal (all rules hold). The server decides which coins; this page only draws them (`data.strategies`).
@@ -57,14 +58,16 @@ function gainCell(value) {
 
 // SMC: the 1h RSI is in its band and the latest 1h candle made a real lower low while the RSI is higher than at the previous low
 // and rising. READY on those; a green BUY SIGNAL when the 30m RSI is above the 1h RSI as well.
-function smcCard(coin, strategy, copySymbol, copyLink) {
+function smcCard(coin, strategy, copySymbol, copyLink, meta) {
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
     head(coin, copySymbol),
     h('div', { class: 's-top' },
-      buy
-        ? h('span', { class: 'status-badge buy-badge', title: 'Lower low with a rising RSI, and the 30m RSI is above the 1h RSI' }, '✅ BUY SIGNAL')
-        : h('span', { class: 'status-badge ready-badge', title: 'Lower low with a rising RSI; the 30m RSI is not above the 1h RSI yet' }, '⏳ READY'),
+      h('div', { class: 's-badges' },
+        buy
+          ? h('span', { class: 'status-badge buy-badge', title: 'Lower low with a rising RSI, and the 30m RSI is above the 1h RSI' }, '✅ BUY SIGNAL')
+          : h('span', { class: 'status-badge ready-badge', title: 'Lower low with a rising RSI; the 30m RSI is not above the 1h RSI yet' }, '⏳ READY'),
+        staleBadge(coin.updatedAt, meta)),
       chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
       cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
@@ -76,15 +79,17 @@ function smcCard(coin, strategy, copySymbol, copyLink) {
     pushes(coin, strategy));
 }
 
-function coinCard(coin, strategy, copySymbol, copyLink) {
-  if (strategy.id === 'smc') return smcCard(coin, strategy, copySymbol, copyLink);
+function coinCard(coin, strategy, copySymbol, copyLink, meta) {
+  if (strategy.id === 'smc') return smcCard(coin, strategy, copySymbol, copyLink, meta);
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
     head(coin, copySymbol),
     h('div', { class: 's-top' },
-      buy
-        ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
-        : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
+      h('div', { class: 's-badges' },
+        buy
+          ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
+          : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
+        staleBadge(coin.updatedAt, meta)),
       chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
       cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
@@ -129,7 +134,7 @@ export const strategiesView = {
           h('a', { class: state.on ? 'push-state on' : 'push-state', href: '#settings', title: 'Open Settings' }, state.text)),
         h('ul', { class: 'rules', 'aria-label': `${strategy.name} rules, all must hold` }, strategy.rules.map((r) => h('li', null, r))),
         strategy.note ? h('p', { class: 'muted s-note' }, strategy.note) : null,
-        n ? h('div', { class: 'strat-grid' }, strategy.coins.map((c) => coinCard(c, strategy, copySymbol, copyLink)))
+        n ? h('div', { class: 'strat-grid' }, strategy.coins.map((c) => coinCard(c, strategy, copySymbol, copyLink, meta)))
           : h('p', { class: 'empty' }, empty));
     }
 

@@ -26,7 +26,8 @@ from rsiweb.api import build_router
 from rsiweb.app import App
 from rsiweb.auth import (Auth, LoginBlocked, hash_password, parse_password_hash, session_cookie,
                          verify_password, write_env_value)
-from rsiweb.dashboard import (DashboardStore, RateGate, compute_row, dashboard_payload, load_cache)
+from rsiweb.dashboard import (DashboardStore, RateGate, compute_row, dashboard_payload, load_cache,
+                              strategies_payload)
 from rsiweb.engine import CandleCache, Engine, RecordingNotifier
 from rsiweb.servermode import ServerMode, parse_porcelain, run_script
 from rsiweb.quota import OK, SLOW, STOP, QuotaGuard, read_used_weight
@@ -1042,6 +1043,27 @@ class PayloadTests(TempCase):
         rows = {r["symbol"]: r["updatedAt"] for r in dashboard_payload(store, state, settings, None, 500.0)["rows"]}
         self.assertLess(rows["BTCUSDT"], meta["lastPassStartedAt"])      # missed that pass: the page flags it
         self.assertGreaterEqual(rows["ETHUSDT"], meta["lastPassStartedAt"])
+
+    def test_payload_carries_what_the_checking_badge_needs(self):
+        # static/js/freshness.js calls a row late when `now - updatedAt` is over refreshMinutes * 60 + cycleSeconds + 30,
+        # from these fields only (the page never reads the browser's clock), on the table AND on the Strategies cards.
+        store = DashboardStore()
+        settings = settings_for(self.tmp)
+        store.begin(1, 100.0)
+        store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(), lambda s: None, {}, 100.0))
+        store.finish(["BTCUSDT"], None, 140.0, took=40.0)
+        payload = dashboard_payload(store, StateReader(self.tmp / "none.json"), settings, None, 150.0)
+        meta = payload["meta"]
+        self.assertEqual((meta["now"], meta["cycleSeconds"]), (150.0, 40.0))
+        self.assertEqual(meta["refreshMinutes"], settings.web_refresh_minutes)
+        self.assertIn("engineStale", meta)
+        self.assertEqual(payload["rows"][0]["updatedAt"], 100.0)
+        row = {"symbol": "BTCUSDT", "price": 1.0, "updatedAt": 77.0,
+               "strategies": {ra.V1_SCALPING: {"ok": True, "ha1h": True, "ha30m": True}, ra.SMC: {"ok": True}}}
+        listed = strategies_payload([row], settings)
+        self.assertEqual([s["id"] for s in listed], [ra.V1_SCALPING, ra.SMC])
+        for strategy in listed:
+            self.assertEqual([c["updatedAt"] for c in strategy["coins"]], [77.0])
 
     def test_broken_settings_still_give_a_payload(self):
         payload = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), None, "bad config", 1.0)

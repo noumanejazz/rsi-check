@@ -336,7 +336,9 @@ the link** (`https://www.tradingview.com/chart/?symbol=BINANCE:BTCUSDT`); the de
 Every coin shows its **icon** wherever it appears (the cards, the Strategies page, the coin lines in Settings): the Mac downloads
 each icon once from Binance's own coin list into an `icons/` folder next to the program (safe to delete, it fills again) and
 the website serves it from there, so nothing is loaded from outside in your browser. Until an icon is there, or if Binance has
-none, a coloured badge with the coin's letters shows instead. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. Each coin is a small card (name, price, 1h RSI and trend); the expand icon on a card opens its full details, and clicking its name copies the pair, like `BTCUSDT`. The **Settings** page changes what you
+none, a coloured badge with the coin's letters shows instead.
+A coin whose data is **older than it should be** (it is re-read every refresh, 3 min by default) gets an amber **🔄 Checking · 9 min old** badge on its card, the
+details card and the Strategies page; it clears itself when the next read works. If the whole run is late the badge says **⚠️ Stale** instead. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. Each coin is a small card (name, price, 1h RSI and trend); the expand icon on a card opens its full details, and clicking its name copies the pair, like `BTCUSDT`. The **Settings** page changes what you
 would otherwise edit in `config.json` and changes the password, one switch, **Notifications on / paused**, mutes every
 push, and the **Server** page switches lid-closed server mode.
 

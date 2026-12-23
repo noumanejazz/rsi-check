@@ -3,6 +3,7 @@ import { ago, change, price, rsi, trendMark } from '../format.js';
 import { coinIcon } from '../coin-icon.js';
 import { chartLinks } from '../tradingview.js';
 import { EXPAND, icon } from '../icons.js';
+import { staleBadge } from '../freshness.js';
 
 // One coin as a card. Colour roles (see the legend): green / red are ONLY price direction (up / down);
 // blue = RSI inside the alert range, orange = at the RSI level.
@@ -118,6 +119,7 @@ export function compactCard(row, meta, copy, open, copyLink) {
     marks.length ? h('span', { class: 'sr-only' }, `${said}. `) : null,
     h('header', { class: 'cc-head' },
       nameHeading(row, copy, false, 22),
+      staleBadge(row.updatedAt, meta),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
     h('div', { class: 'cc-line-row' },
       h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
@@ -142,7 +144,7 @@ export function detailCard(row, meta, copy, copyLink) {
     h('header', { class: 'cc-head' },
       h('div', null,
         nameHeading(row, copy),
-        h('div', { class: 'cc-sub' }, `${row.interval} chart · RSI length ${row.period}`)),
+        h('div', { class: 'cc-sub' }, `${row.interval} chart · RSI length ${row.period}`, staleBadge(row.updatedAt, meta))),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
     h('section', { class: 'cc-rsi' },
       h('div', { class: 'cc-rsi-top' },

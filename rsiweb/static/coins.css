@@ -80,12 +80,20 @@
 
 /* the small default card: name, price and trend; only the icon at the bottom right opens the full card (in a dialog) */
 .coin-grid.compact { gap: 10px; align-items: stretch; grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr)); }
-.coin-card.compact { padding: 11px 12px 10px 14px; gap: 8px; }
+.coin-card.compact { padding: 11px 12px 10px 14px; gap: 6px; }
 .coin-card.compact .cc-head { flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+/* a small card with something going on is filled with that alert colour (not only its border): blue = RSI inside the
+   alert range, orange = at the RSI level, purple = bullish divergence */
+.mark-alert { --mark: var(--alert); --mark-bg: var(--alert-bg); --mark-fill: var(--alert-fill); }
+.mark-level { --mark: var(--level); --mark-bg: var(--level-bg); --mark-fill: var(--level-fill); }
+.mark-signal { --mark: var(--signal); --mark-bg: var(--signal-bg); --mark-fill: var(--signal-fill); }
+.coin-card.compact.marked { background: var(--mark-fill); border-color: var(--mark); }
+.coin-card.compact.marked .cc-details { background: var(--mark-bg); border-color: var(--mark); color: var(--mark); }
 .coin-card.compact .cc-name { font-size: 17px; }
 .coin-card.compact .cc-price { font-size: 15px; margin-left: auto; }
 .cc-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.cc-trend { display: flex; align-items: baseline; gap: 6px; }
+.cc-trend, .cc-line { display: flex; align-items: baseline; gap: 6px; }
+.cc-rsi-val { font-size: 15px; }
 .cc-details {
   flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); border-radius: 9px; cursor: pointer;

@@ -103,18 +103,29 @@ function nameHeading(row, copy, withTag = true) {
     withTag && row.source === 'override' ? h('span', { class: 'tag', title: 'This coin has its own settings' }, 'CUSTOM') : null);
 }
 
-// The small default card: name, price and the trend on the coin's own chart timeframe (1h for most coins).
-// A blue outline still marks a coin whose RSI is inside its alert range. Only the small icon at the bottom right
+// The small default card: name, price, and the RSI and trend on the coin's own chart timeframe (1h for most coins).
+// The whole card is filled with the alert colour of what is going on: purple = bullish divergence, orange = at the RSI
+// level, blue = RSI inside the alert range (the strongest one wins; hovering lists every one, and screen readers get the
+// same words, so colour is never alone). Only the small icon at the bottom right
 // opens the full details (`open(symbol)`); clicking the name copies the pair, clicking elsewhere does nothing.
 export function compactCard(row, meta, copy, open) {
   const state = rsiState(row);
   const frame = row.frames.find((f) => f.interval === row.interval);
   const t = trendMark(frame ? frame.trend : null);
   const known = !!(frame && frame.trend);
-  return h('article', { class: `coin-card compact${state.kind === 'in' ? ' in-range' : ''}` },
+  const marks = [];
+  if (row.divergence) marks.push({ cls: 'signal', text: 'Bullish divergence' });
+  if (row.level && row.level.atLevel) marks.push({ cls: 'level', text: `At RSI level ${meta.level}` });
+  if (state.kind === 'in') marks.push({ cls: 'alert', text: 'RSI is inside the alert range' });
+  const said = marks.map((m) => m.text).join(' · ');
+  return h('article', { class: `coin-card compact${marks.length ? ` marked mark-${marks[0].cls}` : ''}`, title: said || null },
+    marks.length ? h('span', { class: 'sr-only' }, `${said}. `) : null,
     h('header', { class: 'cc-head' },
       nameHeading(row, copy, false),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
+    h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
+      h('span', { class: 'tf' }, `${row.interval} RSI`),
+      h('b', { class: 'cc-rsi-val num' }, rsi(row.rsi))),
     h('div', { class: 'cc-foot' },
       h('div', { class: 'cc-trend', title: known ? `Price is ${frame.trend === 'up' ? 'above' : 'below'} its EMA ${meta.trendEma} on ${row.interval}` : 'Trend unknown' },
         h('span', { class: 'tf' }, `${row.interval} trend`),

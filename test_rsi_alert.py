@@ -402,6 +402,14 @@ class ConfigTests(unittest.TestCase):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"], "alert_once_per_entry": True})
         self.assertFalse(s.repeat_alerts)
 
+    def test_top_coins_total_goes_up_to_500_and_no_further(self):
+        self.assertEqual(ra.TOP_COINS_MAX, 500)
+        base = {**self.BASE, "coins": ["BTCUSDT"]}
+        self.assertEqual(self.load({**base, "top_coins": {"enabled": True, "total": 500}}).top_coins_total, 500)
+        for bad in (0, 501):
+            with self.assertRaisesRegex(ra.ConfigError, "top_coins.total must be a whole number 1..500"):
+                self.load({**base, "top_coins": {"enabled": True, "total": bad}})
+
     def test_top_coins_config(self):
         s = self.load({**self.BASE, "coins": ["BTCUSDT"]})
         self.assertEqual((s.top_coins_enabled, s.top_coin_template), (False, None))
@@ -415,7 +423,7 @@ class ConfigTests(unittest.TestCase):
                          ("1h", 18, 30))
         self.assertEqual([(w.symbol, w.interval, w.period) for w in s.top_coin_overrides], [("SOLUSDT", "4h", 18)])
         self.assertTrue(any("applies only while top_coins adds SOLUSDT" in x for x in logs.output))
-        for bad in ({"total": 0}, {"total": 301}, {"total": "100"}, {"enabled": "true"}, {"exclude": "PEPE"},
+        for bad in ({"total": 0}, {"total": 501}, {"total": "100"}, {"enabled": "true"}, {"exclude": "PEPE"},
                     {"exclude": ["BTC/USDT"]}, {"nope": 1}):
             with self.assertRaises(ra.ConfigError, msg=bad) as cm:
                 self.load({**self.BASE, "coins": ["BTCUSDT"], "top_coins": {"enabled": True, **bad}})

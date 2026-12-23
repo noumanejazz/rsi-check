@@ -69,7 +69,7 @@ MAX_BACKOFF_S = 30
 REQUEST_GAP_S = 0.25
 WEB_PORT_MIN, WEB_PORT_MAX = 1024, 65535  # web.port: unprivileged ports only
 MAX_ALERTS_PER_ENTRY = 100  # other.alerts_per_entry upper bound (0 = no limit)
-TOP_COINS_MAX = 300         # top_coins.total upper bound; also how many ranked pairs are kept
+TOP_COINS_MAX = 500         # top_coins.total upper bound; also how many ranked pairs are kept (Binance has about 390 that qualify)
 USER_AGENT = "rsi-alert/1.0"
 
 # Crypto Fear & Greed Index (alternative.me, free, no key). Newest first; 8 days = today, yesterday, a week ago.

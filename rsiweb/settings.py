@@ -25,84 +25,104 @@ class Field:
     default: Any        # what the page shows when neither file sets it (rsi_alert's own default)
     low: Optional[float] = None
     high: Optional[float] = None
-    parent: Optional[str] = None  # a bool field the page shows only while this other bool field is on
+    parent: Optional[str] = None  # a bool switch this field follows: a bool child is shown only while it is on, others are dimmed
 
 
 INTERVAL_CHOICES = tuple(sorted(ra.VALID_INTERVALS, key=ra.INTERVAL_ORDER.index))
 
-# The page shows these groups in this order. To let the page change one more setting: add it here (its key must
-# exist in rsi_alert.CONFIG_SECTIONS). Not listed on purpose: notify channels, rsi.market and web.port.
-FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
-    ("Notifications", (
-        Field("alerts.paused", "bool", "Pause all notifications",
-              "Coins are still checked and shown here, but nothing is pushed to your phone.", False),
-        Field("alerts.range", "bool", "RSI range push", "Coins whose RSI is inside their range.", True),
-        Field("alerts.level", "bool", "RSI level push", "Coins at the RSI level in an uptrend.", False),
-        Field("alerts.daily_trend_list", "bool", "Uptrend list", "The list of uptrend coins at the times below.", False),
-        Field("alerts.fear_greed", "bool", "Fear & Greed push", "The crypto Fear & Greed Index.", False),
-        Field("other.alerts_per_entry", "int", "Pushes per coin",
-              "While a coin stays in a condition. 0 = every run.", 3, 0, ra.MAX_ALERTS_PER_ENTRY),
-        Field("other.alert_once_per_entry", "bool", "Only one push per coin", "Overrides the number above.", False),
-    )),
-    ("Strategy notifications", (
-        Field("alerts.strategies", "bool", "Strategy pushes",
-              "A push when a coin follows one of the strategies. Turn it on to choose which ones.", False),
-        Field("alerts.smc", "bool", "SMC",
-              "1h RSI inside the SMC range below, and the latest 1h candle makes a real lower low while its RSI is higher than at the previous low and rising. BUY when the 30m RSI is above the 1h RSI, else READY.",
-              False, parent="alerts.strategies"),
-        Field("alerts.v1_scalping", "bool", "V1 Scalping",
-              "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the range below, 30m RSI above the 1h RSI.",
-              False, parent="alerts.strategies"),
-    )),
-    ("SMC", (
-        Field("smc.rsi_low", "float", "1h RSI from", "Inclusive. The coin's 1h RSI must be inside this range to be a signal.", 30, 0, 100),
-        Field("smc.rsi_high", "float", "1h RSI to", "Inclusive.", 40, 0, 100),
-        Field("smc.min_drop_pct", "float", "Lower low by at least (%)",
-              "The new low must be this far under the lowest low since the previous swing, so an equal low does not count. 0 = any.", 0.3, 0, 10),
-    )),
-    ("V1 Scalping", (
-        Field("v1_scalping.rsi_low", "float", "1h RSI from", "Inclusive. Shown on the Strategies page even with pushes off.", 50, 0, 100),
-        Field("v1_scalping.rsi_high", "float", "1h RSI to", "Inclusive.", 55, 0, 100),
-    )),
-    ("RSI", (
-        Field("rsi.interval", "choice", "Chart timeframe", "For every coin without its own override.", "1h"),
-        Field("rsi.period", "int", "RSI length", "Same as TradingView.", 14, 2, 200),
-        Field("other.use_closed_candle", "bool", "Closed candles only",
-              "Off = the live candle, as TradingView shows it now.", False),
-    )),
-    ("RSI range", (
-        Field("rsi_range.rsi_low", "float", "RSI from", "Inclusive.", 30, 0, 100),
-        Field("rsi_range.rsi_high", "float", "RSI to", "Inclusive.", 70, 0, 100),
-    )),
-    ("RSI level", (
-        Field("rsi_level.level", "float", "Level", "RSI value to look for.", 30, 0, 100),
-        Field("rsi_level.tolerance", "float", "Tolerance", "Level plus or minus this (above 0, up to 10).", 0.5, 0, 10),
-        Field("rsi_level.min_gain_7d", "float", "Minimum 7-day gain (%)", "Strictly above this.", 10, -100, 1000),
-        Field("leading_rsi.interval", "choice", "Leading RSI timeframe",
-              "The level push needs this RSI above the main one.", "30m"),
-    )),
-    ("Trend", (
-        Field("trend.interval", "choice", "Trend timeframe", "Price above the EMA = uptrend.", "4h"),
-        Field("trend.ema", "int", "EMA length", "", 200, 2, ra.KLINE_LIMIT // 2),
-        Field("trend.daily_list_times", "times", "Uptrend list times",
-              "Mac local time, 24 h, e.g. 00:00, 12:00.", ["00:00", "12:00"]),
-    )),
-    ("Fear & Greed", (
-        Field("fear_greed.times", "times", "Times", "Pakistan time, 24 h.", ["23:00"]),
-        Field("fear_greed.every_days", "int", "Every N days", "1 = every day.", 1, 1, 7),
-        Field("fear_greed.start_date", "date", "First day", "Days are counted from here.", "2026-01-01"),
-    )),
-    ("Top coins", (
+@dataclass(frozen=True)
+class Section:
+    title: str
+    tab: str                      # id from TABS
+    info: str                     # one plain sentence under the title
+    fields: Tuple[Field, ...]     # for a push: its switch first, then its options (each with parent=<the switch>)
+    off_note: str = ""            # shown under the switch while the push is off (its options still count elsewhere)
+
+
+# The page's tabs, in order. Coins and Password are cards the page adds itself to "coins" and "general".
+TABS: Tuple[Tuple[str, str], ...] = (
+    ("coins", "Coins"), ("indicators", "Indicators"), ("alerts", "Alerts"), ("strategies", "Strategies"), ("general", "General"))
+
+# Sections in tab order. To let the page change one more setting: add it here (its key must exist in
+# rsi_alert.CONFIG_SECTIONS). Not listed on purpose: notify channels, rsi.market and web.port.
+# A field with a `parent` (a bool) follows that switch: a bool child is hidden while the switch is off, any other child is
+# dimmed (still editable). Only the page cares; the keys and the files are unchanged.
+SECTIONS: Tuple[Section, ...] = (
+    Section("Top coins", "coins", "Also watch the most traded Binance coins, after your own list.", (
         Field("top_coins.enabled", "bool", "Also check the most traded coins",
               "Binance spot USDT pairs by 24 h volume.", False),
         Field("top_coins.total", "int", "Coins in all", "Yours included.", 100, 1, ra.TOP_COINS_MAX),
         Field("top_coins.exclude", "symbols", "Never add", "Symbols such as PEPEUSDT.", []),
     )),
-    ("Schedule", (
+    Section("Chart RSI", "indicators", "How each coin's RSI is read. Used by the cards and every push.", (
+        Field("rsi.interval", "choice", "Chart timeframe", "For every coin without its own override.", "1h"),
+        Field("rsi.period", "int", "RSI length", "Same as TradingView.", 14, 2, 200),
+        Field("other.use_closed_candle", "bool", "Closed candles only",
+              "Off = the live candle, as TradingView shows it now.", False),
+    )),
+    Section("Trend", "indicators", "Price above the EMA = uptrend. Used by the level push, the uptrend list and V1 Scalping.", (
+        Field("trend.interval", "choice", "Trend timeframe", "The chart the EMA is read on.", "4h"),
+        Field("trend.ema", "int", "EMA length", "", 200, 2, ra.KLINE_LIMIT // 2),
+    )),
+    Section("Pause", "alerts", "Coins are still checked and shown here, but nothing is pushed to your phone.", (
+        Field("alerts.paused", "bool", "Pause all notifications", "The bell at the top of the page does the same.", False),
+    )),
+    Section("RSI range push", "alerts", "One push listing every coin whose RSI is inside its range.", (
+        Field("alerts.range", "bool", "Send this push", "", True),
+        Field("rsi_range.rsi_low", "float", "RSI from", "Inclusive.", 30, 0, 100, parent="alerts.range"),
+        Field("rsi_range.rsi_high", "float", "RSI to", "Inclusive.", 70, 0, 100, parent="alerts.range"),
+    ), "Push is off. The range still colours coins blue on the Coins page."),
+    Section("RSI level push", "alerts", "One push listing coins at the RSI level, in an uptrend, with a big enough 7-day gain.", (
+        Field("alerts.level", "bool", "Send this push", "", False),
+        Field("rsi_level.level", "float", "Level", "RSI value to look for.", 30, 0, 100, parent="alerts.level"),
+        Field("rsi_level.tolerance", "float", "Tolerance", "Level plus or minus this (above 0, up to 10).", 0.5, 0, 10,
+              parent="alerts.level"),
+        Field("rsi_level.min_gain_7d", "float", "Minimum 7-day gain (%)", "Strictly above this.", 10, -100, 1000,
+              parent="alerts.level"),
+        Field("leading_rsi.interval", "choice", "Leading RSI timeframe",
+              "This RSI must be above the main one.", "30m", parent="alerts.level"),
+    ), "Push is off. The level still marks coins orange on the Coins page."),
+    Section("Uptrend list", "alerts", "A list of the coins in an uptrend, each with its RSI, at the times below.", (
+        Field("alerts.daily_trend_list", "bool", "Send this list", "", False),
+        Field("trend.daily_list_times", "times", "Times", "Mac local time, 24 h, e.g. 00:00, 12:00.", ["00:00", "12:00"],
+              parent="alerts.daily_trend_list"),
+    ), "List is off. These times are not used."),
+    Section("Fear & Greed", "alerts", "The crypto Fear & Greed Index, at the times below.", (
+        Field("alerts.fear_greed", "bool", "Send this push", "", False),
+        Field("fear_greed.times", "times", "Times", "Pakistan time, 24 h.", ["23:00"], parent="alerts.fear_greed"),
+        Field("fear_greed.every_days", "int", "Every N days", "1 = every day.", 1, 1, 7, parent="alerts.fear_greed"),
+        Field("fear_greed.start_date", "date", "First day", "Days are counted from here.", "2026-01-01",
+              parent="alerts.fear_greed"),
+    ), "Push is off. These are not used."),
+    Section("Pushes per coin", "alerts", "How often one coin may push while it stays in a condition (range, level, strategies).", (
+        Field("other.alerts_per_entry", "int", "Pushes per coin", "0 = every run.", 3, 0, ra.MAX_ALERTS_PER_ENTRY),
+        Field("other.alert_once_per_entry", "bool", "Only one push per coin", "Overrides the number above.", False),
+    )),
+    Section("Strategy pushes", "strategies",
+            "Master switch for the strategy pushes below. The Strategies page lists the coins either way.", (
+        Field("alerts.strategies", "bool", "Send strategy pushes", "Turn it on, then choose the strategies below.", False),
+    )),
+    Section("V1 Scalping", "strategies",
+            "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the band, 30m RSI above the 1h RSI. BUY when the Heiken Ashi candle is green too, else READY.", (
+        Field("alerts.v1_scalping", "bool", "Send this push", "", False, parent="alerts.strategies"),
+        Field("v1_scalping.rsi_low", "float", "1h RSI from", "Inclusive.", 50, 0, 100, parent="alerts.v1_scalping"),
+        Field("v1_scalping.rsi_high", "float", "1h RSI to", "Inclusive.", 55, 0, 100, parent="alerts.v1_scalping"),
+    ), "Push is off. The band still decides which coins the Strategies page lists."),
+    Section("SMC", "strategies",
+            "1h RSI inside the band, and the latest 1h candle makes a real lower low while its RSI is higher than at the previous low and rising. BUY when the 30m RSI is above the 1h RSI, else READY.", (
+        Field("alerts.smc", "bool", "Send this push", "", False, parent="alerts.strategies"),
+        Field("smc.rsi_low", "float", "1h RSI from", "Inclusive.", 30, 0, 100, parent="alerts.smc"),
+        Field("smc.rsi_high", "float", "1h RSI to", "Inclusive.", 40, 0, 100, parent="alerts.smc"),
+        Field("smc.min_drop_pct", "float", "Lower low by at least (%)",
+              "The new low must be this far under the lowest low since the previous swing, so an equal low does not count. 0 = any.",
+              0.3, 0, 10, parent="alerts.smc"),
+    ), "Push is off. These still decide which coins the Strategies page lists."),
+    Section("Refresh", "general", "How often everything is read again.", (
         Field("web.refresh_minutes", "int", "Run everything every (minutes)",
-              "One run reads all coins, sends the alerts and refreshes this page. A run takes about 10 seconds.", 5, 1, 60),
+              "One run reads all coins, sends the alerts and refreshes this page.", 5, 1, 60),
     )),
 )
+FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = tuple((s.title, s.fields) for s in SECTIONS)
 FIELDS: Dict[str, Field] = {f.key: f for _, fields in FIELD_GROUPS for f in fields}
 COIN_KEYS = ("coins", "coin_overrides")  # whole-list settings that live at the top of the file, not in a section
 
@@ -142,9 +162,9 @@ def describe_settings(config_path: Path = config.CONFIG_PATH, overlay_path: Path
     whether the website overrides it."""
     base, over, merged = read_effective(config_path, overlay_path)
     groups = []
-    for title, fields in FIELD_GROUPS:
+    for section in SECTIONS:
         items = []
-        for f in fields:
+        for f in section.fields:
             flat = flat_name(f.key)
             item: Dict[str, Any] = {"key": f.key, "kind": f.kind, "label": f.label, "help": f.help,
                                     "value": merged.get(flat, f.default), "base": base.get(flat, f.default),
@@ -156,8 +176,10 @@ def describe_settings(config_path: Path = config.CONFIG_PATH, overlay_path: Path
             if f.kind == "choice":
                 item["choices"] = list(INTERVAL_CHOICES)
             items.append(item)
-        groups.append({"title": title, "fields": items})
+        groups.append({"title": section.title, "tab": section.tab, "info": section.info, "offNote": section.off_note,
+                       "fields": items})
     return {
+        "tabs": [{"id": tab_id, "label": label} for tab_id, label in TABS],
         "groups": groups,
         "coins": {"value": merged.get("coins", []), "base": base.get("coins", []), "overridden": "coins" in over},
         "overrides": {"value": merged.get("coin_overrides", {}), "base": base.get("coin_overrides", {}),

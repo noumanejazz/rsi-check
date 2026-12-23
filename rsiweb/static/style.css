@@ -204,3 +204,20 @@ a.tab { text-decoration: none; display: inline-block; }
 .coin-icon.has-img { background: none; }
 .coin-icon.has-img .ci-letters { visibility: hidden; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }
+
+/* Settings tabs (settings-tabs.js): a strip that sticks under the header and scrolls sideways on a phone, one panel per tab,
+   cards in two columns on a wide screen, the Coins card across both. */
+.stabs { position: sticky; top: 0; z-index: 4; display: flex; gap: 4px; overflow-x: auto; background: var(--bg); padding: 6px 0 8px; margin-bottom: 4px; scrollbar-width: none; }
+.stabs::-webkit-scrollbar { display: none; }
+.stab { flex: none; border: 1px solid var(--line); background: var(--surface); color: var(--muted); padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+.stab[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.stab .dot { margin-left: 6px; font-size: 10px; vertical-align: 1px; color: var(--warn); }
+.stab[aria-selected="true"] .dot { color: var(--accent-text); }
+.tab-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 12px; align-items: start; }
+.tab-panel[hidden] { display: none; }
+.tab-panel > .card { margin-bottom: 0; }
+.tab-panel > .card.wide { grid-column: 1 / -1; }
+.set-info { margin: 0 0 6px; font-size: 13px; }
+.field.dim { opacity: .55; }
+.off-note { margin: 4px 0 2px; padding: 6px 10px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+.off-note[hidden] { display: none; }

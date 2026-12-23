@@ -174,8 +174,8 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   the saved state alone. If notifications are not ready (no Bark key) the alerts are skipped, the page still updates and shows
   why. `python3 webapp.py --once --dry` is the same cycle with a `RecordingNotifier` and no save (check before trusting a
   change). Coins are read `REFRESH_WORKERS` (40) at once; every request first passes the `RateGate`:
-  one start every `REFRESH_REQUEST_GAP_S` (15 ms = 66 a second) and at most `REFRESH_WEIGHT_BUDGET` (1500) weight in any rolling
-  `REFRESH_WEIGHT_WINDOW_S` (60 s; a bigger run is stretched, never dropped). 200 coins take 10 s (measured; the
+  one start every `REFRESH_REQUEST_GAP_S` (10 ms = 100 a second) and at most `REFRESH_WEIGHT_BUDGET` (3000 = half of Binance's limit) weight in any rolling
+  `REFRESH_WEIGHT_WINDOW_S` (60 s; a bigger run is stretched, never dropped). 300 coins take about 11 s since 2026-12-24 (they took 64 s while the budget was 1500: the pass was waiting for the minute to roll over, not for threads; measured; the
   first version, sequential, took about 15 min because each call takes 0.35 s plus the pause). Measured facts that
   shaped it: a klines call weighs 2 and takes about 0.3 s whether it asks for 3 candles or 1000 (so fetching only the
   new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
@@ -186,8 +186,8 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
 - **Binance quota (keep it safe):** limit 6000 weight/minute/IP, klines = 2 (both read from Binance, not assumed). A
-  pass = 1200 weight (1600 with the strategies' 4th timeframe, about 27 %), peak measured 21 to 22 % before them. `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
-  `/api/v3/ping`: before a pass and every `QUOTA_CHECK_EVERY` coins, SLOW at 40 % pauses all workers 15 s, STOP at 60 % ends the
+  pass = 1200 weight (1600 with the strategies' 4th timeframe, about 27 %), peak measured 21 to 22 % before them; with 300 coins and the strategies it is 30 % (1814 weight, 11 s, 2026-12-24). The first pass right after a restart can read higher (it overlaps the old process's minute). `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
+  `/api/v3/ping`: before a pass and every `QUOTA_CHECK_EVERY` coins, SLOW at 65 % pauses all workers 15 s, STOP at 80 % ends the
   pass and waits 60 s. The first `HTTP 429` / `418` from a fetch pauses every worker (`RateGate.cool_down`, 60 s / 300 s) and
   ends the pass. Do not raise `REFRESH_WORKERS` / `REFRESH_WEIGHT_BUDGET` or lower `REFRESH_REQUEST_GAP_S` without
   re-measuring the peak printed in `web.log`. A row is flagged "Not read in the latest refresh" only when it is older than
@@ -291,7 +291,7 @@ Top to bottom:
    (`type=MINI`, weight 80); `parse_top_coins()` keeps TRADING `<A-Z0-9>USDT` pairs, drops bases containing `USD`,
    `NOT_CRYPTO_BASES` and tokenized stocks (base ends in `B` AND `STOCK_TOKEN_GROUP` `TRD_GRP_261` in `permissionSets`:
    Binance has no stock flag; on 2026-12-23 that group held exactly the 128 stock/ETF tokens and no crypto, so
-   recheck if stocks show up), sorts by `quoteVolume`, keeps 300. `top_coin_symbols()` caches it in state key
+   recheck if stocks show up), sorts by `quoteVolume`, keeps 500 (on 2026-12-24 only 389 pairs qualified). `top_coin_symbols()` caches it in state key
    `__top_coins__` for `TOP_COINS_REFRESH_S` (1 h), falls back to the saved list on failure (no saved list = 1 failure,
    configured coins only). `expand_watches()` appends `top_coin_template` (rsi defaults) or the `top_coin_overrides`
    entry per symbol, skipping `coins` and `top_coins_exclude`. `with_top_coins()` is applied in `main()` to the normal
@@ -370,7 +370,7 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `engine.py` | `Engine` thread (the one run for alerts AND table), `CandleCache`, `RecordingNotifier` |
 | `icons.py` | `IconStore`: coin icons. A background thread (started in `cli.main()`, every 120 s) reads Binance's public asset list (`bapi/asset/v2/public/asset/asset/get-all-asset`, unofficial, once a day, kept in `icons/assets.json`) and saves the icon of each coin on the page into `icons/` (gitignored, safe to delete). Only `https://bin.bnbstatic.com/` addresses, at most 300 KB, and the bytes must be a real PNG / JPEG / WebP (never an SVG); the file name is the plain coin name `[A-Z0-9]{1,20}`; a miss is retried after a day, a failure after an hour. Served by `GET /api/coin-icon?s=BTC` (login needed, `Cache-Control: private, max-age=86400`, 404 until downloaded) |
 | `servermode.py` | `ServerMode`: runs `server-mode.sh ... --no-password`, parses `status --porcelain` |
-| `settings.py` | `FIELD_GROUPS` (what the page may change; a `Field(parent=...)` sub-switch is shown only while its parent switch is on), `describe_settings()`, `apply_changes()`, `load_for_web()` |
+| `settings.py` | `TABS` + `SECTIONS` (what the page may change, in 5 tabs: Coins / Indicators / Alerts / Strategies / General; a push's section has its switch first and its options after it with `parent=<switch>`; `FIELD_GROUPS` is the same fields as `(title, fields)`), `describe_settings()` (`tabs`, `groups` with `tab` / `info` / `offNote`), `apply_changes()`, `load_for_web()` |
 | `app.py` | `App`: the services the handlers share (auth, store, state reader, wake event, paths, clock) |
 | `server.py` | `Request` / `Response` / `HttpError` / `Router`, the `BaseHTTPRequestHandler` glue (CSRF, login check, static files) |
 | `api.py` | The `/api/*` endpoints, `build_router()` is the route table |
@@ -383,8 +383,7 @@ Front-end (`static/js/`, plain ES modules, no build step): `tradingview.js` (`ch
 `views/login.js`, `views/server.js` (the Server page), `views/coins.js` (summary tiles that are also the filters, the RSI zone bar, status line, search / sort, the grid) +
 `coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
-search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` + `settings-fields.js` +
-`settings-coins.js`, `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
+search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` (5 tabs, one panel each, all built once and only hidden so unsaved edits survive a tab change) + `settings-tabs.js` (the tab strip with arrow keys, a dot on a tab with unsaved edits, the remembered tab in localStorage; `linkFields()`: options follow their switch, a switch-child is hidden and any other child dimmed but still editable while it is off, with the section's `offNote`; `tabForError()`: a save error opens the tab of the setting it names) + `settings-fields.js` + `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per listed coin with the green BUY SIGNAL or amber READY badge, 1h / 30m RSI, 1h / 1d trend, 7d gain and the Heiken Ashi candle on 1h / 30m). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
 range, orange = at the RSI level. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
 use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.
@@ -415,7 +414,7 @@ commented in `config.json`.
 | Section.key | Flat key | Notes |
 |---|---|---|
 | `coins` | `coins` | symbol strings, case-insensitive, duplicates ignored |
-| `top_coins.enabled` / `.total` / `.exclude` | `top_coins_enabled` (default false) / `top_coins_total` (1..300, default 100) / `top_coins_exclude` (symbols) | add the most traded Binance spot USDT pairs after `coins` up to `total`; needs `rsi.market` spot; owner's choice: ranked by Binance 24h quote volume (not market cap), USDT pairs only, snapshot keeps to `coins` |
+| `top_coins.enabled` / `.total` / `.exclude` | `top_coins_enabled` (default false) / `top_coins_total` (1..500, default 100) / `top_coins_exclude` (symbols) | add the most traded Binance spot USDT pairs after `coins` up to `total`; needs `rsi.market` spot; owner's choice: ranked by Binance 24h quote volume (not market cap), USDT pairs only, snapshot keeps to `coins` |
 | `alerts.range` / `.level` / `.daily_trend_list` | `range_alert` (default true) / `level_alert` / `daily_trend_alert` (default false) | on/off per push (`alerts.divergence` and the `divergence` section were removed; an old file that still has them loads, they are ignored: `REMOVED_SETTINGS`) |
 | `alerts.notify` | `notify` | `bark`, `ntfy`, `telegram`, `macos` booleans; at least one true |
 | `rsi.market` / `.interval` / `.period` | `market` / `interval` / `period` | defaults for every coin (`spot`, RSI length) |

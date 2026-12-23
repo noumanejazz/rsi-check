@@ -34,7 +34,8 @@ from rsiweb.quota import OK, SLOW, STOP, QuotaGuard, read_used_weight
 from rsiweb.server import make_server, resolve_static
 from rsiweb import icons as icon_module
 from rsiweb.icons import IconStore
-from rsiweb.settings import (FIELD_GROUPS, FIELDS, apply_changes, describe_settings, flat_name, load_for_web)
+from rsiweb.settings import (FIELD_GROUPS, FIELDS, SECTIONS, TABS, apply_changes, describe_settings, flat_name,
+                             load_for_web)
 from rsiweb.state import StateReader
 from rsiweb.tunnel import Tunnel, announce_url
 
@@ -794,7 +795,7 @@ class SpeedTests(TempCase):
 
     def test_a_pass_bigger_than_the_budget_is_stretched_not_dropped(self):
         self.config.write_text(MINIMAL_CONFIG.replace('"coins": ["BTCUSDT", "ETHUSDT"]',
-                                                      '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(400)) + "]"))
+                                                      '"coins": [' + ", ".join(f'"C{i}USDT"' for i in range(700)) + "]"))
         store = DashboardStore()
         delays = []
         lock = threading.Lock()
@@ -806,8 +807,8 @@ class SpeedTests(TempCase):
                               threading.Event(), threading.Event(), fetch=fake_fetch(), fetch_fear_greed=fear_greed,
                               sleep=record, cache_path=None, request_gap_s=0.0, workers=8,
                               quota=QuotaGuard(read=lambda: 120))
-        refresher.run_cycle()                                     # 400 coins = 2400 weight, over the 1500 budget
-        self.assertEqual(len(store.view()["rows"]), 400)         # every coin still read
+        refresher.run_cycle()                                     # 700 coins = 4200 weight, over the 3000 budget
+        self.assertEqual(len(store.view()["rows"]), 700)         # every coin still read
         self.assertGreaterEqual(max(delays), config.REFRESH_WEIGHT_WINDOW_S - 1)   # the overflow waits for the minute to pass
         self.assertLessEqual(sum(w for _, w in refresher.gate._events), config.REFRESH_WEIGHT_BUDGET)
 
@@ -885,8 +886,8 @@ class QuotaTests(TempCase):
         refresher.gate.cool_down = mock.Mock(wraps=refresher.gate.cool_down)
         return store, refresher
 
-    def test_thresholds_are_40_and_60_percent_of_the_limit(self):
-        for used, verdict in ((0, OK), (2399, OK), (2400, SLOW), (3599, SLOW), (3600, STOP), (6000, STOP)):
+    def test_thresholds_are_65_and_80_percent_of_the_limit(self):
+        for used, verdict in ((0, OK), (3899, OK), (3900, SLOW), (4799, SLOW), (4800, STOP), (6000, STOP)):
             self.assertEqual(QuotaGuard(read=lambda used=used: used).check(), (verdict, used))
         guard = QuotaGuard(read=lambda: None)
         self.assertEqual(guard.check(), (OK, None))     # an unreadable meter never blocks the website
@@ -934,7 +935,7 @@ class QuotaTests(TempCase):
         refresher.gate.cool_down.assert_not_called()
 
     def test_a_high_meter_makes_every_worker_pause_but_the_pass_finishes(self):
-        store, refresher = self.pass_with([150, 2600, 2700, 300])
+        store, refresher = self.pass_with([150, 4000, 4100, 300])
         with self.assertLogs("rsi_alert", "WARNING") as logs:
             refresher.run_cycle()
         self.assertEqual(len(store.view()["rows"]), 60)
@@ -942,7 +943,7 @@ class QuotaTests(TempCase):
         self.assertTrue(any("pausing 15 s" in x for x in logs.output))
 
     def test_a_very_high_meter_ends_the_pass_early_and_waits(self):
-        store, refresher = self.pass_with([150, 3700], coins=100)
+        store, refresher = self.pass_with([150, 4900], coins=100)
         with self.assertLogs("rsi_alert", "ERROR"):
             refresher.run_cycle()
         view = store.view()
@@ -953,11 +954,11 @@ class QuotaTests(TempCase):
 
     def test_a_pass_does_not_even_start_when_the_meter_is_already_high(self):
         calls = []
-        store, refresher = self.pass_with([3800], fetch=lambda w, c: calls.append(w) or RISING)
+        store, refresher = self.pass_with([4900], fetch=lambda w, c: calls.append(w) or RISING)
         with self.assertLogs("rsi_alert", "ERROR"):
             refresher.run_cycle()
         self.assertEqual(calls, [])                               # not one candle was requested
-        self.assertIn("3800 of 6000", store.view()["error"])
+        self.assertIn("4900 of 6000", store.view()["error"])
         self.assertEqual(refresher.extra_wait, 60)
 
     def test_http_429_stops_everyone_at_once_and_http_418_backs_right_off(self):
@@ -995,12 +996,14 @@ class QuotaTests(TempCase):
         self.assertEqual(row["changes"]["7d"], ra.change_minutes(RISING, "1h", 10080))
 
     def test_the_weight_budget_of_a_full_pass(self):
-        coins, calls_per_coin = 200, 3
+        coins, calls_per_coin = 300, 3
         per_pass = coins * calls_per_coin * config.KLINES_WEIGHT       # klines = weight 2 (checked on Binance)
-        self.assertEqual(per_pass, 1200)
-        self.assertLessEqual(config.REFRESH_WEIGHT_BUDGET, ra_limit() * 0.25)   # the website's own cap: a quarter of the limit
-        self.assertLessEqual(per_pass, config.REFRESH_WEIGHT_BUDGET)             # so one pass of 200 coins runs flat out
+        self.assertEqual(per_pass, 1800)
+        self.assertLessEqual(config.REFRESH_WEIGHT_BUDGET, ra_limit() * 0.5)    # the website's own cap: half of the limit
+        self.assertLessEqual(per_pass, config.REFRESH_WEIGHT_BUDGET)             # so one pass of 300 coins runs flat out
+        self.assertLess(config.REFRESH_WEIGHT_BUDGET, ra_limit() * config.QUOTA_SLOW_FRACTION)   # our own pass never trips the guard
         self.assertLess(config.QUOTA_SLOW_FRACTION, config.QUOTA_STOP_FRACTION)
+        self.assertLessEqual(config.QUOTA_STOP_FRACTION, 0.8)                    # always 20 % of the minute left for everything else
         self.assertGreater(config.REFRESH_WEIGHT_BUDGET, 0)
 
 
@@ -1588,13 +1591,37 @@ class StrategySettingsTests(TempCase):
         self.assertNotIn("parent", fields["alerts.strategies"])
         self.assertEqual((fields["v1_scalping.rsi_low"]["value"], fields["v1_scalping.rsi_high"]["value"]), (50, 55))
 
-    def test_every_parent_is_a_bool_field_in_the_same_group(self):
-        for _, fields in FIELD_GROUPS:
-            keys = {f.key: f for f in fields}
-            for f in fields:
+    def test_every_parent_is_a_bool_switch_on_the_same_tab(self):
+        tab_of = {f.key: section.tab for section in SECTIONS for f in section.fields}
+        for section in SECTIONS:
+            for f in section.fields:
                 if f.parent:
-                    self.assertIn(f.parent, keys)
-                    self.assertEqual((f.kind, keys[f.parent].kind), ("bool", "bool"))
+                    self.assertEqual(FIELDS[f.parent].kind, "bool")
+                    self.assertEqual(tab_of[f.parent], section.tab)
+
+    def test_a_push_has_its_switch_first_and_its_options_follow_it(self):
+        for section in SECTIONS:
+            if section.off_note:   # "push is off" line: the section's own switch is its first field, every option follows it
+                first = section.fields[0]
+                self.assertEqual(first.kind, "bool", section.title)
+                for f in section.fields[1:]:
+                    self.assertEqual(f.parent, first.key, f.key)
+
+    def test_the_page_has_five_tabs_and_every_setting_is_on_exactly_one(self):
+        ids = [tab_id for tab_id, _ in TABS]
+        self.assertEqual(ids, ["coins", "indicators", "alerts", "strategies", "general"])
+        for section in SECTIONS:
+            self.assertIn(section.tab, ids, section.title)
+        data = describe_settings(self.config, self.overlay)
+        self.assertEqual([t["id"] for t in data["tabs"]], ids)
+        keys = [f["key"] for g in data["groups"] for f in g["fields"]]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(set(keys), set(FIELDS))
+        self.assertEqual({g["tab"] for g in data["groups"]}, set(ids))   # no empty tab
+        by_title = {g["title"]: g for g in data["groups"]}
+        self.assertEqual(by_title["V1 Scalping"]["tab"], "strategies")
+        self.assertEqual([f["key"] for f in by_title["RSI level push"]["fields"]][0], "alerts.level")
+        self.assertTrue(by_title["RSI level push"]["offNote"])
 
     def test_smc_is_a_second_child_of_the_strategy_switch_with_a_30_40_band(self):
         self.assertEqual(FIELDS["alerts.smc"].parent, "alerts.strategies")
@@ -1968,7 +1995,8 @@ class HttpTests(TempCase):
         self.login()
         status, _, data = self.call("GET", "/api/settings")
         self.assertEqual(status, 200)
-        self.assertEqual(data["groups"][0]["title"], "Notifications")
+        self.assertEqual(data["groups"][0]["title"], "Top coins")
+        self.assertEqual(len(data["tabs"]), 5)
         status, _, data = self.call("PUT", "/api/settings", {"values": {"rsi_range.rsi_high": 55, "alerts.level": True}})
         self.assertEqual(status, 200)
         fields = {f["key"]: f for g in data["groups"] for f in g["fields"]}

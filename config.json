@@ -19,7 +19,7 @@
   // Re-ranked once an hour. The iPhone Spot snapshot keeps to the coins above.
   "top_coins": {
     "enabled": true,          // true = check these extra coins in every alert and the trend list
-    "total": 200,              // coins checked in all, yours included (1..300)
+    "total": 200,              // coins checked in all, yours included (1..500; Binance has about 390 qualifying pairs)
     "exclude": []              // never add these, e.g. ["PEPEUSDT", "MEMEUSDT"]
   },
 

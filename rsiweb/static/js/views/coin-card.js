@@ -1,6 +1,7 @@
 import { h } from '../dom.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
 import { coinIcon } from '../coin-icon.js';
+import { chartLinks } from '../tradingview.js';
 import { EXPAND, icon } from '../icons.js';
 
 // One coin as a card. Colour roles (see the legend): green / red are ONLY price direction (up / down);
@@ -109,8 +110,9 @@ function nameHeading(row, copy, withTag = true, iconSize = 28) {
 // The whole card is filled with the alert colour of what is going on: purple = bullish divergence, orange = at the RSI
 // level, blue = RSI inside the alert range (the strongest one wins; hovering lists every one, and screen readers get the
 // same words, so colour is never alone). Only the small icon at the bottom right
-// opens the full details (`open(symbol)`); clicking the name copies the pair, clicking elsewhere does nothing.
-export function compactCard(row, meta, copy, open) {
+// opens the full details (`open(symbol)`); clicking the name copies the pair, the two small buttons beside the RSI open the
+// TradingView chart / copy its link (`copyLink`), clicking elsewhere does nothing.
+export function compactCard(row, meta, copy, open, copyLink) {
   const state = rsiState(row);
   const frame = row.frames.find((f) => f.interval === row.interval);
   const t = trendMark(frame ? frame.trend : null);
@@ -125,9 +127,11 @@ export function compactCard(row, meta, copy, open) {
     h('header', { class: 'cc-head' },
       nameHeading(row, copy, false, 22),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
-    h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
-      h('span', { class: 'tf' }, `${row.interval} RSI`),
-      h('b', { class: 'cc-rsi-val num' }, rsi(row.rsi))),
+    h('div', { class: 'cc-line-row' },
+      h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
+        h('span', { class: 'tf' }, `${row.interval} RSI`),
+        h('b', { class: 'cc-rsi-val num' }, rsi(row.rsi))),
+      chartLinks(row.symbol, row.market, copyLink)),
     h('div', { class: 'cc-foot' },
       h('div', { class: 'cc-trend', title: known ? `Price is ${frame.trend === 'up' ? 'above' : 'below'} its EMA ${meta.trendEma} on ${row.interval}` : 'Trend unknown' },
         h('span', { class: 'tf' }, `${row.interval} trend`),
@@ -139,7 +143,7 @@ export function compactCard(row, meta, copy, open) {
 }
 
 // The full card: RSI and its gauge, the trend on every timeframe, price changes and what was sent.
-export function detailCard(row, meta, copy) {
+export function detailCard(row, meta, copy, copyLink) {
   const state = rsiState(row);
   const extra = flags(row, meta);
   return h('article', { class: `coin-card${state.kind === 'in' ? ' in-range' : ''}` },
@@ -159,5 +163,8 @@ export function detailCard(row, meta, copy) {
     h('section', { class: 'cc-block' },
       h('h4', { class: 'cc-label' }, 'Price change'),
       h('div', { class: 'ccells' }, changeCells(row))),
+    h('section', { class: 'cc-block' },
+      h('h4', { class: 'cc-label' }, 'Chart'),
+      chartLinks(row.symbol, row.market, copyLink, true)),
     extra.length ? h('footer', { class: 'cc-flags' }, extra) : null);
 }

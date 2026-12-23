@@ -2,6 +2,7 @@ import { h, clear, copyText } from '../dom.js';
 import { api } from '../api.js';
 import { ago } from '../format.js';
 import { compactCard, detailCard } from './coin-card.js';
+import { copyChartLink } from '../tradingview.js';
 import { makeLegend } from './coins-legend.js';
 import { ALL_ZONES, makeZoneBar, zoneLabel, zoneOf } from './rsi-zones.js';
 
@@ -102,6 +103,8 @@ export const coinsView = {
     }
 
     // Clicking a coin's name copies its pair, like BTCUSDT.
+    const copyLink = (symbol, url) => copyChartLink(ctx.toast, symbol, url);
+
     async function copySymbol(symbol) {
       ctx.toast((await copyText(symbol)) ? `Copied ${symbol}` : `Could not copy ${symbol}`);
     }
@@ -169,7 +172,7 @@ export const coinsView = {
         if (detail.open) detail.close();
         return;
       }
-      holder.append(detailCard(row, data.meta, copySymbol));
+      holder.append(detailCard(row, data.meta, copySymbol, copyLink));
     }
 
     function drawList() {
@@ -180,7 +183,7 @@ export const coinsView = {
           data.rows.length ? 'No coin matches.' : 'The coins are being read. They appear here as each one is done.'));
         return;
       }
-      for (const row of rows) list.append(compactCard(row, data.meta, copySymbol, openDetail));
+      for (const row of rows) list.append(compactCard(row, data.meta, copySymbol, openDetail, copyLink));
     }
 
     return {

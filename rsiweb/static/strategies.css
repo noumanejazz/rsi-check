@@ -27,6 +27,7 @@
 .status-badge { align-self: flex-start; font-size: 12px; font-weight: 800; letter-spacing: .03em; padding: 4px 10px; border-radius: 8px; }
 .buy-badge { background: var(--up); color: var(--accent-text); }
 .ready-badge { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
+.s-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .s-cells { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
 .s-cell { display: flex; flex-direction: column; gap: 1px; }
 .s-cell b { font-size: 15px; }

@@ -316,7 +316,9 @@ stopping the website does not stop the trigger.
 `./start.sh` starts it. It reads **every coin** (yours and the top coins) once per run and uses that one reading for
 two things: your phone alerts and the dashboard. The dashboard shows each coin's RSI on its timeframe, the 30m / 1h / 4h
 RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
-how many pushes have gone out for it. Every coin shows its **icon** wherever it appears (the cards, the Strategies page, the coin lines in Settings): the Mac downloads
+how many pushes have gone out for it. Each coin card has two small buttons beside its RSI: **open the coin's TradingView chart** (Binance, in a new tab) and **copy
+the link** (`https://www.tradingview.com/chart/?symbol=BINANCE:BTCUSDT`); the details card and the Strategies cards have them too.
+Every coin shows its **icon** wherever it appears (the cards, the Strategies page, the coin lines in Settings): the Mac downloads
 each icon once from Binance's own coin list into an `icons/` folder next to the program (safe to delete, it fills again) and
 the website serves it from there, so nothing is loaded from outside in your browser. Until an icon is there, or if Binance has
 none, a coloured badge with the coin's letters shows instead. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. Each coin is a small card (name, price, 1h RSI and trend); the expand icon on a card opens its full details, and clicking its name copies the pair, like `BTCUSDT`. The **Settings** page changes what you

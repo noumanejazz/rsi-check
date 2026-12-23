@@ -93,6 +93,18 @@
 .coin-card.compact .cc-price { font-size: 15px; margin-left: auto; }
 .cc-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .cc-trend, .cc-line { display: flex; align-items: baseline; gap: 6px; }
+.cc-line-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 6px; }
+
+/* TradingView: open the chart / copy its link (small icon buttons on the cards, real buttons on the details card) */
+.tv-acts { display: inline-flex; gap: 4px; flex: none; }
+.cc-act {
+  display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; text-decoration: none;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); border-radius: 8px; cursor: pointer;
+}
+.cc-act:hover { color: var(--text); border-color: var(--muted); }
+.coin-card.compact.marked .cc-act { background: var(--mark-bg); border-color: var(--mark); color: var(--mark); }
+.tv-acts.wide { flex-wrap: wrap; gap: 8px; }
+.tv-acts.wide .btn { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 12px; text-decoration: none; color: var(--text); }
 .cc-rsi-val { font-size: 15px; }
 .cc-details {
   flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;

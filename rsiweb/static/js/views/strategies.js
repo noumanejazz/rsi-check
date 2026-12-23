@@ -1,5 +1,6 @@
 import { h, clear, copyText } from '../dom.js';
 import { coinIcon } from '../coin-icon.js';
+import { chartLinks, copyChartLink } from '../tradingview.js';
 import { ago, change, price, rsi, trendMark } from '../format.js';
 
 // The Strategies page: each strategy with its rules, and the coins that follow every rule right now. A coin on the
@@ -34,7 +35,7 @@ function cell(label, ...value) {
   return h('div', { class: 's-cell' }, h('span', { class: 'tf' }, label), ...value);
 }
 
-function coinCard(coin, strategy, copySymbol) {
+function coinCard(coin, strategy, copySymbol, copyLink) {
   const gain = change(coin.gain7d);
   const limit = strategy.limit ? String(strategy.limit) : '∞';
   const buy = coin.status === 'buy';
@@ -45,9 +46,11 @@ function coinCard(coin, strategy, copySymbol) {
         onclick: () => copySymbol(coin.symbol),
       }, coin.symbol.replace(/USDT$/, ''))),
       h('div', { class: 'cc-price num', title: 'Last price' }, price(coin.price))),
-    buy
-      ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
-      : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
+    h('div', { class: 's-top' },
+      buy
+        ? h('span', { class: 'status-badge buy-badge', title: 'All five conditions hold, Heiken Ashi included' }, '✅ BUY SIGNAL')
+        : h('span', { class: 'status-badge ready-badge', title: 'The four rules hold; the Heiken Ashi candle is not green on both 1h and 30m yet' }, '⏳ READY'),
+      chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
       cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
       cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
@@ -67,6 +70,8 @@ export const strategiesView = {
     root.append(
       h('p', { class: 'muted intro' }, 'Each strategy lists the coins that follow its rules right now: READY when the main rules hold, a green BUY SIGNAL when every condition does. Turn on its phone push in Settings.'),
       body);
+
+    const copyLink = (symbol, url) => copyChartLink(ctx.toast, symbol, url);
 
     async function copySymbol(symbol) {
       ctx.toast((await copyText(symbol)) ? `Copied ${symbol}` : `Could not copy ${symbol}`);
@@ -90,7 +95,7 @@ export const strategiesView = {
           h('a', { class: state.on ? 'push-state on' : 'push-state', href: '#settings', title: 'Open Settings' }, state.text)),
         h('ul', { class: 'rules', 'aria-label': `${strategy.name} rules, all must hold` }, strategy.rules.map((r) => h('li', null, r))),
         strategy.note ? h('p', { class: 'muted s-note' }, strategy.note) : null,
-        n ? h('div', { class: 'strat-grid' }, strategy.coins.map((c) => coinCard(c, strategy, copySymbol)))
+        n ? h('div', { class: 'strat-grid' }, strategy.coins.map((c) => coinCard(c, strategy, copySymbol, copyLink)))
           : h('p', { class: 'empty' }, empty));
     }
 

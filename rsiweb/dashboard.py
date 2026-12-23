@@ -36,9 +36,12 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
     """One coin's row, from the same RSI, trend, level and divergence code the alerts use.
     `source` is "coin" (in config), "override" (has coin_overrides) or "top" (auto-added).
     None when no RSI could be computed at all (the coin then keeps its previous row)."""
-    frames, own = ra.snapshot_frames(watch, settings, fetch, sleep)
+    # The strategies read 30m / 1h / 1d whatever the coin's own timeframe is, so those are read too; the coin card
+    # keeps showing only the usual timeframes (the coin's own, the leading RSI's and the trend's).
+    frames, own = ra.snapshot_frames(watch, settings, fetch, sleep, extra=ra.V1_INTERVALS)
     if all(rsi is None for _, rsi, _ in frames):
         return None
+    shown = set(ra.snapshot_intervals(watch, settings))
     rsi, _ = _frame(frames, watch.interval)
     candles: Sequence[float] = own or []
     in_range = None if rsi is None else ra.evaluate_band(rsi, watch.low, watch.high, False)[0]
@@ -59,6 +62,12 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "prevRsi": div.prev_rsi, "rsi": div.rsi, "prevLow": div.prev_low, "low": div.low,
         "candlesAgo": div.candles_ago}
 
+    v1 = ra.v1_scalping_read(settings, frames)
+    strategies = {ra.V1_SCALPING: {
+        "ok": v1.ok, "reason": v1.reason, "rsi1h": v1.rsi_1h, "rsi30m": v1.rsi_30m,
+        "trend1h": v1.trend_1h, "trend1d": v1.trend_1d,
+        "gain7d": ra.change_pct(candles, watch.interval, 7) if candles else None}}   # shown beside a signal, never a rule
+
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
         pct = changes.get(label, {}).get(watch.symbol) if watch.market == "spot" else None
@@ -72,7 +81,8 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "price": candles[-1] if candles else None,
         "rsi": rsi,
         "trend": _frame(frames, settings.trend_interval)[1],
-        "frames": [{"interval": iv, "rsi": r, "trend": t} for iv, r, t in frames],
+        "frames": [{"interval": iv, "rsi": r, "trend": t} for iv, r, t in frames if iv in shown],
+        "strategies": strategies,
         "changes": moves,
         "inRange": in_range,
         "level": level,
@@ -177,6 +187,33 @@ def fear_greed_dict(fg: ra.FearGreed) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- the JSON the page polls
 
 
+def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> List[Dict[str, Any]]:
+    """The Strategies page: each strategy, its rules in words (with the current numbers) and the coins that follow
+    every rule right now, the biggest 7-day gain first. The verdict is the one `compute_row` took from the alert's own
+    rule function, so this page and the phone push can never disagree."""
+    coins = []
+    for row in rows:
+        v1 = (row.get("strategies") or {}).get(ra.V1_SCALPING) or {}
+        if v1.get("ok"):
+            coins.append({"symbol": row["symbol"], "price": row.get("price"), "rsi1h": v1.get("rsi1h"),
+                          "rsi30m": v1.get("rsi30m"), "trend1h": v1.get("trend1h"), "trend1d": v1.get("trend1d"),
+                          "gain7d": v1.get("gain7d"), "pushes": (row.get("alerts") or {}).get("v1Scalping", 0),
+                          "updatedAt": row.get("updatedAt")})
+    coins.sort(key=lambda c: (c["gain7d"] is None, -(c["gain7d"] or 0), c["symbol"]))
+    ema = settings.trend_ema
+    return [{
+        "id": ra.V1_SCALPING, "name": "V1 Scalping",
+        "rules": [f"{ra.V1_MAIN} trend is up (price above EMA {ema})",
+                  f"{ra.V1_HIGHER} trend is up (price above EMA {ema})",
+                  f"{ra.V1_MAIN} RSI is between {settings.v1_scalping_rsi_low:g} and {settings.v1_scalping_rsi_high:g}",
+                  f"{ra.V1_FAST} RSI is above the {ra.V1_MAIN} RSI"],
+        "push": {"strategies": settings.strategies_enabled, "strategy": settings.v1_scalping_enabled,
+                 "on": settings.v1_scalping_push},
+        "limit": settings.max_alerts_per_entry,
+        "coins": coins,
+    }]
+
+
 def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optional[ra.Settings],
                       settings_error: Optional[str], now: float) -> Dict[str, Any]:
     """{meta, fearGreed, rows}. Each row also gets how many pushes the alert run has sent for it (read from
@@ -192,7 +229,8 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
             row["alerts"] = {
                 "range": ra.alerts_sent(data.get(watch.key, {})),
                 "level": ra.alerts_sent(data.get(ra.level_state_key(watch, settings), {})),
-                "divergence": ra.alerts_sent(data.get(ra.divergence_state_key(watch), {}))}
+                "divergence": ra.alerts_sent(data.get(ra.divergence_state_key(watch), {})),
+                "v1Scalping": ra.alerts_sent(data.get(ra.v1_scalping_state_key(watch, settings), {}))}
         rows.append(row)
     last = state.last_check()
     meta: Dict[str, Any] = {
@@ -210,7 +248,8 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
                      "level": settings.rsi_level, "tolerance": settings.rsi_level_tolerance,
                      "trendInterval": settings.trend_interval, "trendEma": settings.trend_ema,
                      "leadingInterval": settings.leading_rsi_interval})
-    return {"meta": meta, "fearGreed": view["fearGreed"], "rows": rows}
+    return {"meta": meta, "fearGreed": view["fearGreed"], "rows": rows,
+            "strategies": strategies_payload(rows, settings) if settings is not None else []}
 
 
 # --------------------------------------------------------------------------- pacing

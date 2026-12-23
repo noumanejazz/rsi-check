@@ -2492,5 +2492,332 @@ class DivergenceRunTests(unittest.TestCase):
         self.assertEqual((fails, state[key]), (1, {"inside": True}))
 
 
+# --------------------------------------------------------------------------- V1 Scalping strategy
+
+V1_1H = _walk(17)       # 1h: RSI 52.8 (inside 50-55), price above its EMA 200, 7d change +13.9 %
+V1_1H_RSI = ra.wilder_rsi(V1_1H, 14)
+V1_1H_DOWNTREND = _walk(61)  # 1h: RSI 51.0 (inside 50-55) but price below its EMA 200
+V1_1H_LOSING = _walk(53)  # 1h: RSI 51.8, uptrend, but the 7-day change is -9 %
+V1_30M = RISING           # 30m: RSI 100, above any 1h RSI
+V1_1D = UP_4H             # 1d: price above its EMA 200
+V1_1D_DOWN = DOWN_4H
+
+
+class V1ScalpingCheckTests(unittest.TestCase):
+    """The rule on its own: 1h trend up, 1d trend up, 1h RSI in the band, 30m RSI above the 1h RSI."""
+
+    def settings(self, **kw):
+        base = dict(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
+                    notify_telegram=False, notify_macos=False)
+        base.update(kw)
+        return ra.Settings(**base)
+
+    def check(self, rsi_1h=52.0, trend_1h="up", rsi_30m=53.0, trend_1d="up", **settings_kw):
+        return ra.v1_scalping_check(self.settings(**settings_kw), lambda: rsi_1h, lambda: trend_1h,
+                                    lambda: rsi_30m, lambda: trend_1d)
+
+    def test_everything_right_is_a_buy_signal(self):
+        self.assertIsNone(self.check())
+
+    def test_the_rsi_band_is_50_to_55_inclusive(self):
+        for rsi in (50.0, 52.5, 55.0):
+            self.assertIsNone(self.check(rsi_1h=rsi, rsi_30m=rsi + 1), rsi)
+        for rsi in (49.99, 55.01, 30.0, 70.0):
+            self.assertIn("not in 50-55", self.check(rsi_1h=rsi, rsi_30m=99), rsi)
+
+    def test_the_band_follows_the_settings(self):
+        self.assertIsNone(self.check(rsi_1h=60.0, rsi_30m=61.0, v1_scalping_rsi_low=58.0, v1_scalping_rsi_high=62.0))
+        self.assertIn("not in 58-62", self.check(rsi_1h=52.0, v1_scalping_rsi_low=58.0, v1_scalping_rsi_high=62.0))
+
+    def test_30m_rsi_must_be_strictly_above_the_1h_rsi(self):
+        self.assertIsNone(self.check(rsi_1h=50.0, rsi_30m=50.5))   # any lead counts, it need not be big
+        self.assertIsNone(self.check(rsi_1h=54.9, rsi_30m=70.0))   # and may leave the band
+        self.assertIn("not above", self.check(rsi_1h=52.0, rsi_30m=52.0))  # equal is not leading
+        self.assertIn("not above", self.check(rsi_1h=52.0, rsi_30m=51.9))
+
+    def test_both_trends_must_be_up(self):
+        self.assertEqual(self.check(trend_1h="down"), "1h trend down")
+        self.assertEqual(self.check(trend_1d="down"), "1d trend down")
+        self.assertEqual(self.check(trend_1h=None), "1h trend unknown")
+        self.assertEqual(self.check(trend_1d=None), "1d trend unknown")
+
+    def test_unknown_rsi_is_not_a_signal(self):
+        self.assertEqual(self.check(rsi_1h=None), "1h RSI unknown")
+        self.assertEqual(self.check(rsi_30m=None), "30m RSI unknown")
+
+    def test_cheapest_rule_first_and_later_values_are_not_fetched_after_a_failure(self):
+        calls = []
+
+        def spy(name, value):
+            def get():
+                calls.append(name)
+                return value
+            return get
+        s = self.settings()
+        ra.v1_scalping_check(s, spy("rsi1h", 40.0), spy("t1h", "up"), spy("rsi30", 60.0), spy("t1d", "up"))
+        self.assertEqual(calls, ["rsi1h"])          # band failed: nothing else asked
+        del calls[:]
+        ra.v1_scalping_check(s, spy("rsi1h", 52.0), spy("t1h", "down"), spy("rsi30", 60.0), spy("t1d", "up"))
+        self.assertEqual(calls, ["rsi1h", "t1h"])
+        del calls[:]
+        ra.v1_scalping_check(s, spy("rsi1h", 52.0), spy("t1h", "up"), spy("rsi30", 50.0), spy("t1d", "up"))
+        self.assertEqual(calls, ["rsi1h", "t1h", "rsi30"])  # 1d trend (a fetch for most coins) never asked
+
+    def test_read_from_frames_gives_the_same_answer_and_the_values(self):
+        s = self.settings()
+        good = [("30m", 53.0, "up"), ("1h", 52.0, "up"), ("1d", 70.0, "up")]
+        read = ra.v1_scalping_read(s, good)
+        self.assertEqual((read.ok, read.reason, read.rsi_1h, read.rsi_30m, read.trend_1h, read.trend_1d),
+                         (True, None, 52.0, 53.0, "up", "up"))
+        bad = ra.v1_scalping_read(s, [("30m", 53.0, "up"), ("1h", 52.0, "up"), ("1d", 70.0, "down")])
+        self.assertEqual((bad.ok, bad.reason), (False, "1d trend down"))
+        self.assertFalse(ra.v1_scalping_read(s, [("1h", 52.0, "up")]).ok)  # 30m and 1d were not read
+        self.assertFalse(ra.v1_scalping_read(s, []).ok)
+
+
+class V1ScalpingConfigTests(unittest.TestCase):
+    def load(self, **sections):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"coins": ["BTCUSDT"], "rsi": {"interval": "1h", "period": 14},
+                                        "rsi_range": {"rsi_low": 25, "rsi_high": 30}, **sections}))
+            return ra.load_settings(path, Path(d) / "none.json")
+
+    def test_off_by_default_with_a_50_55_band(self):
+        s = self.load()
+        self.assertEqual((s.strategies_enabled, s.v1_scalping_enabled, s.v1_scalping_push), (False, False, False))
+        self.assertEqual((s.v1_scalping_rsi_low, s.v1_scalping_rsi_high), (50.0, 55.0))
+
+    def test_the_push_needs_both_switches(self):
+        self.assertFalse(self.load(alerts={"strategies": True}).v1_scalping_push)
+        self.assertFalse(self.load(alerts={"v1_scalping": True}).v1_scalping_push)  # sub-switch alone does nothing
+        self.assertTrue(self.load(alerts={"strategies": True, "v1_scalping": True}).v1_scalping_push)
+
+    def test_band_keys_are_read_and_validated(self):
+        s = self.load(v1_scalping={"rsi_low": 45, "rsi_high": 58.5})
+        self.assertEqual((s.v1_scalping_rsi_low, s.v1_scalping_rsi_high), (45.0, 58.5))
+        for bad in ({"rsi_low": 55, "rsi_high": 50}, {"rsi_low": 50, "rsi_high": 50}, {"rsi_low": -1},
+                    {"rsi_high": 101}, {"rsi_low": "50"}, {"rsi_low": True}):
+            with self.assertRaises(ra.ConfigError, msg=bad):
+                self.load(v1_scalping=bad)
+        with self.assertRaisesRegex(ra.ConfigError, "v1_scalping.rsi_low must be below v1_scalping.rsi_high"):
+            self.load(v1_scalping={"rsi_low": 60})
+        with self.assertRaisesRegex(ra.ConfigError, "v1_scalping.nope: unknown setting"):
+            self.load(v1_scalping={"nope": 1})
+
+    def test_switches_must_be_real_booleans(self):
+        with self.assertRaises(ra.ConfigError):
+            self.load(alerts={"strategies": "false"})
+        with self.assertRaises(ra.ConfigError):
+            self.load(alerts={"v1_scalping": "yes"})
+
+
+class V1ScalpingRunTests(unittest.TestCase):
+    """run_check: one combined push for the coins that follow every rule, with the usual per-coin push limit."""
+
+    def settings(self, *watches, on=True, master=True, repeat=True, **kw):
+        return ra.Settings(watches=watches, use_closed_candle=False, repeat_alerts=repeat, notify_bark=True,
+                           notify_ntfy=False, notify_telegram=False, notify_macos=False,
+                           strategies_enabled=master, v1_scalping_enabled=on, **kw)
+
+    @staticmethod
+    def fetcher(one_h=V1_1H, thirty=V1_30M, one_d=V1_1D, calls=None, symbols=None):
+        def fetch(w, _closed):
+            if calls is not None:
+                calls.append((w.symbol, w.interval))
+            series = {"1h": one_h, "30m": thirty, "1d": one_d}.get(w.interval, one_h)
+            if symbols and w.symbol in symbols:
+                series = symbols[w.symbol].get(w.interval, series)
+            if isinstance(series, Exception):
+                raise series
+            return series
+        return fetch
+
+    def go(self, s, state=None, notifier=None, **fetch_kw):
+        n = notifier or FakeNotifier()
+        new_state, fails = ra.run_check(s, n, state or {}, fetch=self.fetcher(**fetch_kw), sleep=NO_SLEEP)
+        return n, new_state, fails
+
+    def test_a_coin_following_every_rule_gets_one_push_in_its_own_group(self):
+        w = watch(low=0, high=10)  # the range alert never matches, so this is the only push
+        s = self.settings(w)
+        n, state, fails = self.go(s)
+        self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
+        title, body = n.sent[0]
+        self.assertIn("V1 Scalping", title)
+        self.assertIn("BUY SIGNAL", title)
+        self.assertIn("1 coin", title)
+        self.assertIn("BTCUSDT", body)
+        self.assertIn(f"RSI {V1_1H_RSI:.2f} \u2502 30m 100.00", body)       # the 1h RSI, then the 30m RSI
+        self.assertIn("1h \U0001F4C8 \u2502 1d \U0001F4C8 \u2502 7d +13.9%", body)  # both trends and the 7-day gain
+        self.assertIn("\u2705 BUY", body)
+        entry = state[ra.v1_scalping_state_key(w, s)]
+        self.assertEqual((entry["inside"], entry["alerts"]), (True, 1))
+
+    def test_nothing_is_sent_or_fetched_when_the_strategy_is_off(self):
+        w = watch(low=0, high=10)
+        for kwargs in (dict(on=False, master=True), dict(on=True, master=False), dict(on=False, master=False)):
+            calls = []
+            n, state, fails = self.go(self.settings(w, **kwargs), calls=calls)
+            self.assertEqual((fails, n.sent), (0, []), kwargs)
+            self.assertEqual(calls, [("BTCUSDT", "1h")], kwargs)  # only the coin's own candles, no 30m / 1d
+            self.assertFalse([k for k in state if k.startswith("strategy:")], kwargs)
+
+    def test_each_rule_is_needed(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        cases = {
+            "1h RSI below 50": dict(one_h=_walk(3)),                       # RSI in the middle of a walk, not 50-55
+            "30m RSI not leading": dict(thirty=FALLING),
+            "30m RSI equal": dict(thirty=V1_1H),                           # the same series: equal is not above
+            "1d trend down": dict(one_d=V1_1D_DOWN),
+            "1d unreadable": dict(one_d=ra.FetchError("down")),
+            "30m unreadable": dict(thirty=ra.FetchError("down")),
+        }
+        for name, kw in cases.items():
+            n, state, fails = self.go(s, **kw)
+            self.assertEqual((fails, n.sent), (0, []), name)   # skipped, not a failure
+            self.assertFalse(state[ra.v1_scalping_state_key(w, s)]["inside"], name)
+
+    def test_1h_trend_down_is_not_a_signal_even_with_the_right_rsi(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        self.assertTrue(50 <= ra.wilder_rsi(V1_1H_DOWNTREND, 14) <= 55)
+        calls = []
+        n, state, fails = self.go(s, one_h=V1_1H_DOWNTREND, calls=calls)
+        self.assertEqual((fails, n.sent), (0, []))
+        self.assertFalse(state[ra.v1_scalping_state_key(w, s)]["inside"])
+        self.assertEqual(calls, [("BTCUSDT", "1h")])  # stopped before reading the 30m or 1d candles
+
+    def test_the_7_day_gain_is_shown_but_is_not_a_rule(self):
+        w = watch(low=0, high=10)
+        n, _, fails = self.go(self.settings(w), one_h=V1_1H_LOSING)
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        self.assertIn("7d -9.0%", n.sent[0][1])
+
+    def test_one_combined_push_for_several_coins_lowest_rsi_first(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=10), watch(symbol="BBBUSDT", low=0, high=10)
+        n, _, fails = self.go(self.settings(a, b), symbols={"AAAUSDT": {"1h": V1_1H_LOSING}})
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        title, body = n.sent[0]
+        self.assertIn("2 coins", title)
+        self.assertLess(body.index("AAAUSDT"), body.index("BBBUSDT"))   # 51.8 before 52.8
+
+    def test_pushes_per_coin_follow_the_usual_limit_and_restart_after_it_ends(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3, 3):
+            _, state, _ = self.go(s, state, n)
+            self.assertEqual(len(n.sent), expected)
+        key = ra.v1_scalping_state_key(w, s)
+        self.assertEqual(state[key]["alerts"], 3)
+        _, state, _ = self.go(s, state, n, one_d=V1_1D_DOWN)            # the signal ends ...
+        self.assertEqual((state[key]["inside"], state[key]["alerts"]), (False, 0))
+        _, state, _ = self.go(s, state, n)                              # ... and comes back: alerts again
+        self.assertEqual(len(n.sent), 4)
+
+    def test_once_mode_sends_a_single_push(self):
+        s = self.settings(watch(low=0, high=10), repeat=False)
+        n, state = FakeNotifier(), {}
+        for _ in range(3):
+            _, state, _ = self.go(s, state, n)
+        self.assertEqual(len(n.sent), 1)
+
+    def test_a_failed_push_is_not_counted_so_the_next_run_retries(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, notifier=FakeNotifier(fail=True))
+        self.assertEqual(fails, 1)
+        entry = state[ra.v1_scalping_state_key(w, s)]
+        self.assertEqual((entry["alerts"], entry["inside"]), (0, False))
+        n2, _, fails2 = self.go(s, state)
+        self.assertEqual((fails2, len(n2.sent)), (0, 1))
+
+    def test_a_coin_with_another_timeframe_is_judged_on_1h_30m_and_1d(self):
+        w = watch(interval="4h", low=0, high=10)
+        calls = []
+        n, _, fails = self.go(self.settings(w), calls=calls)
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        self.assertEqual(sorted(i for _, i in calls), ["1d", "1h", "30m", "4h"])  # own 4h + the three the rule reads, each once
+        self.assertIn(f"RSI {V1_1H_RSI:.2f}", n.sent[0][1])
+
+    def test_a_30m_coin_uses_its_own_candles_for_the_30m_rsi(self):
+        w = watch(interval="30m", low=0, high=10)
+        calls = []
+        self.go(self.settings(w), calls=calls, one_h=V1_1H)
+        self.assertEqual(calls.count(("BTCUSDT", "30m")), 1)  # fetched once as its own candles, not again
+
+    def test_it_is_a_separate_push_next_to_the_range_alert(self):
+        w = watch(low=0, high=100)  # the range alert fires as well
+        n, _, fails = self.go(self.settings(w))
+        self.assertEqual((fails, n.groups), (0, ["rsi-range", "rsi-strategy"]))
+        self.assertIn("V1 Scalping", n.sent[1][0])
+
+    def test_paused_tracks_the_signal_but_sends_nothing(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        state, fails = ra.run_check(s, None, {}, fetch=self.fetcher(), sleep=NO_SLEEP)  # run_once passes None when paused
+        self.assertEqual(fails, 0)
+        self.assertTrue(state[ra.v1_scalping_state_key(w, s)]["inside"])
+
+    def test_a_failed_read_of_the_coin_keeps_its_last_state(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        _, state, _ = self.go(s)
+        n = FakeNotifier()
+        new_state, fails = ra.run_check(s, n, state, fetch=lambda *_: (_ for _ in ()).throw(ra.FetchError("x")), sleep=NO_SLEEP)
+        self.assertEqual(fails, 1)
+        self.assertEqual(new_state[ra.v1_scalping_state_key(w, s)], state[ra.v1_scalping_state_key(w, s)])
+
+    def test_prepare_run_keeps_strategy_state_only_while_the_strategy_is_on(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            _, state, _ = self.go(s)
+            ra.save_state(state, path)
+            kept = ra.prepare_run(s, path, fetch_top=lambda: []).state
+            self.assertIn(ra.v1_scalping_state_key(w, s), kept)
+            off = ra.prepare_run(self.settings(w, on=False), path, fetch_top=lambda: []).state
+            self.assertNotIn(ra.v1_scalping_state_key(w, s), off)
+
+    def test_changing_the_band_starts_from_a_clean_slate(self):
+        w = watch(low=0, high=10)
+        narrow = self.settings(w, v1_scalping_rsi_low=52.0, v1_scalping_rsi_high=53.0)
+        self.assertNotEqual(ra.v1_scalping_state_key(w, narrow), ra.v1_scalping_state_key(w, self.settings(w)))
+
+
+class V1ScalpingMessageTests(unittest.TestCase):
+    def hit(self, symbol="SOLUSDT", rsi=52.3, price=120.5, gain=12.3, fast=54.1):
+        ctx = ra.Context(trend=ra.UPTREND, trend_interval="1d", own_interval="1h", own_trend=ra.UPTREND,
+                         leading_interval="30m", leading_rsi=fast, change_7d_pct=gain)
+        return (watch(symbol=symbol), rsi, price, ctx)
+
+    def settings(self):
+        return ra.Settings(watches=(), use_closed_candle=False, repeat_alerts=True, notify_bark=True, notify_ntfy=False,
+                           notify_telegram=False, notify_macos=False)
+
+    def test_title_body_and_short_text(self):
+        title, body, short = ra.build_v1_scalping_message([self.hit(), self.hit("ETHUSDT", rsi=51.0)], self.settings(),
+                                                          now=ra.datetime(2026, 1, 1, 15, 5))
+        self.assertEqual(title, "\u2705 V1 Scalping \u00B7 BUY SIGNAL \u00B7 2 coins")
+        self.assertEqual(short, "ETHUSDT 51.0, SOLUSDT 52.3")
+        self.assertIn("1h + 1d uptrend", body)
+        self.assertIn("1h RSI 50-55 \u00B7 30m above 1h", body)
+        self.assertIn("SOLUSDT  \u2705 BUY", body)
+        self.assertIn("RSI 52.30 \u2502 30m 54.10   \U0001F4B5 $120.50", body)
+        self.assertIn("1h \U0001F4C8 \u2502 1d \U0001F4C8 \u2502 7d +12.3%", body)
+        self.assertTrue(body.endswith("Checked 3:05 PM"))
+
+    def test_one_coin_is_singular_and_lines_fit_a_phone(self):
+        title, body, _ = ra.build_v1_scalping_message([self.hit(price=95432.12)], self.settings())
+        self.assertIn("1 coin", title)
+        self.assertNotIn("1 coins", title)
+        for line in body.splitlines():
+            self.assertLessEqual(len(line), 45, line)
+
+
+
 if __name__ == "__main__":
     unittest.main()

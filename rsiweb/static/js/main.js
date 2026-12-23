@@ -4,12 +4,13 @@ import { makeFearGreed } from './fear-greed.js';
 import { BELL, BELL_OFF, LOG_OUT, icon } from './icons.js';
 import { mountLogin } from './views/login.js';
 import { coinsView } from './views/coins.js';
+import { strategiesView } from './views/strategies.js';
 import { settingsView } from './views/settings.js';
 import { serverView } from './views/server.js';
 
 // To add a page: write js/views/<name>.js exporting { id, label, mount(root, ctx) } and list it here.
 // mount() returns { update?(dashboard), destroy?() }; update() is called with every dashboard poll.
-const VIEWS = [coinsView, settingsView, serverView];
+const VIEWS = [coinsView, strategiesView, settingsView, serverView];
 const POLL_MS = 15000;
 
 const root = document.getElementById('app');

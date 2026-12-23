@@ -111,6 +111,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .card h2 { margin: 0 0 8px; font-size: 16px; }
 .field { display: grid; grid-template-columns: 1fr; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .field:first-of-type { border-top: 0; }
+.field[hidden] { display: none; }
+.field.sub { margin-left: 14px; padding-left: 14px; border-left: 3px solid var(--line); }
 .field label, .field .lab { font-weight: 600; }
 .field .help { color: var(--muted); font-size: 13px; }
 .field input[type=number], .field input[type=text], .field input[type=date], .field select, .field textarea {

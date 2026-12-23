@@ -156,6 +156,15 @@ class Settings:
     paused: bool = False             # alerts.paused: keep checking and tracking, send nothing
     web_port: int = 8765             # website (webapp.py) listens on 127.0.0.1:<port>
     web_refresh_minutes: int = 5     # how often the website recomputes its coin table
+    strategies_enabled: bool = False   # alerts.strategies: master switch for the strategy pushes
+    v1_scalping_enabled: bool = False  # alerts.v1_scalping: the V1 Scalping push (also needs strategies_enabled)
+    v1_scalping_rsi_low: float = 50.0  # V1 Scalping: the 1h RSI must be inside [low, high] ...
+    v1_scalping_rsi_high: float = 55.0
+
+    @property
+    def v1_scalping_push(self) -> bool:
+        """True when the V1 Scalping push is on: the Strategy notifications switch AND its V1 Scalping sub-switch."""
+        return self.strategies_enabled and self.v1_scalping_enabled
 
     @property
     def max_alerts_per_entry(self) -> int:
@@ -304,12 +313,13 @@ def strip_json_comments(text: str) -> str:
 CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "alerts": {"range": "range_alert", "level": "level_alert", "divergence": "divergence_alert",
                "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify",
-               "paused": "notifications_paused"},
+               "paused": "notifications_paused", "strategies": "strategies_alert", "v1_scalping": "v1_scalping_alert"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
     "leading_rsi": {"interval": "leading_rsi_interval"},
     "divergence": {"max_age": "divergence_max_age"},
+    "v1_scalping": {"rsi_low": "v1_scalping_rsi_low", "rsi_high": "v1_scalping_rsi_high"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
@@ -456,6 +466,12 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         raise ConfigError(f"{name('divergence_max_age')} must be a whole number of candles 1..{DIV_RANGE_MAX} "
                           f"(got {max_age!r})")
 
+    v1_low = _get_number(data, "v1_scalping_rsi_low", 50.0, 0, 100, label=name("v1_scalping_rsi_low"))
+    v1_high = _get_number(data, "v1_scalping_rsi_high", 55.0, 0, 100, label=name("v1_scalping_rsi_high"))
+    if not v1_low < v1_high:
+        raise ConfigError(f"{name('v1_scalping_rsi_low')} must be below {name('v1_scalping_rsi_high')} "
+                          f"(got {v1_low:g} and {v1_high:g})")
+
     return Settings(
         watches=tuple(watches),
         use_closed_candle=_get_bool(data, "use_closed_candle", False, name("use_closed_candle")),
@@ -492,6 +508,10 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         paused=_get_bool(data, "notifications_paused", False, name("notifications_paused")),
         web_port=_get_int(data, "web_port", 8765, WEB_PORT_MIN, WEB_PORT_MAX, name("web_port")),
         web_refresh_minutes=_get_int(data, "web_refresh_minutes", 5, 1, 60, name("web_refresh_minutes")),
+        strategies_enabled=_get_bool(data, "strategies_alert", False, name("strategies_alert")),
+        v1_scalping_enabled=_get_bool(data, "v1_scalping_alert", False, name("v1_scalping_alert")),
+        v1_scalping_rsi_low=v1_low,
+        v1_scalping_rsi_high=v1_high,
     )
 
 
@@ -861,17 +881,18 @@ def own_trend(closes: Sequence[float], settings: Settings) -> Optional[str]:
 
 
 def get_trend(
-    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
+    watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]], interval: Optional[str] = None
 ) -> Optional[str]:
-    """Price vs EMA on the trend timeframe. None if it can't be determined (logged, never fatal)."""
-    return fetch_trend(watch, settings, fetch)[0]
+    """Price vs EMA on the trend timeframe (or on `interval`). None if it can't be determined (logged, never fatal)."""
+    return fetch_trend(watch, settings, fetch, interval)[0]
 
 
-def fetch_trend(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
-                ) -> Tuple[Optional[str], bool]:
+def fetch_trend(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]],
+                interval: Optional[str] = None) -> Tuple[Optional[str], bool]:
     """(trend, failed). (None, False) is a coin too new for the EMA (fewer than trend_ema candles): unknown,
-    but not an error, since top_coins often adds fresh listings. (None, True) is a failed fetch."""
-    trend_watch = replace(watch, interval=settings.trend_interval)
+    but not an error, since top_coins often adds fresh listings. (None, True) is a failed fetch.
+    The timeframe is settings.trend_interval unless `interval` is given."""
+    trend_watch = replace(watch, interval=interval or settings.trend_interval)
     try:
         closes = fetch(trend_watch, settings.use_closed_candle)
     except FetchError as exc:
@@ -1060,6 +1081,71 @@ def divergence_state_key(watch: Watch) -> str:
     return f"div:{watch.key}"
 
 
+# --------------------------------------------------------------------------- strategies: V1 Scalping
+
+V1_SCALPING = "v1_scalping"
+V1_FAST, V1_MAIN, V1_HIGHER = "30m", "1h", "1d"
+V1_INTERVALS = (V1_FAST, V1_MAIN, V1_HIGHER)  # the candles the rule reads, whatever the coin's own timeframe
+
+
+def v1_scalping_check(settings: Settings, rsi_1h: Callable[[], Optional[float]],
+                      trend_1h: Callable[[], Optional[str]], rsi_30m: Callable[[], Optional[float]],
+                      trend_1d: Callable[[], Optional[str]]) -> Optional[str]:
+    """V1 Scalping: None when every rule holds (a BUY signal), else why not. The rules, all of them:
+      1h RSI inside [v1_scalping_rsi_low, v1_scalping_rsi_high] (inclusive); 1h trend up; 30m RSI strictly above
+      the 1h RSI; 1d trend up. Trend = price above the EMA of length trend_ema, the same one for 1h and 1d.
+    The 7-day gain is shown next to a signal but is never a rule. Cheapest first: each argument may fetch, so it is
+    called only when the rules before it passed (the run check passes lazy fetchers, the website known values)."""
+    rsi = rsi_1h()
+    if rsi is None:
+        return f"{V1_MAIN} RSI unknown"
+    if not settings.v1_scalping_rsi_low <= rsi <= settings.v1_scalping_rsi_high:
+        return f"{V1_MAIN} RSI {rsi:.2f} not in {settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
+    trend = trend_1h()
+    if trend != UPTREND:
+        return f"{V1_MAIN} trend {'unknown' if trend is None else 'down'}"
+    fast = rsi_30m()
+    if fast is None:
+        return f"{V1_FAST} RSI unknown"
+    if not fast > rsi:
+        return f"{V1_FAST} RSI {fast:.2f} not above {V1_MAIN} RSI {rsi:.2f}"
+    higher = trend_1d()
+    if higher != UPTREND:
+        return f"{V1_HIGHER} trend {'unknown' if higher is None else 'down'}"
+    return None
+
+
+@dataclass(frozen=True)
+class V1Read:
+    """One coin judged by V1 Scalping from candles already read (what the website shows)."""
+    ok: bool
+    reason: Optional[str]          # why not, when not ok
+    rsi_1h: Optional[float]
+    rsi_30m: Optional[float]
+    trend_1h: Optional[str]
+    trend_1d: Optional[str]
+
+
+def v1_scalping_read(settings: Settings, frames: Sequence["Frame"]) -> V1Read:
+    """The same rule as the push, on the frames (interval, RSI, trend) read for the table."""
+    by_interval = {iv: (rsi, trend) for iv, rsi, trend in frames}
+
+    def rsi_of(iv: str) -> Optional[float]:
+        return by_interval.get(iv, (None, None))[0]
+
+    def trend_of(iv: str) -> Optional[str]:
+        return by_interval.get(iv, (None, None))[1]
+
+    reason = v1_scalping_check(settings, lambda: rsi_of(V1_MAIN), lambda: trend_of(V1_MAIN),
+                               lambda: rsi_of(V1_FAST), lambda: trend_of(V1_HIGHER))
+    return V1Read(reason is None, reason, rsi_of(V1_MAIN), rsi_of(V1_FAST), trend_of(V1_MAIN), trend_of(V1_HIGHER))
+
+
+def v1_scalping_state_key(watch: Watch, settings: Settings) -> str:
+    """State key for the V1 Scalping push; changing the RSI band starts from a clean slate."""
+    return f"strategy:{V1_SCALPING}:{watch.key}:{settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
+
+
 # --------------------------------------------------------------------------- notify
 
 
@@ -1075,6 +1161,7 @@ BARK_GROUP_DEFAULT = "rsi-alert"
 BARK_GROUP_RANGE = "rsi-range"          # one Bark group (iOS notification stack) per push type
 BARK_GROUP_LEVEL = "rsi-level"
 BARK_GROUP_DIVERGENCE = "rsi-divergence"
+BARK_GROUP_STRATEGY = "rsi-strategy"
 BARK_GROUP_TREND = "rsi-trend"
 BARK_GROUP_FEAR_GREED = "fear-greed"
 BARK_GROUP_BATTERY = "mac-battery"
@@ -1525,6 +1612,29 @@ class SnapshotRow:
 DIVERGENCE_ICON = "\U0001F7E2"  # green circle
 
 
+V1Hit = Tuple[Watch, float, float, Context]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain)
+
+
+def build_v1_scalping_message(hits: Sequence[V1Hit], settings: Settings,
+                              now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for the coins that follow every V1 Scalping rule (a BUY signal)."""
+    hits = sorted(hits, key=lambda h: h[1])  # lowest 1h RSI first
+    count = len(hits)
+    title = f"\u2705 V1 Scalping \u00B7 BUY SIGNAL \u00B7 {count} coin{'s' if count != 1 else ''}"
+    blocks: List[str] = []
+    for w, rsi, price, ctx in hits:
+        lines = _coin_lines(w, rsi, price, ctx)
+        lines[0] += "  \u2705 BUY"
+        blocks.append("\n".join(lines))
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    rules = (f"{TREND_ICONS[UPTREND]} {V1_MAIN} + {V1_HIGHER} uptrend\n"
+             f"\U0001F3AF {V1_MAIN} RSI {settings.v1_scalping_rsi_low:g}-{settings.v1_scalping_rsi_high:g}"
+             f" \u00B7 {V1_FAST} above {V1_MAIN}")
+    body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {rsi:.1f}" for w, rsi, _, _ in hits)
+    return title, body, short
+
+
 def _fmt_change(pct: Optional[float]) -> str:
     if pct is None:
         return "n/a"
@@ -1622,11 +1732,13 @@ def run_check(
     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Checks every coin, then sends up to THREE notifications (never one per coin):
+    """Checks every coin, then sends up to FOUR notifications (never one per coin):
       1. the RSI range alert: every coin whose RSI is inside its range;
       2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
          AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
-      3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend).
+      3. the divergence alert (if enabled): every coin with a fresh RSI bullish divergence (any trend);
+      4. the V1 Scalping strategy (if alerts.strategies and alerts.v1_scalping are on): every coin whose 1h and
+         1d trends are up, 1h RSI is inside v1_scalping_rsi_low..high and 30m RSI is above the 1h RSI.
     A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
     default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
     the count restarts when the condition ends. A failed push is not counted.
@@ -1635,6 +1747,7 @@ def run_check(
     hits: List[Hit] = []
     level_hits: List[LevelHit] = []
     div_hits: List[DivergenceHit] = []
+    v1_hits: List[V1Hit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
@@ -1660,6 +1773,36 @@ def run_check(
                        leading_interval=settings.leading_rsi_interval, leading_rsi=leading_rsi_of(w),
                        change_7d_pct=change_pct(closes, w.interval, 7))
 
+    v1_candles: Dict[Tuple[str, str, str], Optional[Sequence[float]]] = {}  # one fetch per coin and interval
+
+    def candles_on(w: Watch, interval: str) -> Optional[Sequence[float]]:
+        """The coin's candles on `interval` for the V1 rule (RSI and trend both come from them), None when unreadable."""
+        key = (w.market, w.symbol, interval)
+        if key not in v1_candles:
+            try:
+                v1_candles[key] = fetch(replace(w, interval=interval), settings.use_closed_candle)
+            except FetchError as exc:
+                log.warning("%s %s candles unavailable: %s", w.symbol, interval, exc)
+                v1_candles[key] = None
+        return v1_candles[key]
+
+    def rsi_on(w: Watch, interval: str, own_rsi: float) -> Optional[float]:
+        """RSI on `interval`: the coin's own RSI when that is its timeframe (no fetch), else from that timeframe's candles."""
+        if interval == w.interval:
+            return own_rsi
+        closes = candles_on(w, interval)
+        return None if closes is None else _safe_rsi(closes, w.period)
+
+    def trend_on(w: Watch, interval: str, own_closes: Sequence[float]) -> Optional[str]:
+        """Price vs EMA trend_ema on `interval` (None: unreadable, or too few candles for the EMA)."""
+        closes = own_closes if interval == w.interval else candles_on(w, interval)
+        return None if closes is None else own_trend(closes, settings)
+
+    def v1_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
+        """None when every V1 Scalping rule holds, else why not."""
+        return v1_scalping_check(settings, lambda: rsi_on(w, V1_MAIN, rsi), lambda: trend_on(w, V1_MAIN, closes),
+                                 lambda: rsi_on(w, V1_FAST, rsi), lambda: trend_on(w, V1_HIGHER, closes))
+
     def level_skip(w: Watch, rsi: float, closes: Sequence[float]) -> Optional[str]:
         """For a coin at the RSI level: None when every level rule holds, else why it is skipped."""
         return level_skip_reason(settings, rsi, change_pct(closes, w.interval, 7),
@@ -1673,6 +1816,8 @@ def run_check(
         level_prev = state.get(level_key, {})
         div_key = divergence_state_key(watch)
         div_prev = state.get(div_key, {})
+        v1_key = v1_scalping_state_key(watch, settings)
+        v1_prev = state.get(v1_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -1685,6 +1830,8 @@ def run_check(
                 new_state[level_key] = level_prev
             if div_prev:
                 new_state[div_key] = div_prev
+            if v1_prev:
+                new_state[v1_key] = v1_prev
             continue
 
         inside, _ = evaluate(rsi, watch, bool(prev.get("inside", False)))
@@ -1722,6 +1869,19 @@ def run_check(
             if div is not None and due:
                 div_hits.append((watch, rsi, closes[-1], context_of(watch, closes), div))
             new_state[div_key] = condition_state(div is not None, div_prev, due, rsi, now_iso)
+
+        if settings.v1_scalping_push:
+            skip = v1_skip(watch, rsi, closes)
+            active = skip is None  # every V1 Scalping rule holds: a BUY signal
+            log.info("%-28s V1 Scalping: %s", watch.label, "BUY SIGNAL" if active else f"skip, {skip}")
+            due = alert_due(active, v1_prev, limit)
+            if due:
+                rsi_1h = rsi_on(watch, V1_MAIN, rsi)
+                ctx = Context(trend=UPTREND, trend_interval=V1_HIGHER, own_interval=V1_MAIN, own_trend=UPTREND,
+                              leading_interval=V1_FAST, leading_rsi=rsi_on(watch, V1_FAST, rsi),
+                              change_7d_pct=change_pct(closes, watch.interval, 7))
+                v1_hits.append((watch, rsi_1h, closes[-1], ctx))  # passed, so every value above is known
+            new_state[v1_key] = condition_state(active, v1_prev, due, rsi, now_iso)
 
     if hits and notifier is not None:
         title, text, short = build_message(hits)
@@ -1761,6 +1921,19 @@ def run_check(
                 _unmark_alert(new_state[divergence_state_key(hit[0])])
     elif settings.divergence_enabled and not div_hits:
         log.info("no coins with a fresh bullish divergence")
+
+    if v1_hits and notifier is not None:
+        title, text, short = build_v1_scalping_message(v1_hits, settings)
+        try:
+            notifier.send(title, text, short, group=BARK_GROUP_STRATEGY)
+            log.info("V1 Scalping alert sent for %d coin(s): %s", len(v1_hits), short)
+        except NotifyError as exc:
+            log.error("V1 Scalping notification failed, will retry next run: %s", exc)
+            failures += 1
+            for hit in v1_hits:
+                _unmark_alert(new_state[v1_scalping_state_key(hit[0], settings)])
+    elif settings.v1_scalping_push and not v1_hits:
+        log.info("no coin follows V1 Scalping")
 
     return new_state, failures
 
@@ -1882,9 +2055,10 @@ def change_minutes(closes: Sequence[float], interval: str, minutes: int) -> Opti
     return (closes[-1] / closes[-1 - back] - 1.0) * 100.0
 
 
-def snapshot_intervals(watch: Watch, settings: Settings) -> List[str]:
-    """leading_rsi_interval, the coin's own interval and trend_interval (30m, 1h, 4h), fastest first."""
-    wanted = {settings.leading_rsi_interval, watch.interval, settings.trend_interval}
+def snapshot_intervals(watch: Watch, settings: Settings, extra: Sequence[str] = ()) -> List[str]:
+    """leading_rsi_interval, the coin's own interval and trend_interval (30m, 1h, 4h), plus any `extra` ones
+    (the website adds V1_INTERVALS), fastest first."""
+    wanted = {settings.leading_rsi_interval, watch.interval, settings.trend_interval, *extra}
     return sorted(wanted, key=INTERVAL_ORDER.index)
 
 
@@ -1920,12 +2094,13 @@ def _safe_rsi(closes: Sequence[float], period: int) -> Optional[float]:
 
 
 def snapshot_frames(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]],
-                    sleep: Callable[[float], None]) -> Tuple[List[Frame], Optional[Sequence[float]]]:
+                    sleep: Callable[[float], None], extra: Sequence[str] = ()
+                    ) -> Tuple[List[Frame], Optional[Sequence[float]]]:
     """One coin: RSI + trend on each snapshot interval (one klines call each, `REQUEST_GAP_S` apart).
     Returns (frames, the coin's own-interval candles or None when that fetch failed)."""
     frames: List[Frame] = []
     own: Optional[Sequence[float]] = None
-    for iv in snapshot_intervals(watch, settings):
+    for iv in snapshot_intervals(watch, settings, extra):
         sleep(REQUEST_GAP_S)
         try:
             closes = fetch(replace(watch, interval=iv), settings.use_closed_candle)
@@ -2090,6 +2265,8 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
         active_keys |= {level_state_key(w, settings) for w in settings.watches}
     if settings.divergence_enabled:
         active_keys |= {divergence_state_key(w) for w in settings.watches}
+    if settings.v1_scalping_push:
+        active_keys |= {v1_scalping_state_key(w, settings) for w in settings.watches}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     return RunPlan(settings, state, meta, top_failed)
 
@@ -2097,7 +2274,7 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
 def run_once(plan: RunPlan, notifier: Optional[Notifier], fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
              sleep: Callable[[float], None] = time.sleep, no_daily: bool = False,
              state_path: Optional[Path] = None, save: bool = True) -> int:
-    """One full run: the range / level / divergence pushes, the due trend list and Fear & Greed pushes, then the state is
+    """One full run: the range / level / divergence / strategy pushes, the due trend list and Fear & Greed pushes, then the state is
     saved. `fetch` can be a cache the caller filled in parallel (the website does), so this does no network work of its own
     then. Returns the number of failures (0 = all fine). `notifier` None sends nothing; `save` False leaves state.json
     alone (a dry run)."""

@@ -71,6 +71,8 @@ def fake_fetch(series=None, fail=()):
         if watch.symbol in fail:
             raise ra.FetchError("down")
         if isinstance(series, dict):
+            if watch.interval not in series:
+                raise ra.FetchError("no such series")
             return series[watch.interval]
         return series or RISING
     return fetch
@@ -601,7 +603,7 @@ class EngineAlertTests(TempCase):
     def test_every_candle_is_read_once_for_the_table_and_the_alerts_together(self):
         self.engine().run_cycle()
         self.assertEqual(len(self.calls), len(set(self.calls)), "a candle series was fetched twice in one cycle")
-        self.assertEqual(len(self.calls), 40 * 3)                # 30m, 1h, 4h per coin, nothing more
+        self.assertEqual(len(self.calls), 40 * 4)                # 30m, 1h, 4h and 1d (V1 Scalping reads it) per coin, nothing more
 
     def test_the_cycle_saves_the_state_the_alert_run_uses(self):
         self.engine().run_cycle()
@@ -638,7 +640,7 @@ class EngineAlertTests(TempCase):
         engine = self.engine(fetch=fetch)
         with self.assertLogs("rsi_alert", "WARNING"):
             engine.run_cycle()
-        self.assertEqual(sum(1 for c in self.calls if c[0] == "C03USDT"), 3)    # tried once per timeframe, never again
+        self.assertEqual(sum(1 for c in self.calls if c[0] == "C03USDT"), 4)    # tried once per timeframe, never again
         self.assertEqual(self.store.view()["failed"], 1)
         self.assertNotIn("C03USDT", self.range_push())
         self.assertIn("C03USDT", [r["symbol"] for r in self.store.view()["rows"]] + ["C03USDT"])
@@ -764,14 +766,14 @@ class SpeedTests(TempCase):
         self.assertEqual(len(store.view()["rows"]), 40)
         self.assertGreaterEqual(peak[0], 4)   # genuinely parallel (a sequential loop would deadlock the barrier)
         self.assertLessEqual(peak[0], 8)
-        self.assertEqual(calls[0], 40 * 3)    # 30m, 1h, 4h per coin: nothing more, nothing less
+        self.assertEqual(calls[0], 40 * 4)    # 30m, 1h, 4h and 1d per coin: nothing more, nothing less
 
     def test_every_request_goes_through_the_gate_with_its_weight(self):
         store, refresher = self.refresher(fake_fetch(), workers=4)
         waits = []
         refresher.gate.wait = lambda weight=2: waits.append(weight)
         refresher.run_cycle()
-        self.assertEqual(sorted(waits), [2] * 120 + [160] * 4)   # 40 coins x 3 klines (2 each) + 4 ticker calls (4 x 40)
+        self.assertEqual(sorted(waits), [2] * 160 + [160] * 4)   # 40 coins x 4 klines (2 each) + 4 ticker calls (4 x 40)
 
     def test_the_gate_keeps_any_rolling_minute_inside_the_budget(self):
         now = [0.0]
@@ -1040,7 +1042,7 @@ class PayloadTests(TempCase):
             ra.level_state_key(watch, settings): {"inside": True, "alerts": 1},
             ra.divergence_state_key(watch): {"inside": False, "alerts": 3}}))
         payload = dashboard_payload(store, state, settings, None, 20.0)
-        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "divergence": 0})
+        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "divergence": 0, "v1Scalping": 0})
         meta = payload["meta"]
         self.assertEqual((meta["now"], meta["paused"], meta["levelAlert"], meta["alertLimit"]), (20.0, False, True, 3))
         self.assertEqual(meta["engineLastRun"], 1798020000.0)  # 2026-12-23 10:00 UTC
@@ -1139,7 +1141,9 @@ class SettingsTests(TempCase):
                 "leading_rsi.interval": "leading_rsi_interval", "divergence.max_age": "divergence_max_age",
                 "trend.interval": "trend_interval", "trend.ema": "trend_ema", "fear_greed.every_days": "fear_greed_every_days",
                 "top_coins.enabled": "top_coins_enabled", "top_coins.total": "top_coins_total",
-                "web.refresh_minutes": "web_refresh_minutes"}
+                "web.refresh_minutes": "web_refresh_minutes", "alerts.strategies": "strategies_enabled",
+                "alerts.v1_scalping": "v1_scalping_enabled", "v1_scalping.rsi_low": "v1_scalping_rsi_low",
+                "v1_scalping.rsi_high": "v1_scalping_rsi_high"}
         explicit = {"alerts.range", "rsi.interval", "rsi.period", "rsi_range.rsi_low", "rsi_range.rsi_high",
                     "leading_rsi.interval", "trend.interval", "trend.ema"}  # set in MINIMAL_CONFIG
         for key, name in attr.items():
@@ -1169,6 +1173,238 @@ class SettingsTests(TempCase):
         self.assertTrue({f.kind for f in FIELDS.values()} <= kinds)
 
 
+# --------------------------------------------------------------------------- strategies: V1 Scalping
+
+V1_OK = {"1h": walk(127), "30m": RISING, "1d": RISING, "4h": walk(127)}   # 1h RSI 52.8 in an uptrend, 30m RSI 58.7, 1d up
+STRATEGY_ON = {"alerts": {"range": False, "level": False, "strategies": True, "v1_scalping": True, "notify": {"bark": True}}}
+
+
+def strategy_config(**alerts):
+    text = MINIMAL_CONFIG
+    if alerts:
+        merged = {"range": False, "level": False, "notify": {"bark": True}, **alerts}
+        text = text.replace('"alerts": {"range": true, "level": false, "notify": {"bark": true}}',
+                            '"alerts": ' + json.dumps(merged))
+    return text
+
+
+class StrategyRowTests(TempCase):
+    def row(self, series=V1_OK, **kw):
+        settings = kw.pop("settings", None) or settings_for(self.tmp)
+        return compute_row(settings.watches[0], settings, "coin", fake_fetch(series), lambda s: None, {}, 1.0)
+
+    def test_a_coin_following_every_rule_is_ok_with_its_numbers_and_7_day_gain(self):
+        v1 = self.row()["strategies"]["v1_scalping"]
+        self.assertEqual((v1["ok"], v1["reason"]), (True, None))
+        self.assertAlmostEqual(v1["rsi1h"], ra.wilder_rsi(V1_OK["1h"], 14))
+        self.assertAlmostEqual(v1["rsi30m"], ra.wilder_rsi(RISING, 14))
+        self.assertEqual((v1["trend1h"], v1["trend1d"]), ("up", "up"))
+        self.assertAlmostEqual(v1["gain7d"], ra.change_pct(V1_OK["1h"], "1h", 7))
+        json.dumps(v1)
+
+    def test_the_page_judges_it_with_the_pushes_off_too(self):
+        settings = settings_for(self.tmp)
+        self.assertFalse(settings.v1_scalping_push)
+        self.assertTrue(self.row(settings=settings)["strategies"]["v1_scalping"]["ok"])
+
+    def test_each_failed_rule_says_why(self):
+        cases = [  # (the start of the reason, the series that breaks one rule)
+            ("1h RSI", dict(V1_OK, **{"1h": RISING})),                              # RSI 58.7, outside 50-55
+            ("1h trend down", dict(V1_OK, **{"1h": walk(450)})),                    # RSI 51.1 but below its EMA
+            ("30m RSI", dict(V1_OK, **{"30m": FALLING})),                           # not above the 1h RSI
+            ("1d trend down", dict(V1_OK, **{"1d": FALLING})),
+            ("1d trend unknown", {k: v for k, v in V1_OK.items() if k != "1d"}),    # the 1d candles could not be read
+            ("30m RSI unknown", {k: v for k, v in V1_OK.items() if k != "30m"}),
+        ]
+        for start, series in cases:
+            v1 = self.row(series)["strategies"]["v1_scalping"]
+            self.assertFalse(v1["ok"], start)
+            self.assertTrue(v1["reason"].startswith(start), (start, v1["reason"]))
+
+    def test_the_7_day_gain_is_shown_but_does_not_decide(self):
+        losing = dict(V1_OK, **{"1h": walk(154)})   # RSI 53.2, uptrend, 7-day change -5.9 %
+        v1 = self.row(losing)["strategies"]["v1_scalping"]
+        self.assertTrue(v1["ok"])
+        self.assertLess(v1["gain7d"], 0)
+
+    def test_the_coin_card_still_shows_only_the_usual_timeframes(self):
+        self.assertEqual([f["interval"] for f in self.row()["frames"]], ["30m", "1h", "4h"])   # 1d was read, not shown
+
+    def test_a_coin_with_another_timeframe_is_judged_on_1h_30m_and_1d(self):
+        settings = settings_for(self.tmp)
+        w4 = ra.Watch(symbol="BTCUSDT", market="spot", interval="4h", low=20.0, high=80.0, period=14)
+        series = dict(V1_OK, **{"4h": walk(9)})
+        row = compute_row(w4, settings, "coin", fake_fetch(series), lambda s: None, {}, 1.0)
+        v1 = row["strategies"]["v1_scalping"]
+        self.assertTrue(v1["ok"])
+        self.assertAlmostEqual(v1["rsi1h"], ra.wilder_rsi(V1_OK["1h"], 14))
+        self.assertAlmostEqual(row["rsi"], ra.wilder_rsi(walk(9), 14))   # the card's RSI is still the coin's own
+
+
+class StrategyPayloadTests(TempCase):
+    def payload(self, text=MINIMAL_CONFIG, series=None, state=None):
+        settings = settings_for(self.tmp, text)
+        store = DashboardStore()
+        for symbol, one in (series or {"BTCUSDT": V1_OK, "ETHUSDT": V1_OK}).items():
+            watch = next(w for w in settings.watches if w.symbol == symbol)
+            store.put(compute_row(watch, settings, "coin", fake_fetch(one), lambda s: None, {}, 10.0))
+        if state:
+            (self.tmp / "state.json").write_text(json.dumps(state))
+        return settings, dashboard_payload(store, StateReader(self.tmp / "state.json"), settings, None, 20.0)
+
+    def test_the_page_lists_v1_scalping_with_its_rules_and_the_coins_that_follow_them(self):
+        _, payload = self.payload(series={"BTCUSDT": V1_OK, "ETHUSDT": dict(V1_OK, **{"1d": FALLING})})
+        (v1,) = payload["strategies"]
+        self.assertEqual((v1["id"], v1["name"]), ("v1_scalping", "V1 Scalping"))
+        self.assertEqual(v1["rules"], ["1h trend is up (price above EMA 20)", "1d trend is up (price above EMA 20)",
+                                       "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI"])
+        self.assertEqual([c["symbol"] for c in v1["coins"]], ["BTCUSDT"])      # ETH fails the 1d rule
+        coin = v1["coins"][0]
+        self.assertEqual((coin["trend1h"], coin["trend1d"], coin["pushes"]), ("up", "up", 0))
+        self.assertIsNotNone(coin["gain7d"])
+        self.assertEqual((v1["push"], v1["limit"]), ({"strategies": False, "strategy": False, "on": False}, 3))
+        json.dumps(payload)
+
+    def test_biggest_7_day_gain_first(self):
+        series = {"BTCUSDT": dict(V1_OK, **{"1h": walk(154)}), "ETHUSDT": dict(V1_OK, **{"1h": walk(127)})}  # -5.9 % and +12.2 %
+        _, payload = self.payload(series=series)
+        self.assertEqual([c["symbol"] for c in payload["strategies"][0]["coins"]], ["ETHUSDT", "BTCUSDT"])
+
+    def test_it_follows_the_settings_the_band_the_ema_and_the_switches(self):
+        text = strategy_config(strategies=True, v1_scalping=True).replace('"ema": 20', '"ema": 9').replace(
+            '"rsi_range": {', '"v1_scalping": {"rsi_low": 51, "rsi_high": 54},\n  "rsi_range": {')
+        _, payload = self.payload(text)
+        v1 = payload["strategies"][0]
+        self.assertIn("1h RSI is between 51 and 54", v1["rules"])
+        self.assertIn("1h trend is up (price above EMA 9)", v1["rules"])
+        self.assertEqual(v1["push"], {"strategies": True, "strategy": True, "on": True})
+
+    def test_the_sub_switch_alone_does_not_turn_the_push_on(self):
+        _, payload = self.payload(strategy_config(v1_scalping=True))
+        self.assertEqual(payload["strategies"][0]["push"], {"strategies": False, "strategy": True, "on": False})
+
+    def test_pushes_sent_come_from_state_json(self):
+        settings = settings_for(self.tmp, strategy_config(strategies=True, v1_scalping=True))
+        key = ra.v1_scalping_state_key(settings.watches[0], settings)
+        _, payload = self.payload(strategy_config(strategies=True, v1_scalping=True),
+                                  state={key: {"inside": True, "alerts": 2}})
+        coins = {c["symbol"]: c for c in payload["strategies"][0]["coins"]}
+        self.assertEqual((coins["BTCUSDT"]["pushes"], coins["ETHUSDT"]["pushes"]), (2, 0))
+        self.assertEqual(payload["rows"][0]["alerts"]["v1Scalping"], 2)
+
+    def test_no_coin_follows_it_gives_an_empty_list_not_an_error(self):
+        _, payload = self.payload(series={"BTCUSDT": dict(V1_OK, **{"30m": FALLING}), "ETHUSDT": dict(V1_OK, **{"1d": FALLING})})
+        self.assertEqual(payload["strategies"][0]["coins"], [])
+
+    def test_a_broken_config_gives_no_strategies(self):
+        payload = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), None, "bad config", 1.0)
+        self.assertEqual(payload["strategies"], [])
+
+
+class EngineStrategyTests(TempCase):
+    """The page and the phone name the same coins, from one reading."""
+
+    SERIES = {
+        "AAAUSDT": V1_OK,                                         # every rule: +12.2 % in 7 days
+        "BBBUSDT": dict(V1_OK, **{"1h": walk(213), "4h": walk(213)}),   # every rule: RSI 53.9, +8.5 %
+        "CCCUSDT": dict(V1_OK, **{"1d": FALLING}),                # 1d trend down
+        "DDDUSDT": dict(V1_OK, **{"30m": FALLING}),               # 30m RSI behind
+        "EEEUSDT": dict(V1_OK, **{"1h": RISING, "4h": RISING}),   # 1h RSI 58.7: outside 50-55
+        "FFFUSDT": dict(V1_OK, **{"1h": walk(450), "4h": walk(450)}),  # RSI 51.1 but 1h trend down
+    }
+
+    def setUp(self):
+        super().setUp()
+        coins = ", ".join(f'"{c}"' for c in self.SERIES)
+        self.config.write_text(strategy_config(strategies=True, v1_scalping=True).replace(
+            '"coins": ["BTCUSDT", "ETHUSDT"]', f'"coins": [{coins}]'))
+        self.push, self.store = PushLog(), DashboardStore()
+        self.calls = []
+
+    def fetch(self, watch, closed_only):
+        self.calls.append((watch.symbol, watch.interval))
+        return self.SERIES[watch.symbol][watch.interval]
+
+    def cycle(self, **kw):
+        args = dict(fetch=self.fetch, fetch_fear_greed=fear_greed, sleep=lambda s: None, cache_path=None, request_gap_s=0.0,
+                    quota=QuotaGuard(read=lambda: 120), workers=3, run_alerts=True, make_notifier=lambda settings: self.push,
+                    state_path=self.tmp / "state.json", lock_path=self.tmp / "lock")
+        args.update(kw)
+        Engine(self.store, lambda: load_for_web(self.config, self.overlay), threading.Event(), threading.Event(), **args).run_cycle()
+        settings, _ = load_for_web(self.config, self.overlay)
+        return dashboard_payload(self.store, StateReader(self.tmp / "state.json"), settings, None, 50.0)
+
+    def pushes(self):
+        return [p for p in self.push.sent if p[2] == ra.BARK_GROUP_STRATEGY]
+
+    def test_the_phone_and_the_page_list_the_same_coins_with_the_same_numbers(self):
+        payload = self.cycle()
+        page = {c["symbol"]: c for c in payload["strategies"][0]["coins"]}
+        self.assertEqual(sorted(page), ["AAAUSDT", "BBBUSDT"])
+        (title, text, _), = self.pushes()
+        self.assertIn("2 coins", title)
+        for symbol in self.SERIES:
+            self.assertEqual(symbol in text, symbol in page, symbol)
+        for symbol, coin in page.items():
+            self.assertIn(f"RSI {coin['rsi1h']:.2f} \u2502 30m {coin['rsi30m']:.2f}", text)
+            self.assertIn(f"7d {coin['gain7d']:+.1f}%", text)
+        rows = {r["symbol"]: r["strategies"]["v1_scalping"]["ok"] for r in payload["rows"]}
+        self.assertEqual({s for s, ok in rows.items() if ok}, set(page))
+
+    def test_every_candle_is_read_once_and_no_extra_timeframes_are_needed(self):
+        self.cycle()
+        self.assertEqual(len(self.calls), len(set(self.calls)))
+        self.assertEqual({i for _, i in self.calls}, {"30m", "1h", "4h", "1d"})
+
+    def test_pushes_are_counted_per_coin_and_stop_at_the_limit(self):
+        for expected in (1, 2, 3, 3):
+            payload = self.cycle()
+            self.assertEqual(len(self.pushes()), expected)
+        coins = payload["strategies"][0]["coins"]
+        self.assertEqual([c["pushes"] for c in coins], [3, 3])
+
+    def test_pushes_off_still_fills_the_page_and_sends_nothing(self):
+        self.config.write_text(self.config.read_text().replace('"strategies": true', '"strategies": false'))
+        payload = self.cycle()
+        self.assertEqual(self.pushes(), [])
+        self.assertEqual(len(payload["strategies"][0]["coins"]), 2)
+        self.assertFalse(payload["strategies"][0]["push"]["on"])
+
+    def test_paused_lists_the_coins_but_sends_nothing(self):
+        self.overlay.write_text(json.dumps({"alerts": {"paused": True}}))
+        payload = self.cycle()
+        self.assertEqual(self.pushes(), [])
+        self.assertEqual(len(payload["strategies"][0]["coins"]), 2)
+
+
+class StrategySettingsTests(TempCase):
+    def test_the_sub_switch_is_a_child_of_the_strategy_switch(self):
+        self.assertEqual(FIELDS["alerts.v1_scalping"].parent, "alerts.strategies")
+        self.assertIsNone(FIELDS["alerts.strategies"].parent)
+        data = describe_settings(self.config, self.overlay)
+        fields = {f["key"]: f for g in data["groups"] for f in g["fields"]}
+        self.assertEqual(fields["alerts.v1_scalping"]["parent"], "alerts.strategies")
+        self.assertNotIn("parent", fields["alerts.strategies"])
+        self.assertEqual((fields["v1_scalping.rsi_low"]["value"], fields["v1_scalping.rsi_high"]["value"]), (50, 55))
+
+    def test_every_parent_is_a_bool_field_in_the_same_group(self):
+        for _, fields in FIELD_GROUPS:
+            keys = {f.key: f for f in fields}
+            for f in fields:
+                if f.parent:
+                    self.assertIn(f.parent, keys)
+                    self.assertEqual((f.kind, keys[f.parent].kind), ("bool", "bool"))
+
+    def test_saving_the_switches_and_the_band_works_and_a_bad_band_is_refused(self):
+        apply_changes({"alerts.strategies": True, "alerts.v1_scalping": True, "v1_scalping.rsi_low": 48,
+                       "v1_scalping.rsi_high": 56}, [], self.config, self.overlay)
+        s = ra.load_settings(self.config, self.overlay)
+        self.assertEqual((s.v1_scalping_push, s.v1_scalping_rsi_low, s.v1_scalping_rsi_high), (True, 48.0, 56.0))
+        with self.assertRaisesRegex(ra.ConfigError, "v1_scalping.rsi_low must be below v1_scalping.rsi_high"):
+            apply_changes({"v1_scalping.rsi_low": 60}, [], self.config, self.overlay)
+        self.assertEqual(ra.load_settings(self.config, self.overlay).v1_scalping_rsi_low, 48.0)  # nothing was written
+
+
 class StaticTests(TempCase):
     def test_only_known_files_inside_the_folder(self):
         static = self.tmp / "static"
@@ -1190,8 +1426,8 @@ class StaticTests(TempCase):
         self.assertNotIn("<style", index)
         self.assertEqual(index.count("<script"), 1)
         self.assertIn('<script type="module" src="/js/main.js">', index)
-        for url in ("/", "/style.css", "/coins.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js",
-                    "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js",
+        for url in ("/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js",
+                    "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js", "/js/views/strategies.js",
                     "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
                     "/js/views/password-card.js"):
             self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)

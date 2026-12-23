@@ -1,0 +1,31 @@
+/* The Strategies page: one card per strategy, its rules, and the coins that follow every rule (a buy signal).
+   Colour roles: green / red = price direction only (trend arrows, 7-day gain); the teal accent marks a ready coin. */
+
+.strat { padding: 16px 18px 18px; }
+.strat-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px 16px; }
+.strat-head h2 { margin: 0; font-size: 20px; }
+.s-count { margin: 2px 0 0; font-size: 13px; }
+.push-state {
+  font-size: 12.5px; font-weight: 700; padding: 5px 12px; border-radius: 999px; text-decoration: none;
+  background: var(--surface-2); color: var(--muted); border: 1px solid var(--line);
+}
+.push-state.on { background: var(--good-bg); color: var(--text); border-color: var(--accent); }
+.push-state:hover { border-color: var(--muted); }
+
+.rules { list-style: none; margin: 14px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.rules li { background: var(--surface-2); border-radius: 999px; padding: 5px 13px; font-size: 13px; font-weight: 600; }
+
+.strat-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: stretch; }
+.scard {
+  background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; padding: 12px 14px 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.scard .cc-name { font-size: 18px; }
+.buy-badge {
+  align-self: flex-start; font-size: 12px; font-weight: 800; letter-spacing: .03em; padding: 4px 10px; border-radius: 8px;
+  background: var(--accent); color: var(--accent-text);
+}
+.s-cells { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.s-cell { display: flex; flex-direction: column; gap: 1px; }
+.s-cell b { font-size: 15px; }
+.s-pushes { margin: 0; font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 8px; }

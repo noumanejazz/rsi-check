@@ -30,6 +30,11 @@
     "divergence": true,        // bullish divergence push (settings in divergence)
     "daily_trend_list": true,  // list of uptrend coins at trend.daily_list_times
     "fear_greed": true,        // crypto Fear & Greed Index push (settings in fear_greed)
+    // Strategy pushes: one push listing the coins that follow a strategy. "strategies" is the master switch, the
+    // switch under it picks the strategy and only counts while "strategies" is on. The website's Strategies page
+    // lists the coins either way.
+    "strategies": false,
+    "v1_scalping": false,      // V1 Scalping (settings in v1_scalping)
     // Channels. Bark is the only one that works reliably in Pakistan.
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false },
     // true = mute everything: coins are still checked (and shown on the website) but no push is sent,
@@ -76,6 +81,16 @@
   // "RSI Divergence Indicator" rules). Arrives 5 candles after the low.
   "divergence": {
     "max_age": 1               // candles it keeps alerting after it is confirmed
+  },
+
+  // ─── V1 Scalping (strategy) ─────────────────────────────────────────────
+  // A BUY signal when ALL of these hold: the 1h trend is up AND the 1d trend is up (price above the EMA of
+  // trend.ema, the same length for both) AND the 1h RSI is between rsi_low and rsi_high (both included)
+  // AND the 30m RSI is above the 1h RSI. The 7-day gain is shown next to a signal but is not a rule.
+  // Always read on 30m / 1h / 1d, whatever the coin's own timeframe is.
+  "v1_scalping": {
+    "rsi_low": 50,
+    "rsi_high": 55
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────

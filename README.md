@@ -13,6 +13,8 @@ per coin (plus an optional market-wide Fear & Greed push):
    10 % in 7 days. Coins that miss any of these are skipped.
 3. **Bullish divergence** (optional): a third push for coins where price made a lower low but RSI made a higher
    low, a sign the selling is weakening (a possible buy, not a guarantee). Any trend; each coin shows 📈 / 📉.
+   **Strategies** (optional): a push for the coins that follow a whole strategy. The first one is **V1 Scalping**
+   (below); the website's **Strategies** page lists those coins with or without the push.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
    choose, every day or every 2 to 7 days.
@@ -52,7 +54,7 @@ Alerts are sent as Time Sensitive. To get them during Focus/Do Not Disturb:
 Settings → Bark → Notifications → turn on **Time Sensitive Notifications**.
 
 Each kind of push has its own Bark group, so iOS stacks them separately and Bark's history can be filtered:
-`rsi-range`, `rsi-level`, `rsi-divergence`, `rsi-trend` (twice-daily list), `mac-battery`, `rsi-test`.
+`rsi-range`, `rsi-level`, `rsi-divergence`, `rsi-strategy`, `rsi-trend` (twice-daily list), `mac-battery`, `rsi-test`.
 
 ### What a coin looks like in a push
 
@@ -85,6 +87,7 @@ Short version:
 
   "alerts": {
     "range": true, "level": true, "divergence": true, "daily_trend_list": true, "fear_greed": true,
+    "strategies": false, "v1_scalping": false,
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false }
   },
   "rsi":        { "market": "spot", "interval": "1h", "period": 14 },
@@ -93,6 +96,7 @@ Short version:
   "rsi_level":  { "level": 55, "tolerance": 0.5, "min_gain_7d": 10 },
   "leading_rsi": { "interval": "30m" },
   "divergence": { "max_age": 5 },
+  "v1_scalping": { "rsi_low": 50, "rsi_high": 55 },
   "trend":      { "interval": "4h", "ema": 200, "daily_list_times": ["00:00", "12:00"] },
   "fear_greed": { "times": ["23:00"], "every_days": 1, "start_date": "2026-12-20" },
   "other":      { "alerts_per_entry": 3, "alert_once_per_entry": false, "use_closed_candle": false }
@@ -111,6 +115,7 @@ Short version:
 | `alerts.level` | `true`: the RSI level push (default `false`) |
 | `alerts.divergence` | `true`: the bullish divergence push (default `false`). Same rules as TradingView's built-in **RSI Divergence Indicator** with its default settings (pivot lookback 5 left / 5 right, swing lows 5-60 candles apart), on each coin's own `interval` and `period`. Add that indicator to your chart to see the same 🟢 Bull marks |
 | `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
+| `alerts.strategies` / `alerts.v1_scalping` | Strategy pushes (both default `false`). `strategies` is the master switch; `v1_scalping` (the sub-switch, shown on the website only while the master is on) picks the V1 Scalping push. The push is sent only when **both** are on. See [V1 Scalping](#v1-scalping-strategy) |
 | `alerts.fear_greed` | `true`: the Fear & Greed Index push at `fear_greed.times` (default `false`) |
 | `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 | **rsi** (shared by every alert) | |
@@ -129,6 +134,8 @@ Short version:
 | `leading_rsi.interval` | Timeframe of the second, faster RSI shown next to the main RSI in every push (`30m` default, any interval listed under `rsi.interval`). Same RSI length as the coin |
 | **divergence** | |
 | `divergence.max_age` | How many candles a divergence keeps alerting after it is confirmed, default `5` (5 hours on 1h). It drops off sooner if price trades below the divergence low |
+| **v1_scalping** | |
+| `v1_scalping.rsi_low` / `.rsi_high` | The 1h RSI band of the V1 Scalping strategy, both included. Default `50` / `55` (`rsi_low` must be below `rsi_high`) |
 | **trend** | |
 | `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
@@ -168,6 +175,35 @@ naming it (for example `trend.emma: unknown setting`). The old flat layout (`"in
   (the live one too) trades below the divergence low, because then that low was not the bottom.
 - Only closed candles form swing lows, whatever `other.use_closed_candle` says. The `RSI`, 💵, trend and 7d values are the current ones.
 - It uses the candles the range check already downloads, so it costs no extra Binance calls.
+
+### V1 Scalping (strategy)
+
+A coin is a **buy signal** when **all four** hold:
+
+1. the **1h trend is up** (price above the EMA of length `trend.ema`);
+2. the **1d trend is up** (the same EMA length);
+3. the **1h RSI is between 50 and 55** (`v1_scalping.rsi_low` / `rsi_high`, both included);
+4. the **30m RSI is above the 1h RSI** (any lead counts, it only has to be higher; equal does not).
+
+The **7-day gain** is shown next to the signal but is not a rule. It always reads the 30m, 1h and 1d candles
+whatever the coin's own timeframe is (the coin's RSI length is used), so on the website it costs one extra Binance
+call per coin when your Trend timeframe is not 1d.
+
+```
+✅ V1 Scalping · BUY SIGNAL · 1 coin
+📈 1h + 1d uptrend
+🎯 1h RSI 50-55 · 30m above 1h
+
+📈 SOLUSDT  ✅ BUY
+     RSI 52.30 │ 30m 54.10   💵 $120.50
+     1h 📈 │ 1d 📈 │ 7d +12.3%
+```
+
+- **Website:** the **Strategies** tab lists every coin that follows V1 Scalping, with a **READY · BUY SIGNAL** badge, its
+  1h and 30m RSI, both trends and the 7-day gain, biggest gain first, whether or not the phone push is on.
+- **Phone push:** turn on **Strategy pushes** in Settings; the **V1 Scalping** switch appears under it. One combined
+  push per check, in its own Bark group, with the usual cap of `other.alerts_per_entry` pushes per coin while the
+  signal holds. **Pause** mutes it like the other pushes.
 
 ### coin_overrides
 

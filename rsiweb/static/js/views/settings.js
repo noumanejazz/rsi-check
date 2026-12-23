@@ -4,6 +4,19 @@ import { fieldRow } from './settings-fields.js';
 import { coinsCard } from './settings-coins.js';
 import { passwordCard } from './password-card.js';
 
+// A field with a `parent` (a sub-switch) is indented under that switch and shown only while the switch is on, as it
+// stands on the page right now, saved or not. The click listener catches "Use config.json", which sets the switch in code.
+function nest(rows, fields, i) {
+  const at = fields.findIndex((f) => f.key === fields[i].parent);
+  const box = at < 0 ? null : rows[at].querySelector('input[type=checkbox]');
+  rows[i].classList.add('sub');
+  if (!box) return;
+  const sync = () => { rows[i].hidden = !box.checked; };
+  rows[at].addEventListener('change', sync);
+  rows[at].addEventListener('click', sync);
+  sync();
+}
+
 export const settingsView = {
   id: 'settings',
   label: 'Settings',
@@ -37,7 +50,9 @@ export const settingsView = {
       resets.clear();
       clear(body);
       data.groups.forEach((group, index) => {
-        body.append(h('section', { class: 'card' }, h('h2', null, group.title), group.fields.map((f) => fieldRow(f, page))));
+        const rows = group.fields.map((f) => fieldRow(f, page));
+        group.fields.forEach((f, i) => { if (f.parent) nest(rows, group.fields, i); });
+        body.append(h('section', { class: 'card' }, h('h2', null, group.title), rows));
         if (index === 0) body.append(coinsCard(data, page));
       });
       body.append(passwordCard());

@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 A personal RSI alert tool for **Binance spot** crypto. Every run (every 5 min on GitHub Actions; every
 `web.refresh_minutes`, 1 to 60 min, on the Mac) it computes RSI for a list of coins and pushes
-up to three iPhone notifications (via Bark):
+up to four iPhone notifications (via Bark):
 1. **RSI range**: one push listing every coin whose RSI is inside the configured range. Each coin carries a
    trend icon (📈 / 📉) from price vs EMA on a higher timeframe.
 2. **RSI level** (optional, `alerts.level`): one push listing every coin whose RSI is within
@@ -15,9 +15,18 @@ up to three iPhone notifications (via Bark):
 3. **Bullish divergence** (optional, `alerts.divergence`): one push listing every coin whose newest RSI swing
    low is higher than the previous one while the candle low is lower, like TradingView's built-in
    "RSI Divergence Indicator" with default settings. Any trend (icon shown).
+4. **V1 Scalping strategy** (optional, `alerts.strategies` + `alerts.v1_scalping`): one push listing every coin that
+   follows all four V1 rules (below).
 
 It also pushes a list of coins in an uptrend, each with its current RSI, twice a day (00:00 and 12:00
 Pakistan time): by cron on GitHub Actions, by `trend.daily_list_times` on the macOS launchd deployment.
+
+Optional **strategy pushes** (`alerts.strategies` master switch + `alerts.v1_scalping` sub-switch; both must be on): one push
+listing every coin that follows **V1 Scalping**: 1h trend up AND 1d trend up (price above the EMA of `trend.ema`, the same
+length for both, owner's choice) AND 1h RSI inside `v1_scalping.rsi_low..rsi_high` (50..55, inclusive) AND 30m RSI strictly
+above the 1h RSI. The 7-day gain is shown, never a rule (owner's choice). The rule is always read on 30m / 1h / 1d, whatever
+the coin's own timeframe. The website's **Strategies** page lists the same coins (READY · BUY SIGNAL badge, RSIs, trends, 7d gain)
+with the push on or off. A strategy list (`strategies_payload()`) means a V2 is one more rule function + entry.
 
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
 (`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
@@ -137,7 +146,8 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   `.engine.lock` (`engine_lock()`, held for one run), so nothing else ever writes it or pushes at the same moment.
 - **One run, `rsiweb/engine.py` `Engine`** (a thread; every `web.refresh_minutes`): `ra.prepare_run()` (settings, top coins,
   pruned state) -> parallel read of every coin's candles for `snapshot_intervals()` (own, leading, trend) into one
-  `CandleCache` (a failed read is cached too, never retried) -> each coin's table row from that cache -> `ra.run_once()` (the
+  `CandleCache` (a failed read is cached too, never retried; the strategies add 30m / 1h / 1d to every coin's reads, so 4 klines
+  calls per coin with a 4h Trend timeframe, 3 with the owner's 1d one) -> each coin's table row from that cache -> `ra.run_once()` (the
   SAME function the CLI `main()` uses: `run_check`, trend list, Fear & Greed, pause handling, `save_state`) reading only the
   cache (`sleep` is a no-op) -> publish. A run cut short by a rate limit or the quota guard sends no alerts and leaves
   the saved state alone. If notifications are not ready (no Bark key) the alerts are skipped, the page still updates and shows
@@ -155,7 +165,7 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
 - **Binance quota (keep it safe):** limit 6000 weight/minute/IP, klines = 2 (both read from Binance, not assumed). A
-  pass = 1200 weight, peak measured 21 to 22 %. `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
+  pass = 1200 weight (1600 with the strategies' 4th timeframe, about 27 %), peak measured 21 to 22 % before them. `quota.py` `QuotaGuard` reads `X-MBX-USED-WEIGHT-1M` with a weight-1
   `/api/v3/ping`: before a pass and every `QUOTA_CHECK_EVERY` coins, SLOW at 40 % pauses all workers 15 s, STOP at 60 % ends the
   pass and waits 60 s. The first `HTTP 429` / `418` from a fetch pauses every worker (`RateGate.cool_down`, 60 s / 300 s) and
   ends the pass. Do not raise `REFRESH_WORKERS` / `REFRESH_WEIGHT_BUDGET` or lower `REFRESH_REQUEST_GAP_S` without
@@ -225,8 +235,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (173 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (104 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (203 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (129 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -280,7 +290,7 @@ Top to bottom:
    `send()` succeeds if at least one channel delivers. Bark (`/push`, JSON, `level` from `send(level=...)`:
    `timeSensitive` by default, `critical` plus `volume: 5` for the battery alert only; `group` from
    `send(group=...)`, one `BARK_GROUP_*` per push type: `rsi-range`, `rsi-level`, `rsi-divergence`,
-   `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-web`, `rsi-test`; iOS stacks notifications per group),
+   `rsi-strategy`, `rsi-trend`, `fear-greed`, `mac-battery`, `rsi-snapshot`, `rsi-web`, `rsi-test`; iOS stacks notifications per group),
    ntfy, Telegram, macOS (`osascript` with text passed as argv, never interpolated). Secrets are
    redacted from errors via `_redact()`. Long bodies are split by `_chunk_lines()`; for Bark by `_chunk_blocks()`
    (only between blank-line separated blocks, so a coin never straddles two pushes) with ` (i/n)` added to the title.
@@ -299,7 +309,12 @@ Top to bottom:
    one), then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `🟢 SYM - $price`,
    `30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉`, `1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%` (`_fmt_change`: no decimals from 10 %).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
-   `inside: false`), then the level push, then the divergence push
+   `inside: false`), then the level push, then the divergence push, then the V1 Scalping push
+   (V1: `v1_scalping_check()` takes lazy fetchers and returns None or why not, cheapest rule first: 1h RSI band, 1h trend, 30m RSI above,
+   1d trend; the website calls the same function through `v1_scalping_read(settings, frames)`; `run_check`'s `candles_on()` reads each interval
+   once per coin and derives RSI and trend from it; `V1_INTERVALS` = 30m / 1h / 1d; `snapshot_intervals()` / `snapshot_frames()` take `extra=` so only
+   the website reads them, never the iPhone snapshot; state key `strategy:v1_scalping:<watch.key>:<low>-<high>`, pruned unless the push is on; message
+   `build_v1_scalping_message()`, Bark group `rsi-strategy`; `get_trend()` / `fetch_trend()` take an optional `interval`)
    (state key `div:<watch.key>`; per-coin failures are isolated; on a
    failed notify, alerted coins are not marked so the next run retries; the 4h trend and the leading RSI are each
    fetched at most once per coin per run and only for coins that need them (an alerted coin, or one at the level);
@@ -335,10 +350,10 @@ One concern per module; `rsi_alert.py` is only imported (`import rsi_alert as ra
 | `config.py` | Paths and every tunable limit (no side effects) |
 | `auth.py` | Password hash / verify, `.env` writer, `Auth` (sessions, login slowdown), session cookie |
 | `state.py` | `StateReader`: read-only, mtime-cached `state.json`, `last_check()` |
-| `dashboard.py` | `compute_row()` (one coin), `DashboardStore`, `RateGate`, `dashboard_payload()`, cache file |
+| `dashboard.py` | `compute_row()` (one coin, incl. `strategies.v1_scalping` from the alert's own rule), `DashboardStore`, `RateGate`, `dashboard_payload()` (+ `strategies_payload()`: each strategy's rules, push state and the coins that follow it, biggest 7d gain first), cache file |
 | `engine.py` | `Engine` thread (the one run for alerts AND table), `CandleCache`, `RecordingNotifier` |
 | `servermode.py` | `ServerMode`: runs `server-mode.sh ... --no-password`, parses `status --porcelain` |
-| `settings.py` | `FIELD_GROUPS` (what the page may change), `describe_settings()`, `apply_changes()`, `load_for_web()` |
+| `settings.py` | `FIELD_GROUPS` (what the page may change; a `Field(parent=...)` sub-switch is shown only while its parent switch is on), `describe_settings()`, `apply_changes()`, `load_for_web()` |
 | `app.py` | `App`: the services the handlers share (auth, store, state reader, wake event, paths, clock) |
 | `server.py` | `Request` / `Response` / `HttpError` / `Router`, the `BaseHTTPRequestHandler` glue (CSRF, login check, static files) |
 | `api.py` | The `/api/*` endpoints, `build_router()` is the route table |
@@ -352,7 +367,7 @@ Front-end (`static/js/`, plain ES modules, no build step): `main.js` (shell, tab
 `coin-card.js` (`compactCard()` = the default small card: name, price, the RSI and trend on the coin's own chart timeframe, whole card filled with its alert colour: purple divergence over orange at the level over blue in range, the title / screen-reader text lists all; only its expand icon opens `detailCard()` = the full card (RSI gauge, 30m/1h/4h trend, price changes, flags) in a dialog that `coins.js` keeps current on every refresh; the name is a button that copies the pair, e.g. `BTCUSDT`, `copyText()` in `dom.js`) + `coins-legend.js` ("How to read these cards": a small (i) button next to the coin count opens it in a native `<dialog>`; no always-visible legend) + `rsi-zones.js` (the RSI heatmap bar: 7 zones, lower-inclusive,
 decided on the coin's own RSI rounded to the 2 decimals the card shows; chips are built once so keyboard focus stays; their counts follow the active tile and
 search, so a chip's number is what it shows; `zoneOf()` is the one place that maps an RSI to a zone), `views/settings.js` + `settings-fields.js` +
-`settings-coins.js`. Styles: `style.css` (tokens, shell, settings) and `coins.css` (the Coins page).
+`settings-coins.js`, `views/strategies.js` (the Strategies page: one card per strategy from `data.strategies`, its rules, a phone-push on/off pill linking to Settings, and a card per ready coin with the READY · BUY SIGNAL badge, 1h / 30m RSI, 1h / 1d trend, 7d gain). Styles: `style.css` (tokens, shell, settings), `coins.css` (the Coins page) and `strategies.css` (the Strategies page).
 **Colour roles (keep them):** green / red mean price direction only (trend arrows, price change); blue = RSI inside the alert
 range, orange = at the RSI level, purple = bullish divergence. Every colour is repeated by an arrow or a word, never alone. The RSI zone chips
 use one teal ramp (`--z0`..`--z6`, faint = low RSI, strong = high RSI), owner's choice over green / red zones, so those two stay price direction only.
@@ -396,6 +411,8 @@ commented in `config.json`.
 | `trend.interval` / `.ema` | `trend_interval` / `trend_ema` | price above EMA = uptrend; `trend_ema` on the coin's own candles also gives the push's 1h trend |
 | `trend.daily_list_times` | `daily_trend_times` | list of 24h `HH:MM`, local time, default `["00:00", "12:00"]`; launchd deployment only; the old single `daily_trend_time` string is still accepted |
 | `alerts.fear_greed` | `fear_greed_alert` (default false) | Fear & Greed push on/off |
+| `alerts.strategies` / `alerts.v1_scalping` | `strategies_alert` / `v1_scalping_alert` (default false) | master switch / V1 Scalping sub-switch; `Settings.v1_scalping_push` needs both; the website shows the sub-switch (`Field.parent`) only while the master is on |
+| `v1_scalping.rsi_low` / `.rsi_high` | `v1_scalping_rsi_low` / `v1_scalping_rsi_high` (0..100, low < high, default 50 / 55) | the 1h RSI band, inclusive |
 | `alerts.paused` | `notifications_paused` (default false) | mute every scheduled push; set by the website's switch (see Pause) |
 | `web.port` / `web.refresh_minutes` | `web_port` (1024..65535, default 8765) / `web_refresh_minutes` (1..60, default 5) | the website's loopback port and how often it recomputes its table; `web.port` is not editable on the website |
 | `fear_greed.times` / `.every_days` / `.start_date` | `fear_greed_times` (default `["23:00"]`, PKT) / `fear_greed_every_days` (1..7, default 1) / `fear_greed_start_date` (`YYYY-MM-DD`, default 2026-01-01) | send days = start_date + k * every_days |

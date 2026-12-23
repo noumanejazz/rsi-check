@@ -25,6 +25,7 @@ class Field:
     default: Any        # what the page shows when neither file sets it (rsi_alert's own default)
     low: Optional[float] = None
     high: Optional[float] = None
+    parent: Optional[str] = None  # a bool field the page shows only while this other bool field is on
 
 
 INTERVAL_CHOICES = tuple(sorted(ra.VALID_INTERVALS, key=ra.INTERVAL_ORDER.index))
@@ -43,6 +44,17 @@ FIELD_GROUPS: Tuple[Tuple[str, Tuple[Field, ...]], ...] = (
         Field("other.alerts_per_entry", "int", "Pushes per coin",
               "While a coin stays in a condition. 0 = every run.", 3, 0, ra.MAX_ALERTS_PER_ENTRY),
         Field("other.alert_once_per_entry", "bool", "Only one push per coin", "Overrides the number above.", False),
+    )),
+    ("Strategy notifications", (
+        Field("alerts.strategies", "bool", "Strategy pushes",
+              "A push when a coin follows one of the strategies. Turn it on to choose which ones.", False),
+        Field("alerts.v1_scalping", "bool", "V1 Scalping",
+              "1h and 1d uptrend (the Trend EMA length), 1h RSI inside the range below, 30m RSI above the 1h RSI.",
+              False, parent="alerts.strategies"),
+    )),
+    ("V1 Scalping", (
+        Field("v1_scalping.rsi_low", "float", "1h RSI from", "Inclusive. Shown on the Strategies page even with pushes off.", 50, 0, 100),
+        Field("v1_scalping.rsi_high", "float", "1h RSI to", "Inclusive.", 55, 0, 100),
     )),
     ("RSI", (
         Field("rsi.interval", "choice", "Chart timeframe", "For every coin without its own override.", "1h"),
@@ -134,6 +146,8 @@ def describe_settings(config_path: Path = config.CONFIG_PATH, overlay_path: Path
                                     "overridden": flat in over}
             if f.low is not None:
                 item["min"], item["max"] = f.low, f.high
+            if f.parent:
+                item["parent"] = f.parent
             if f.kind == "choice":
                 item["choices"] = list(INTERVAL_CHOICES)
             items.append(item)

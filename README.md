@@ -266,7 +266,7 @@ stopping the website does not stop the trigger.
 `./start.sh` starts it. It reads **every coin** (yours and the top coins) once per run and uses that one reading for
 two things: your phone alerts and the dashboard. The dashboard shows each coin's RSI on its timeframe, the 30m / 1h / 4h
 RSI and trend, price, 1h / 4h / 1d / 7d change, whether it is in range, at the RSI level or in a bullish divergence, and
-how many pushes have gone out for it. Search, filters and sorting are built in. The **Settings** page changes what you
+how many pushes have gone out for it. Search, filters and sorting are built in, and a row of **RSI zone** chips (Extreme oversold 0–20, Oversold 20–30, Hidden Bullish 30–40, Neutral 40–50, V1 50–60, Strong 60–70, Overbought 70+) shows how many coins sit in each zone: click a chip to see only those coins. The **Settings** page changes what you
 would otherwise edit in `config.json` and changes the password, one switch, **Notifications on / paused**, mutes every
 push, and the **Server** page switches lid-closed server mode.
 

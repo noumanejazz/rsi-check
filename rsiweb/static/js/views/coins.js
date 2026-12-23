@@ -3,9 +3,10 @@ import { api } from '../api.js';
 import { ago, fearClass } from '../format.js';
 import { coinCard } from './coin-card.js';
 import { makeLegend } from './coins-legend.js';
+import { ALL_ZONES, makeZoneBar, zoneLabel, zoneOf } from './rsi-zones.js';
 
 // What the user picked survives switching to Settings and back.
-const ui = { filter: 'all', sort: 'rsi-asc', query: '' };
+const ui = { filter: 'all', zone: ALL_ZONES, sort: 'rsi-asc', query: '' };
 
 // The summary tiles double as filters. `accent` ties a tile to the colour its cards use.
 const FILTERS = [
@@ -47,15 +48,16 @@ export const coinsView = {
     const legend = makeLegend();
     const search = h('input', {
       type: 'search', placeholder: 'Search a coin', 'aria-label': 'Search a coin', value: ui.query,
-      oninput: () => { ui.query = search.value.trim().toUpperCase(); drawList(); drawCount(); },
+      oninput: () => { ui.query = search.value.trim().toUpperCase(); drawZones(); drawList(); drawCount(); },
     });
     const sort = h('select', {
       'aria-label': 'Sort', value: ui.sort,
       onchange: () => { ui.sort = sort.value; drawList(); },
     }, SORTS.map((s) => h('option', { value: s.id }, s.label)));
+    const zones = makeZoneBar((id) => { ui.zone = id; drawZones(); drawList(); drawCount(); });
     const count = h('p', { class: 'count muted', role: 'status' });
     const list = h('div', { class: 'coin-grid' });
-    root.append(banner, tiles, status, legend.el, h('div', { class: 'controls' }, search, sort), count, list);
+    root.append(banner, tiles, zones.el, status, legend.el, h('div', { class: 'controls' }, search, sort), count, list);
 
     let data = null;
 
@@ -110,21 +112,33 @@ export const coinsView = {
         const n = data.rows.filter(f.test).length;
         tiles.append(h('button', {
           class: `tile acc-${f.accent}`, type: 'button', 'aria-pressed': String(ui.filter === f.id),
-          onclick: () => { ui.filter = f.id; drawTiles(); drawList(); drawCount(); },
+          onclick: () => { ui.filter = f.id; drawTiles(); drawZones(); drawList(); drawCount(); },
         }, h('span', { class: 'tile-n num' }, n), h('span', { class: 'tile-l' }, f.label), h('span', { class: 'tile-s' }, f.sub(data.meta))));
       }
     }
 
-    function visible() {
+    // The coins that pass the tile and the search. The zone chips count these, so a chip's number is what you get.
+    function beforeZone() {
       const test = FILTERS.find((f) => f.id === ui.filter).test;
+      return data.rows.filter((r) => test(r) && (!ui.query || r.symbol.includes(ui.query)));
+    }
+
+    function drawZones() {
+      zones.update(beforeZone(), ui.zone);
+    }
+
+    function visible() {
       const cmp = SORTS.find((s) => s.id === ui.sort).cmp;
-      return data.rows.filter((r) => test(r) && (!ui.query || r.symbol.includes(ui.query))).sort(cmp);
+      const rows = beforeZone();
+      const inZone = ui.zone === ALL_ZONES ? rows : rows.filter((r) => { const z = zoneOf(r.rsi); return z && z.id === ui.zone; });
+      return inZone.sort(cmp);
     }
 
     function drawCount() {
       const shown = visible().length;
       const filter = FILTERS.find((f) => f.id === ui.filter);
-      count.textContent = `Showing ${shown} of ${data.rows.length} coins` + (ui.filter === 'all' ? '' : ` · ${filter.label}`);
+      count.textContent = `Showing ${shown} of ${data.rows.length} coins` + (ui.filter === 'all' ? '' : ` · ${filter.label}`)
+        + (ui.zone === ALL_ZONES ? '' : ` · RSI ${zoneLabel(ui.zone)}`);
     }
 
     function drawList() {
@@ -144,6 +158,7 @@ export const coinsView = {
         legend.update(data.meta);
         drawStatus();
         drawTiles();
+        drawZones();
         drawCount();
         drawList();
       },

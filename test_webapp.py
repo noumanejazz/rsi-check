@@ -1191,7 +1191,7 @@ class StaticTests(TempCase):
         self.assertEqual(index.count("<script"), 1)
         self.assertIn('<script type="module" src="/js/main.js">', index)
         for url in ("/", "/style.css", "/coins.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js",
-                    "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js",
+                    "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js",
                     "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
                     "/js/views/password-card.js"):
             self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)

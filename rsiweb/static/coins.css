@@ -1,4 +1,4 @@
-/* The Coins page: summary tiles, the legend and the coin cards.
+/* The Coins page: summary tiles, the RSI zone chips, the legend and the coin cards.
    Colour roles: green / red = price direction only; blue = in alert range; orange = at RSI level; purple = divergence. */
 
 .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 40px 0; }
@@ -20,6 +20,26 @@
 .acc-level { border-top-color: var(--level); }
 .acc-signal { border-top-color: var(--signal); }
 .acc-up { border-top-color: var(--up); }
+
+/* RSI zone chips (the heatmap bar, they are filters too) */
+.zones { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.zone {
+  display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; font-size: 13px; line-height: 1.3;
+}
+.zone:hover { border-color: var(--muted); }
+.zone[aria-pressed="true"] { background: var(--surface-2); outline: 2px solid var(--text); outline-offset: -1px; }
+.zone-name { font-weight: 600; }
+.zone-range { color: var(--muted); }
+.zone.none .zone-name, .zone.none .zone-range { color: var(--muted); font-weight: 500; }
+.zone-dot { width: 10px; height: 10px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, .45); }
+.zone-dot.z0 { background: var(--z0); }
+.zone-dot.z1 { background: var(--z1); }
+.zone-dot.z2 { background: var(--z2); }
+.zone-dot.z3 { background: var(--z3); }
+.zone-dot.z4 { background: var(--z4); }
+.zone-dot.z5 { background: var(--z5); }
+.zone-dot.z6 { background: var(--z6); }
 
 /* legend */
 .legend { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 16px; margin: 0 0 12px; }

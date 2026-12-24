@@ -3,6 +3,7 @@ import { coinIcon } from '../coin-icon.js';
 import { chartLinks, copyChartLink } from '../tradingview.js';
 import { ago, change, pct, price, rsi, trendMark } from '../format.js';
 import { staleBadge } from '../freshness.js';
+import { EXTERNAL, icon } from '../icons.js';
 
 // The Strategies page: each strategy with its rules, and the coins that follow every rule right now. A coin on the
 // list is a buy signal (all rules hold). The server decides which coins; this page only draws them (`data.strategies`).
@@ -120,8 +121,60 @@ function obCard(coin, strategy, copySymbol, copyLink, meta) {
     pushes(coin, strategy));
 }
 
+// The coin's liquidation heatmap on Coinglass, in a new tab: the owner checks liquidation by hand (the strategy does not).
+function liquidationLink(symbol) {
+  const coin = symbol.replace(/USDT$/, '');
+  return h('a', {
+    class: 'btn liq-link', href: `https://www.coinglass.com/pro/futures/LiquidationHeatMap?coin=${encodeURIComponent(coin)}`,
+    target: '_blank', rel: 'noopener noreferrer', title: 'Open the liquidation heatmap on Coinglass (new tab)',
+  }, icon(EXTERNAL, 14), 'Liquidation map');
+}
+
+const PA_BADGES = {
+  strong: ['status-badge buy-badge strong-badge', '💪 STRONG BUY', 'At the support, the 1d / 4h / 1h levels line up and the 4h market is sideways (ADX)'],
+  buy: ['status-badge buy-badge', '✅ BUY SIGNAL', 'At the support and the 1d / 4h / 1h levels line up. STRONG BUY also needs a sideways 4h market (ADX)'],
+  ready: ['status-badge ready-badge', '⏳ READY', 'At the support with the 1h RSI in its band, but the 1d / 4h / 1h levels do not line up'],
+};
+
+function zoneText(zone) {
+  if (!zone) return h('b', { class: 'muted' }, 'None near');
+  return h('b', { class: 'num', title: zone.kind === 'engulfing' ? 'A bullish engulfing candle' : 'A swing low' },
+    `${price(zone.bottom)} – ${price(zone.top)}`, h('small', { class: 'muted' }, zone.kind === 'engulfing' ? ' engulfing' : ' swing'));
+}
+
+// Price Action: price at a 1d support (engulfing first) refined on 4h and 1h, 1h RSI in its band = READY; the three levels line up = BUY;
+// the 4h market sideways too (ADX) = STRONG BUY.
+function paCard(coin, strategy, copySymbol, copyLink, meta) {
+  const [cls, text, title] = PA_BADGES[coin.status] || PA_BADGES.ready;
+  const target = coin.resistance && coin.price ? (coin.resistance.bottom / coin.price - 1) * 100 : null;
+  const levels = coin.aligned
+    ? h('b', null, `▲ Line up (${pct(coin.spreadPct)})`)
+    : h('b', null, coin.spreadPct == null ? 'A level is missing' : `Apart (${pct(coin.spreadPct)})`);
+  const band = coin.band ? h('small', { class: 'muted' }, ` band ${coin.band[0]}–${coin.band[1]}`) : null;
+  return h('article', { class: `scard ${coin.status === 'ready' ? 'ready' : 'buy'}${coin.status === 'strong' ? ' strong' : ''}` },
+    head(coin, copySymbol),
+    h('div', { class: 's-top' },
+      h('div', { class: 's-badges' }, h('span', { class: cls, title }, text), staleBadge(coin.updatedAt, meta)),
+      chartLinks(coin.symbol, 'spot', copyLink)),
+    h('div', { class: 's-cells' },
+      ...(coin.zones || []).map((z) => cell(`${z.interval} support`, zoneText(z.zone))),
+      cell('Levels', levels),
+      cell('4h ADX', h('b', { class: 'num', title: 'Under the setting = consolidation (sideways)' },
+        coin.adx == null ? 'n/a' : `${coin.adx.toFixed(0)} · ${coin.consolidating ? 'Sideways' : 'Trending'}`)),
+      cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h)), band),
+      cell('1d trend', trendText(coin.trends && coin.trends['1d'])),
+      cell('4h trend', trendText(coin.trends && coin.trends['4h'])),
+      cell('1h trend', trendText(coin.trends && coin.trends['1h'])),
+      cell('Target', h('b', { class: 'num', title: 'The nearest 1d resistance above price' },
+        coin.resistance ? `${price(coin.resistance.bottom)} (${pct(target)})` : 'None found')),
+      cell('Stop', h('b', { class: 'num', title: 'A low under the support' }, coin.zone ? `under ${price(coin.zone.bottom)}` : '–'))),
+    h('p', { class: 's-liq' }, liquidationLink(coin.symbol)),
+    pushes(coin, strategy));
+}
+
 function coinCard(coin, strategy, copySymbol, copyLink, meta) {
   if (strategy.id === 'smc') return smcCard(coin, strategy, copySymbol, copyLink, meta);
+  if (strategy.id === 'price_action') return paCard(coin, strategy, copySymbol, copyLink, meta);
   if (strategy.id === 'order_block') return obCard(coin, strategy, copySymbol, copyLink, meta);
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
@@ -148,7 +201,7 @@ function coinCard(coin, strategy, copySymbol, copyLink, meta) {
 // that strategy's page (#strategies/<id>): its rules and its coins.
 function tally(strategy) {
   const n = strategy.coins.length;
-  const buys = strategy.coins.filter((c) => c.status === 'buy').length;
+  const buys = strategy.coins.filter((c) => c.status === 'buy' || c.status === 'strong').length;   // a STRONG BUY is a BUY too
   return { n, buys, ready: n - buys };
 }
 

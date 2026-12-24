@@ -3449,6 +3449,291 @@ class OrderBlockMessageTests(unittest.TestCase):
             self.assertLessEqual(len(line), 45, line)
 
 
+# --------------------------------------------------------------------------- Price Action strategy
+
+def _pa_fixture():
+    import pa_fixture_bch as bch
+    make = lambda p: ra.Closes(getattr(bch, p + "_CLOSES"), getattr(bch, p + "_LOWS"), False, getattr(bch, p + "_OPENS"),
+                               getattr(bch, p + "_HIGHS"))
+    return make("H1"), make("H4"), make("D1")
+
+
+PA_1H, PA_4H, PA_1D = _pa_fixture()
+
+
+def pa_settings(**kw):
+    """The owner's trend EMA (20): the fixture has 150 daily candles, too few for the default EMA 200."""
+    return smc_settings(**dict({"trend_ema": 20}, **kw))
+
+
+def _pine_adx(highs, lows, closes, length=14):
+    """A literal port of TradingView's ta.dmi(length, length) adx, bar by bar with na as None, written apart from rsi_alert.adx."""
+    def rma(src):
+        out, seen, total = [], 0, 0.0
+        for x in src:
+            if x is None:
+                out.append(None); continue
+            seen += 1
+            if out and out[-1] is not None:
+                out.append((out[-1] * (length - 1) + x) / length)
+            else:
+                total += x
+                out.append(total / length if seen == length else None)
+        return out
+    up = [None] + [highs[i] - highs[i - 1] for i in range(1, len(highs))]
+    down = [None] + [lows[i - 1] - lows[i] for i in range(1, len(lows))]
+    plus_dm = [None if u is None else (u if u > d and u > 0 else 0.0) for u, d in zip(up, down)]
+    minus_dm = [None if d is None else (d if d > u and d > 0 else 0.0) for u, d in zip(up, down)]
+    tr = [None] + [max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])) for i in range(1, len(closes))]
+    trur, sp, sm = rma(tr), rma(plus_dm), rma(minus_dm)
+    dx = []
+    for t, p, m in zip(trur, sp, sm):
+        if t is None or p is None or m is None:
+            dx.append(None); continue
+        plus, minus = 100 * p / t, 100 * m / t
+        dx.append(abs(plus - minus) / ((plus + minus) or 1))
+    return 100 * rma(dx)[-1]
+
+
+class PriceActionPartsTests(unittest.TestCase):
+    def test_adx_matches_an_independent_tradingview_port(self):
+        for seed in (3, 8, 121):
+            c = _smc_series(seed)
+            self.assertAlmostEqual(ra.adx(c), _pine_adx(c.highs, c.lows, list(c)), places=9)
+        self.assertAlmostEqual(ra.adx(PA_4H), _pine_adx(PA_4H.highs, PA_4H.lows, list(PA_4H)), places=9)
+        self.assertIsNone(ra.adx(list(PA_4H)))                                         # no high / low
+        self.assertIsNone(ra.adx(_ohlc([1.0, 2.0, 3.0])))                             # too few candles
+
+    @staticmethod
+    def candles(rows):
+        return ra.Closes([r[3] for r in rows], [r[2] for r in rows], False, [r[0] for r in rows], [r[1] for r in rows])
+
+    def test_engulfing_and_swing_supports_and_a_close_under_one_breaks_it(self):
+        rows = [(5.0, 5.1, 4.9, 5.0), (5.0, 5.05, 4.5, 4.6), (4.6, 4.7, 4.2, 4.3),
+                (4.3, 4.4, 3.8, 4.2),    # 3: a swing low (3.8, lower than the 3 candles each side), red
+                (4.2, 4.6, 4.1, 4.5),    # 4: green, its body covers candle 3's body: a bullish engulfing candle
+                (4.5, 4.9, 4.4, 4.8), (4.8, 5.2, 4.7, 5.1), (5.1, 5.3, 5.0, 5.2)]
+        zones = ra.support_zones(self.candles(rows), 50)
+        self.assertIn(ra.Zone(3.8, 4.2, "engulfing", 3), zones)                       # the two lows up to the engulfing open
+        self.assertIn(ra.Zone(3.8, 4.2, "swing", 4), zones)                           # the low up to the bottom of its body
+        self.assertEqual(ra.support_zones(self.candles(rows[:-1] + [(5.1, 5.2, 3.6, 3.7)]), 50), [])   # closed under: broken
+        self.assertEqual(ra.support_zones(list(self.candles(rows)), 50), [])          # no open / high / low
+        self.assertEqual(ra.support_zones(self.candles(rows), 4), [ra.Zone(3.8, 4.2, "engulfing", 3)])   # 4 back: not candle 3
+
+    def test_resistance_is_above_price_and_unbroken(self):
+        _, _, read = None, None, ra.price_action_read(pa_settings(), PA_1H, lambda: PA_4H, lambda: PA_1D, 14)
+        zones = ra.resistance_zones(PA_1D, 120)
+        self.assertTrue(zones)
+        self.assertTrue(all(z.bottom > PA_1D[-1] for z in zones))
+        self.assertEqual(read.resistance, min(zones, key=lambda z: (z.bottom, z.ago)))
+
+    def test_levels_spread_is_the_distance_between_the_support_lows(self):
+        a, b, c = ra.Zone(100.0, 103.0, "swing", 1), ra.Zone(100.5, 101.0, "swing", 1), ra.Zone(99.8, 100.2, "engulfing", 1)
+        self.assertAlmostEqual(ra.levels_spread([a, b, c], 200.0), 0.35)              # (100.5 - 99.8) / 200
+        self.assertIsNone(ra.levels_spread([a, None, c], 200.0))
+
+
+class PriceActionReadTests(unittest.TestCase):
+    """Price Action: at a 1d support (engulfing first) refined on 4h and 1h with the 1h RSI in its band = READY; the three support lows
+    line up = BUY; the 4h ADX under the limit (sideways) = STRONG BUY. Liquidation is not checked (owner's choice, 2026-12-24)."""
+
+    def read(self, settings=None, one=PA_1H, four=PA_4H, day=PA_1D):
+        return ra.price_action_read(settings or pa_settings(), one, lambda: four, lambda: day, 14)
+
+    def test_the_owners_bch_moment_is_a_strong_buy(self):
+        """Real BCHUSDT candles as known at 21 Dec 2026 12:00 UTC: 1h RSI 23.6 with the 1h trend down (band 14-25), a 1d bullish
+        engulfing support from 171.6, the same low on 4h and 1h, and a sideways 4h market (ADX 13.6). +2 % within 12 hours."""
+        read = self.read()
+        self.assertEqual((read.ok, read.status, read.aligned, read.consolidating), (True, "strong", True, True))
+        self.assertAlmostEqual(read.rsi, 23.59, places=2)
+        self.assertEqual(read.band, (14.0, 25.0))                                       # the 1h trend is down
+        self.assertEqual([(iv, z.kind, z.bottom) for iv, z in read.zones],
+                         [("1d", "engulfing", 171.6), ("4h", "swing", 171.6), ("1h", "swing", 171.6)])
+        self.assertEqual((read.zone.bottom, read.zone.top), (171.6, 172.4))
+        self.assertEqual(read.spread_pct, 0.0)
+        self.assertAlmostEqual(read.adx, 13.58, places=2)
+        self.assertEqual(dict(read.trends), {"1d": "down", "4h": "down", "1h": "down"})
+        self.assertEqual((read.resistance.bottom, read.resistance.kind), (186.6, "engulfing"))
+        self.assertEqual(read.price, PA_1H[-1])
+
+    def test_a_trending_4h_market_is_a_buy_not_strong(self):
+        self.assertEqual(self.read(pa_settings(pa_adx_max=13.0)).status, "buy")
+
+    def test_a_missing_4h_level_makes_it_only_ready(self):
+        rising = _ohlc([100.0 * 1.002 ** i for i in range(300)])                      # steady climb: no 4h support at all
+        read = self.read(four=rising)
+        self.assertEqual((read.ok, read.status, read.aligned, read.spread_pct), (True, "ready", False, None))
+        self.assertIsNone(dict(read.zones)["4h"])
+        apart = self.read(pa_settings(pa_align_pct=0.0))                              # 0 % still lines up: the lows are the same
+        self.assertEqual(apart.status, "strong")
+
+    def test_rsi_out_of_its_band_and_the_band_follows_the_1h_trend(self):
+        read = self.read(pa_settings(pa_down_rsi_low=24.0, pa_down_rsi_high=25.0))
+        self.assertEqual((read.ok, read.reason), (False, "1h RSI 23.59 not in 24-25 (1h trend down)"))
+        self.assertTrue(self.read(pa_settings(pa_rsi_low=50.0, pa_rsi_high=60.0)).ok)   # the up band is not used: the 1h trend is down
+
+    def test_4h_and_1d_are_read_only_when_the_rsi_is_in_its_band(self):
+        asked = []
+        ra.price_action_read(pa_settings(pa_down_rsi_low=50.0, pa_down_rsi_high=60.0), PA_1H,
+                             lambda: asked.append("4h"), lambda: asked.append("1d"), 14)
+        self.assertEqual(asked, [])
+
+    def test_price_far_above_the_support_is_not_listed(self):
+        lifted = ra.Closes(list(PA_1H[:-1]) + [190.0], PA_1H.lows[:-1] + [189.0], False, PA_1H.opens[:-1] + [189.5],
+                           PA_1H.highs[:-1] + [190.5])
+        read = self.read(pa_settings(pa_rsi_low=0.0, pa_rsi_high=100.0, pa_down_rsi_low=0.0, pa_down_rsi_high=100.0), one=lifted)
+        self.assertFalse(read.ok)
+        self.assertRegex(read.reason, r"^price is \d+\.\d% above the support ")
+
+    def test_no_support_and_unreadable_candles(self):
+        falling = _ohlc([200.0 * 0.995 ** i for i in range(150)])                    # every low is broken by a later close
+        self.assertEqual(self.read(day=falling).reason, "no unbroken 1d support under price")
+        self.assertEqual(self.read(day=None).reason, "1d candles unavailable")
+        self.assertEqual(self.read(four=None).reason, "4h candles unavailable")
+        self.assertEqual(self.read(one=list(PA_1H)).reason, "1h candles have no open / high / low")
+        self.assertEqual(self.read(one=PA_1H[:5]).reason, "1h RSI unknown")
+
+    def test_status_reads_through_fetch(self):
+        asked = []
+
+        def fetch(coin, closed):
+            asked.append((coin.interval, closed))
+            return {"1h": PA_1H, "4h": PA_4H, "1d": PA_1D}[coin.interval]
+        self.assertEqual(ra.price_action_status(watch(interval="4h"), pa_settings(use_closed_candle=True), fetch).status, "strong")
+        self.assertEqual(asked, [("1h", True), ("1d", True), ("4h", True)])
+        down = ra.price_action_status(watch(), pa_settings(), lambda *_: (_ for _ in ()).throw(ra.FetchError("down")))
+        self.assertEqual(down.reason, "1h candles unavailable")
+
+
+class PriceActionConfigTests(unittest.TestCase):
+    def load(self, **sections):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"coins": ["BTCUSDT"], "rsi": {"interval": "1h", "period": 14},
+                                        "rsi_range": {"rsi_low": 25, "rsi_high": 30}, **sections}))
+            return ra.load_settings(path, Path(d) / "none.json")
+
+    def test_defaults_and_both_switches(self):
+        s = self.load()
+        self.assertEqual((s.price_action_enabled, s.price_action_push, s.pa_rsi_low, s.pa_rsi_high, s.pa_down_rsi_low,
+                          s.pa_down_rsi_high, s.pa_align_pct, s.pa_adx_max), (False, False, 23.0, 31.0, 14.0, 25.0, 1.0, 20.0))
+        self.assertFalse(self.load(alerts={"price_action": True}).price_action_push)
+        self.assertTrue(self.load(alerts={"strategies": True, "price_action": True}).price_action_push)
+
+    def test_keys_are_read_and_validated(self):
+        s = self.load(price_action={"rsi_low": 20, "rsi_high": 30, "down_rsi_low": 10, "down_rsi_high": 20, "align_pct": 0.5,
+                                    "adx_max": 25})
+        self.assertEqual((s.pa_rsi_low, s.pa_rsi_high, s.pa_down_rsi_low, s.pa_down_rsi_high, s.pa_align_pct, s.pa_adx_max),
+                         (20.0, 30.0, 10.0, 20.0, 0.5, 25.0))
+        for bad in ({"rsi_low": 31}, {"down_rsi_high": 14}, {"rsi_high": 101}, {"align_pct": 11}, {"align_pct": -1},
+                    {"adx_max": 0}, {"adx_max": "20"}, {"rsi_low": True}):
+            with self.assertRaises(ra.ConfigError, msg=bad):
+                self.load(price_action=bad)
+        with self.assertRaisesRegex(ra.ConfigError, "price_action.rsi_low must be below price_action.rsi_high"):
+            self.load(price_action={"rsi_low": 40})
+        with self.assertRaisesRegex(ra.ConfigError, "price_action.nope: unknown setting"):
+            self.load(price_action={"nope": 1})
+
+
+class PriceActionRunTests(unittest.TestCase):
+    """run_check: one combined Price Action push in the strategy group, with the usual per-coin limit."""
+
+    def settings(self, *watches, on=True, master=True, **kw):
+        return pa_settings(watches=watches, strategies_enabled=master, price_action_enabled=on, **kw)
+
+    def go(self, s, state=None, notifier=None, frames=None, calls=None):
+        n = notifier or FakeNotifier()
+        frames = dict({"1h": PA_1H, "4h": PA_4H, "1d": PA_1D}, **(frames or {}))
+
+        def fetch(w, _closed):
+            if calls is not None:
+                calls.append(w.interval)
+            found = frames.get(w.interval, PA_1H)
+            if isinstance(found, Exception):
+                raise found
+            return found
+        new_state, fails = ra.run_check(s, n, state or {}, fetch=fetch, sleep=NO_SLEEP)
+        return n, new_state, fails
+
+    def test_a_strong_buy_gets_one_push_in_the_strategy_group(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s)
+        self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
+        title, body = n.sent[0]
+        self.assertEqual(title, "\U0001F4AA Price Action · 1 STRONG BUY")
+        self.assertIn("\U0001F4AA STRONG BUY  BTCUSDT   \U0001F4B5 $", body)
+        self.assertIn("Support $171.60 - $172.40", body)
+        self.assertIn("Levels line up (0.0%) │ ADX 14", body)
+        self.assertIn("1h RSI 23.59 │ 1d\U0001F4C9 4h\U0001F4C9 1h\U0001F4C9", body)
+        self.assertIn("Target $186.60 (+", body)
+        entry = state[ra.price_action_state_key(w, s)]
+        self.assertEqual((entry["inside"], entry["alerts"], entry["status"], entry["zone"]), (True, 1, "strong", "171.6-172.4"))
+
+    def test_a_status_change_or_a_new_support_is_a_new_entry(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3):
+            _, state, _ = self.go(s, state, n)
+            self.assertEqual(len(n.sent), expected)
+        _, state, _ = self.go(self.settings(w, pa_adx_max=13.0), state, n)            # now only a BUY: a new entry
+        self.assertEqual((len(n.sent), n.sent[-1][0]), (4, "✅ Price Action · 1 BUY"))
+        state[ra.price_action_state_key(w, s)]["zone"] = "1-2"
+        _, state, _ = self.go(self.settings(w, pa_adx_max=13.0), state, n)
+        self.assertEqual(len(n.sent), 5)
+
+    def test_nothing_is_sent_or_read_when_it_is_off_and_4h_only_when_needed(self):
+        w = watch(low=0, high=10)
+        calls = []
+        n, state, fails = self.go(self.settings(w, on=False), calls=calls)
+        self.assertEqual((fails, n.sent, calls), (0, [], ["1h"]))
+        self.assertFalse([k for k in state if k.startswith("strategy:price_action")])
+        calls = []
+        n, _, _ = self.go(self.settings(w, pa_down_rsi_low=50.0, pa_down_rsi_high=60.0), calls=calls)   # RSI out of its band
+        self.assertEqual((n.sent, calls), ([], ["1h"]))
+
+    def test_a_failed_push_is_not_counted_and_prepare_run_prunes_it(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        _, state, fails = self.go(s, notifier=FakeNotifier(fail=True))
+        entry = state[ra.price_action_state_key(w, s)]
+        self.assertEqual((fails, entry["alerts"], entry["inside"]), (1, 0, False))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            _, state, _ = self.go(s)
+            ra.save_state(state, path)
+            self.assertIn(ra.price_action_state_key(w, s), ra.prepare_run(s, path, fetch_top=lambda: []).state)
+            self.assertNotIn(ra.price_action_state_key(w, s), ra.prepare_run(self.settings(w, on=False), path, fetch_top=lambda: []).state)
+        self.assertNotEqual(ra.price_action_state_key(w, s), ra.price_action_state_key(w, self.settings(w, pa_rsi_low=20.0)))
+
+
+class PriceActionMessageTests(unittest.TestCase):
+    def hit(self, symbol="SOLUSDT", status="buy", rsi=24.0, price=57.1, bottom=56.29, top=56.9, aligned=True, spread=0.4,
+            resistance=61.5):
+        zone = ra.Zone(bottom, top, "engulfing", 3)
+        read = ra.PriceActionRead(True, None, status, rsi, (14.0, 25.0), (("1d", "up"), ("4h", "down"), ("1h", "down")),
+                                  (("1d", zone), ("4h", zone), ("1h", zone)), zone, spread, aligned, 17.4, status == "strong",
+                                  None if resistance is None else ra.Zone(resistance, resistance * 1.01, "swing", 9), price)
+        return (watch(symbol=symbol), read)
+
+    def test_title_order_and_lines(self):
+        hits = [self.hit("ETHUSDT", "ready", aligned=False, spread=None, resistance=None), self.hit(),
+                self.hit("BTCUSDT", "strong", 22.0, 95432.12, 95010.0, 95300.55, resistance=101234.5)]
+        title, body, short = ra.build_price_action_message(hits, pa_settings(), now=ra.datetime(2026, 1, 1, 15, 5))
+        self.assertEqual(title, "\U0001F4AA Price Action · 1 STRONG BUY · 1 BUY · 1 READY")
+        self.assertEqual(short, "BTCUSDT STRONG, SOLUSDT BUY, ETHUSDT READY")
+        self.assertIn("Support $56.29 - $56.90", body)
+        self.assertIn("Levels line up (0.4%) │ ADX 17", body)
+        self.assertIn("Levels apart │ ADX 17", body)
+        self.assertIn("Target $61.50 (+7.7%)", body)
+        self.assertIn("1h RSI 23-31 (1h down: 14-25)", body)
+        self.assertTrue(body.endswith("Checked 3:05 PM"))
+        for line in body.splitlines():
+            self.assertLessEqual(len(line), 45, line)
+        self.assertEqual(ra.build_price_action_message([self.hit(status="ready")], pa_settings())[0], "⏳ Price Action · 1 READY")
+
+
 # --------------------------------------------------------------------------- smoothed Heiken Ashi status
 
 def _pine_smoothed_ha(opens, highs, lows, closes, len1=10, len2=10):

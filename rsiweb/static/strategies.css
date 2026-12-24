@@ -27,6 +27,10 @@
 .status-badge { align-self: flex-start; font-size: 12px; font-weight: 800; letter-spacing: .03em; padding: 4px 10px; border-radius: 8px; }
 .buy-badge { background: var(--up); color: var(--accent-text); }
 .ready-badge { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
+.scard.strong { box-shadow: 0 0 0 3px var(--up); }                              /* Price Action STRONG BUY: a thicker green ring */
+.strong-badge { outline: 2px solid var(--up); outline-offset: 2px; }
+.s-liq { margin: 10px 0 0; }
+.s-liq .liq-link { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 12px; text-decoration: none; color: var(--text); }
 .s-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .s-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .s-cells { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }

@@ -63,6 +63,21 @@ reads the 1h candles through the cache for the website; push `build_order_block_
 entry. The real-candle test is `ob_fixture_icp.py` (ICP 12..24 Dec: READY 23 Dec 13:00, BUY candles 20 Dec 05:00 / 23 Dec 15:00 / 17:00). Hand check before
 building: 1 of 5 strong-block retests reached +2 % on three charts, the owner chose to build it anyway.
 
+Optional **Price Action** strategy (`alerts.price_action` sub-switch under `alerts.strategies`; built 2026-12-24 from the owner's written
+rules; spot, buy signals only): 1h RSI in `price_action.rsi_low..rsi_high` (23..31), or `down_rsi_low..down_rsi_high` (14..25) while the 1h
+trend (price vs `trend.ema`) is down -> the 1d support = the nearest unbroken bullish engulfing zone under price (owner: "priority is the
+engulfing candle"; zone = the two candles' low up to the engulfing open), else the nearest swing low (`PA_SWING` 3 each side; zone = low up
+to the body bottom); refined on 4h then 1h = that timeframe's support whose LOW is closest to the one above (`level_gap`, engulfing first)
+-> price at the most refined zone (the 1h low at most `PA_NEAR_PCT` 1 % above its top) = **READY**; the three support LOWS within
+`price_action.align_pct` (1) % of price = **BUY** (lows, not zone overlap: one long wick makes a tall zone, measured live on LISTA); plus
+4h ADX(14) (`adx()`, TradingView's ta.dmi, pinned against a Pine-literal port) under `price_action.adx_max` (20) = **STRONG BUY** (owner:
+"support resistance work better in consolidation"). Trends 1d / 4h / 1h are shown only. Liquidation is NOT checked (owner's choice): each
+card links to `https://www.coinglass.com/pro/futures/LiquidationHeatMap?coin=<BASE>`. `price_action_read(settings, 1h, get_4h, get_1d,
+period)` is the one rule (lazy: 4h / 1d read only when the RSI is in its band; on the website only ~1 coin of 389 needs a 4h read);
+`price_action_status()` for the website; push `build_price_action_message()` in `rsi-strategy`; state key
+`strategy:price_action:<watch.key>:<band>:<down band>` with `status` and `zone`. Real-candle test: `pa_fixture_bch.py` (BCH 21 Dec 12:00
+UTC = STRONG BUY). Replay 14..24 Dec, 60 coins: STRONG 5/7, BUY 8/17, READY 6/15 reached +2 % before a low under the zone.
+
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
 (`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
 `fear_greed.times` (Pakistan time, `PKT` = fixed UTC+5) on send days: day offset from `fear_greed.start_date`
@@ -101,7 +116,7 @@ TradingView's RSI and EMA exactly (same length, source = close, chart timeframe)
   pushes only appear when the app is open. Keep those notifiers but leave them off.
 - **Never commit secrets.** `.env` is gitignored. On GitHub the Bark key is the `BARK_KEY` repository
   secret, read from the environment by `load_env()`.
-- **One combined message per alert type per run** (range, level, V1 Scalping, SMC, Order Block), never one push per coin.
+- **One combined message per alert type per run** (range, level, V1 Scalping, SMC, Order Block, Price Action), never one push per coin.
 - RSI must stay **Wilder RSI** (RMA seeded by SMA) and EMA must stay **SMA-seeded**, matching
   TradingView's `ta.rsi` / `ta.ema`. Tests pin both against independent references.
 
@@ -201,7 +216,7 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
   price changes from the candles (`change_minutes`) and uses the ticker only when `fetch_changes` is passed; and
   `ProcessType: Background` in the LaunchAgent made a run 1.7x slower (16 s instead of 10 s), so `start.sh` sets none. The
-  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `v1_scalping_read`, `smc_status`, `order_block_status`),
+  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `v1_scalping_read`, `smc_status`, `order_block_status`, `price_action_status`),
   and `EngineAlertTests` pins that the coins pushed to the phone are exactly the coins the page marks in range, with the
   same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
@@ -280,10 +295,11 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (264 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (170 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (283 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (173 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `smc_fixture_zec.py` | 200 real ZECUSDT 1h candles (closes and lows, 14 to 22 Dec 2026) for the SMC regression test; plain numbers, no code |
 | `ob_fixture_icp.py` | 300 real ICPUSDT 1h candles (OHLC, 12 to 24 Dec 2026) for the Order Block regression test; plain numbers, no code |
+| `pa_fixture_bch.py` | Real BCHUSDT 1h / 4h / 1d candles as known at 21 Dec 2026 12:00 UTC (the open 4h / 1d candle rebuilt from 1h) for the Price Action test |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -350,7 +366,7 @@ Top to bottom:
    then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `SYM - $price`,
    `30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉`, `1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%` (`_fmt_change`: no decimals from 10 %).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
-   `inside: false`), then the level push, then the V1 Scalping push, then the SMC push, then the Order Block push
+   `inside: false`), then the level push, then the V1 Scalping push, then the SMC push, then the Order Block push, then the Price Action push
    (V1: `v1_scalping_check()` takes lazy fetchers and returns None or why not, cheapest rule first: 1h RSI band, 1h trend, 30m RSI above,
    1d trend; the website calls the same function through `v1_scalping_read(settings, frames)`; `run_check`'s `candles_on()` reads each interval
    once per coin and derives RSI and trend from it; `V1_INTERVALS` = 30m / 1h / 1d; `snapshot_intervals()` / `snapshot_frames()` take `extra=` so only
@@ -455,6 +471,9 @@ commented in `config.json`.
 | `v1_scalping.rsi_low` / `.rsi_high` | `v1_scalping_rsi_low` / `v1_scalping_rsi_high` (0..100, low < high, default 50 / 55) | the 1h RSI band, inclusive |
 | `alerts.smc` | `smc_alert` (default false) | the SMC sub-switch; `Settings.smc_push` needs `alerts.strategies` too |
 | `alerts.order_block` | `order_block_alert` (default false) | the Order Block sub-switch; `Settings.order_block_push` needs `alerts.strategies` too |
+| `alerts.price_action` | `price_action_alert` (default false) | the Price Action sub-switch; `Settings.price_action_push` needs `alerts.strategies` too |
+| `price_action.rsi_low` / `.rsi_high` / `.down_rsi_low` / `.down_rsi_high` | `price_action_rsi_low` ... (0..100, low < high, defaults 23 / 31 / 14 / 25) | the 1h RSI band, and the one used while the 1h trend is down |
+| `price_action.align_pct` / `.adx_max` | `price_action_align_pct` (0..10, default 1) / `price_action_adx_max` (1..100, default 20) | BUY: the support lows within this % of price; STRONG BUY: 4h ADX under this |
 | `order_block.min_move_pct` / `.need_gap` | `order_block_min_move_pct` (0..50, default 2) / `order_block_need_gap` (default true) | what makes a block strong: the break closes this % above the zone, and the move left a gap |
 | `smc.rsi_low` / `.rsi_high` | `smc_rsi_low` / `smc_rsi_high` (0..100, low < high, default 30 / 40) | the SMC 1h RSI band, inclusive |
 | `smc.min_drop_pct` | `smc_min_drop_pct` (0..10, default 0.3) | % the SMC signal candle's low must undercut the lowest low since the previous swing |

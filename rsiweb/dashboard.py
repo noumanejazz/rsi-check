@@ -75,6 +75,7 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
     strategies[ra.ORDER_BLOCK] = {"ok": ob.ok, "reason": ob.reason, "rsi1h": ob.rsi, "rsi30m": rsi_30m, "top": ob.top,
                                   "bottom": ob.bottom, "blockAgo": ob.block_ago, "touchAgo": ob.touch_ago, "movePct": ob.move_pct,
                                   "reclaim": ob.reclaim, "rising": ob.rising, "buy": ra.order_block_is_buy(ob, rsi_30m)}
+    strategies[ra.PRICE_ACTION] = price_action_dict(ra.price_action_status(watch, settings, fetch))   # 4h read only when the 1h RSI is in its band
 
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
@@ -96,6 +97,18 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "level": level,
         "updatedAt": now,
     }
+
+
+def _zone_dict(zone: Optional[ra.Zone]) -> Optional[Dict[str, Any]]:
+    return None if zone is None else {"bottom": zone.bottom, "top": zone.top, "kind": zone.kind, "ago": zone.ago}
+
+
+def price_action_dict(pa: ra.PriceActionRead) -> Dict[str, Any]:
+    """A Price Action verdict as the page reads it."""
+    return {"ok": pa.ok, "reason": pa.reason, "status": pa.status, "rsi1h": pa.rsi, "band": list(pa.band) if pa.band else None,
+            "trends": {iv: trend for iv, trend in pa.trends}, "zones": [{"interval": iv, "zone": _zone_dict(z)} for iv, z in pa.zones],
+            "zone": _zone_dict(pa.zone), "spreadPct": pa.spread_pct, "aligned": pa.aligned, "adx": pa.adx,
+            "consolidating": pa.consolidating, "resistance": _zone_dict(pa.resistance)}
 
 
 # --------------------------------------------------------------------------- shared store
@@ -228,7 +241,7 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
                  "on": settings.v1_scalping_push},
         "limit": settings.max_alerts_per_entry,
         "coins": coins,
-    }, smc_strategy(rows, settings), order_block_strategy(rows, settings)]
+    }, smc_strategy(rows, settings), order_block_strategy(rows, settings), price_action_strategy(rows, settings)]
 
 
 def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
@@ -295,6 +308,37 @@ def order_block_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) 
     }
 
 
+def price_action_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
+    """The Price Action entry of the Strategies page: the coins at a 1d support refined on 4h and 1h with the 1h RSI in its band,
+    STRONG BUY first, then BUY, then READY, then the lowest 1h RSI."""
+    coins = []
+    for row in rows:
+        pa = (row.get("strategies") or {}).get(ra.PRICE_ACTION) or {}
+        if pa.get("ok"):
+            coins.append({"symbol": row["symbol"], "price": row.get("price"), "status": pa.get("status") or "ready",
+                          **{key: pa.get(key) for key in ("rsi1h", "band", "trends", "zones", "zone", "spreadPct", "aligned", "adx",
+                                                          "consolidating", "resistance")},
+                          "pushes": (row.get("alerts") or {}).get("priceAction", 0), "updatedAt": row.get("updatedAt")})
+    coins.sort(key=lambda c: (ra.PA_STATUS_RANK.get(c["status"], 3), c["rsi1h"] is None, c["rsi1h"] or 0, c["symbol"]))
+    return {
+        "id": ra.PRICE_ACTION, "name": "Price Action",
+        "rules": [f"1h RSI is between {settings.pa_rsi_low:g} and {settings.pa_rsi_high:g} (between {settings.pa_down_rsi_low:g} and "
+                  f"{settings.pa_down_rsi_high:g} when the 1h trend is down)",
+                  "1d support: the nearest unbroken bullish engulfing candle under price (else the nearest swing low)",
+                  "Refined on 4h, then on 1h: the support of that timeframe closest to the one above it",
+                  f"Price is at that support (the 1h low at most {ra.PA_NEAR_PCT:g}% above it)",
+                  f"The 1d, 4h and 1h support lows line up within {settings.pa_align_pct:g}% (for BUY)",
+                  f"The market is consolidating: 4h ADX under {settings.pa_adx_max:g} (for STRONG BUY)"],
+        "note": ("Rules 1 to 4 make a coin READY, rule 5 makes it a BUY, rule 6 a STRONG BUY. The trends of 1d, 4h and 1h are shown; "
+                 "only the 1h one counts (it picks the RSI band). Liquidation is not checked: each card has a link to the liquidation "
+                 "map. The stop is a low under the support. It follows your \"closed candles only\" setting."),
+        "push": {"strategies": settings.strategies_enabled, "strategy": settings.price_action_enabled,
+                 "on": settings.price_action_push},
+        "limit": settings.max_alerts_per_entry,
+        "coins": coins,
+    }
+
+
 def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optional[ra.Settings],
                       settings_error: Optional[str], now: float) -> Dict[str, Any]:
     """{meta, fearGreed, rows}. Each row also gets how many pushes the alert run has sent for it (read from
@@ -312,7 +356,8 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
                 "level": ra.alerts_sent(data.get(ra.level_state_key(watch, settings), {})),
                 "v1Scalping": ra.alerts_sent(data.get(ra.v1_scalping_state_key(watch, settings), {})),
                 "smc": ra.alerts_sent(data.get(ra.smc_state_key(watch, settings), {})),
-                "orderBlock": ra.alerts_sent(data.get(ra.order_block_state_key(watch, settings), {}))}
+                "orderBlock": ra.alerts_sent(data.get(ra.order_block_state_key(watch, settings), {})),
+                "priceAction": ra.alerts_sent(data.get(ra.price_action_state_key(watch, settings), {}))}
         rows.append(row)
     last = state.last_check()
     meta: Dict[str, Any] = {

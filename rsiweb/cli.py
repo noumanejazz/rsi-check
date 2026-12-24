@@ -82,7 +82,8 @@ def run_once_and_report(store: DashboardStore, stop: threading.Event, wake: thre
     print(f"in alert range: {sum(1 for r in rows if r['inRange'])} | at level: "
           f"{sum(1 for r in rows if r['level'] and r['level']['atLevel'])} | SMC: "
           f"{sum(1 for r in rows if r['strategies']['smc']['ok'])} | Order Block: "
-          f"{sum(1 for r in rows if r['strategies']['order_block']['ok'])} | uptrend: {sum(1 for r in rows if r['trend'] == 'up')}")
+          f"{sum(1 for r in rows if r['strategies']['order_block']['ok'])} | Price Action: "
+          f"{sum(1 for r in rows if r['strategies']['price_action']['ok'])} | uptrend: {sum(1 for r in rows if r['trend'] == 'up')}")
     if dry:
         print(f"pushes that WOULD have been sent: {len(engine.last_pushes)}")
         for title, text in engine.last_pushes:

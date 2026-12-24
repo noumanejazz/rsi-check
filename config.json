@@ -36,6 +36,7 @@
     "v1_scalping": false,      // V1 Scalping (settings in v1_scalping)
     "smc": false,              // SMC (settings in smc)
     "order_block": false,      // Order Block (settings in order_block)
+    "price_action": false,     // Price Action (settings in price_action)
     // Channels. Bark is the only one that works reliably in Pakistan.
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false },
     // true = mute everything: coins are still checked (and shown on the website) but no push is sent,
@@ -116,6 +117,23 @@
   "order_block": {
     "min_move_pct": 2,         // % the break of structure must close above the zone
     "need_gap": true           // the move must leave a gap (a fair value gap)
+  },
+
+  // ─── Price Action (strategy) ────────────────────────────────────────────
+  // Spot, buy signals only. The support is found on 1d: the nearest unbroken BULLISH ENGULFING candle under price (zone = the
+  // two candles' low up to the engulfing candle's open), else the nearest swing low. It is refined on 4h, then on 1h: the support
+  // of that timeframe whose low is closest to the one above it. READY when price is at that support (the 1h low at most 1 %
+  // above it) AND the 1h RSI is in rsi_low..rsi_high (down_rsi_low..down_rsi_high while the 1h trend is down). BUY when the
+  // 1d, 4h and 1h support lows line up within align_pct % of price. STRONG BUY when the 4h market is also sideways: ADX(14)
+  // under adx_max (TradingView's ADX). Trends of 1d / 4h / 1h are shown only. Liquidation is NOT checked: each coin on the
+  // website links to its Coinglass liquidation heatmap. Follows other.use_closed_candle.
+  "price_action": {
+    "rsi_low": 23,
+    "rsi_high": 31,
+    "down_rsi_low": 14,        // the band used while the 1h trend is down
+    "down_rsi_high": 25,
+    "align_pct": 1,            // % of price the three support lows may be apart for a BUY
+    "adx_max": 20              // 4h ADX under this = consolidation, for a STRONG BUY
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────

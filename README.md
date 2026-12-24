@@ -11,8 +11,8 @@ per coin (plus an optional market-wide Fear & Greed push):
 2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 55)
    **and** whose trend is up **and** whose leading RSI (30m) is above that RSI **and** whose price rose more than
    10 % in 7 days. Coins that miss any of these are skipped.
-3. **Strategies** (optional): a push for the coins that follow a whole strategy: **V1 Scalping**, **SMC** and
-   **Order Block** (all below). Each coin is labelled READY or BUY. The website's **Strategies** page lists those coins with or without the push.
+3. **Strategies** (optional): a push for the coins that follow a whole strategy: **V1 Scalping**, **SMC**,
+   **Order Block** and **Price Action** (all below). Each coin is labelled READY or BUY. The website's **Strategies** page lists those coins with or without the push.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
    choose, every day or every 2 to 7 days.
@@ -110,7 +110,7 @@ Short version:
 | `alerts.range` | `true` (default): the RSI range push |
 | `alerts.level` | `true`: the RSI level push (default `false`) |
 | `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `alerts.strategies` / `alerts.v1_scalping` / `alerts.smc` / `alerts.order_block` | Strategy pushes (all default `false`). `strategies` is the master switch; `v1_scalping`, `smc` and `order_block` (the sub-switches, shown on the website only while the master is on) pick the V1 Scalping, SMC and Order Block push. A push is sent only when the master **and** its sub-switch are on. See [V1 Scalping](#v1-scalping-strategy), [SMC](#smc-strategy) and [Order Block](#order-block-strategy) |
+| `alerts.strategies` / `alerts.v1_scalping` / `alerts.smc` / `alerts.order_block` / `alerts.price_action` | Strategy pushes (all default `false`). `strategies` is the master switch; `v1_scalping`, `smc`, `order_block` and `price_action` (the sub-switches, shown on the website only while the master is on) pick the push. A push is sent only when the master **and** its sub-switch are on. See [V1 Scalping](#v1-scalping-strategy), [SMC](#smc-strategy), [Order Block](#order-block-strategy) and [Price Action](#price-action-strategy) |
 | `alerts.fear_greed` | `true`: the Fear & Greed Index push at `fear_greed.times` (default `false`) |
 | `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 | **rsi** (shared by every alert) | |
@@ -135,6 +135,11 @@ Short version:
 | **order_block** | |
 | `order_block.min_move_pct` | A **strong** order block needs the break of structure to close at least this many % above the zone, default `2` (0..50, `0` = any) |
 | `order_block.need_gap` | `true` (default): a strong block also needs the move to leave a gap (a candle whose low is above the high two candles before it) |
+| **price_action** | |
+| `price_action.rsi_low` / `.rsi_high` | The 1h RSI band, both included, default `23` / `31` |
+| `price_action.down_rsi_low` / `.down_rsi_high` | The band used instead while the 1h trend is down, default `14` / `25` |
+| `price_action.align_pct` | The 1d, 4h and 1h support lows "line up" (a BUY) when they are within this % of price, default `1` (0..10) |
+| `price_action.adx_max` | The 4h market is sideways (a STRONG BUY) when ADX(14) is under this, default `20` (1..100) |
 | **trend** | |
 | `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
@@ -289,6 +294,47 @@ with `other.use_closed_candle`.
   the stop, price against the zone top, when the zone was touched, the move, both RSIs and the two BUY conditions.
 - **Phone push:** turn on **Strategy pushes** in Settings, then **Order Block** under it (off by default). One combined push per check
   in the same Bark group as the other strategies. A new block, or READY turning BUY, is a new entry with its own push count.
+
+### Price Action (strategy)
+
+Spot, buy signals only. Your support-and-resistance method, read top-down:
+
+1. **1d support:** the nearest unbroken **bullish engulfing** candle under price (a green day whose body covers the previous red
+   day's body; zone = the two days' low up to the engulfing candle's open). Engulfing comes first; without one, the nearest
+   **swing low** (a low under the 3 candles on each side; zone = the low up to the bottom of its body). Unbroken = no close under it since.
+2. **Refined on 4h, then on 1h:** the support of that timeframe whose low is closest to the one above it (an engulfing one first).
+3. **Price is at that support:** the 1h low is at most 1 % above it.
+4. **1h RSI** between **23 and 31**, or between **14 and 25** while the 1h trend is down (`price_action.*rsi*`).
+
+Those make a coin **READY** (amber). It is a **BUY** (green) when the **1d, 4h and 1h support lows line up** within 1 % of price
+(`price_action.align_pct`), and a **💪 STRONG BUY** when the 4h market is also **sideways**: TradingView's **ADX(14) under 20**
+(`price_action.adx_max`; support and resistance hold best in a range). The 1d, 4h and 1h trends are shown; only the 1h one counts (it
+picks the RSI band). The target is the nearest 1d resistance above (a swing high or bearish engulfing candle), the stop a low under the
+support. **Liquidation is not checked:** every coin card has a **Liquidation map** button that opens its Coinglass heatmap.
+
+On the BCH chart of 21 Dec 12:00 UTC it gives a STRONG BUY (the same 171.6 low on 1d, 4h and 1h, ADX 13.6), +2 % within 12 hours; a
+test pins it on those real candles (`pa_fixture_bch.py`). Replayed hour by hour over 10 days on the 60 most traded coins (14 to 24 Dec
+2026): STRONG BUY reached +2 % before the stop on 5 of 7 signals, BUY on 8 of 17, READY on 6 of 15. A small sample, not a promise.
+
+```
+💪 Price Action · 1 STRONG BUY
+🧭 1d support (engulfing first) > 4h > 1h
+🎯 1h RSI 23-31 (1h down: 14-25)
+✅ BUY = levels within 1%
+💪 STRONG = + 4h ADX under 20
+
+💪 STRONG BUY  BCHUSDT   💵 $173.80
+     Support $171.60 - $172.40
+     Levels line up (0.0%) │ ADX 14
+     1h RSI 23.59 │ 1d📉 4h📉 1h📉
+     Target $186.60 (+7.4%)
+```
+
+- **Website:** a **Price Action** card on the **Strategies** tab (STRONG BUY first) with the support on each timeframe, whether they
+  line up, the 4h ADX, the three trends, the RSI and its band, the target, the stop and the Liquidation map button.
+- **Phone push:** turn on **Strategy pushes** in Settings, then **Price Action** under it (off by default). A new support or a change
+  of signal (READY / BUY / STRONG BUY) is a new entry with its own push count. The 4h candles are read only for coins whose 1h RSI is
+  in its band, so the refresh stays about as fast.
 
 ### coin_overrides
 

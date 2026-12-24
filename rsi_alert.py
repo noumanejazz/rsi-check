@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), the V1 Scalping, SMC and Order Block strategies, a
-twice-daily uptrend list and a scheduled crypto Fear & Greed Index push.
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), the V1 Scalping, SMC, Order Block and Price
+Action strategies, a twice-daily uptrend list and a scheduled crypto Fear & Greed Index push.
 
 Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
 Standard library only, Python 3.9+.
@@ -166,6 +166,18 @@ class Settings:
     order_block_enabled: bool = False  # alerts.order_block: the Order Block push (also needs strategies_enabled)
     ob_min_move_pct: float = 2.0       # Order Block: the move that broke structure must be at least this many % above the zone
     ob_need_gap: bool = True           # Order Block: ... and must have left a gap (a fair value gap)
+    price_action_enabled: bool = False  # alerts.price_action: the Price Action push (also needs strategies_enabled)
+    pa_rsi_low: float = 23.0           # Price Action: the 1h RSI band ...
+    pa_rsi_high: float = 31.0
+    pa_down_rsi_low: float = 14.0      # ... and the band when the 1h trend is down
+    pa_down_rsi_high: float = 25.0
+    pa_align_pct: float = 1.0          # Price Action: the 1d / 4h / 1h support lows "line up" when they are within this % of price
+    pa_adx_max: float = 20.0           # Price Action: 4h ADX(14) under this = consolidation (sideways)
+
+    @property
+    def price_action_push(self) -> bool:
+        """True when the Price Action push is on: the Strategy notifications switch AND its Price Action sub-switch."""
+        return self.strategies_enabled and self.price_action_enabled
 
     @property
     def order_block_push(self) -> bool:
@@ -330,7 +342,7 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "alerts": {"range": "range_alert", "level": "level_alert",
                "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify",
                "paused": "notifications_paused", "strategies": "strategies_alert", "v1_scalping": "v1_scalping_alert",
-               "smc": "smc_alert", "order_block": "order_block_alert"},
+               "smc": "smc_alert", "order_block": "order_block_alert", "price_action": "price_action_alert"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
@@ -338,6 +350,9 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "v1_scalping": {"rsi_low": "v1_scalping_rsi_low", "rsi_high": "v1_scalping_rsi_high"},
     "smc": {"rsi_low": "smc_rsi_low", "rsi_high": "smc_rsi_high", "min_drop_pct": "smc_min_drop_pct"},
     "order_block": {"min_move_pct": "order_block_min_move_pct", "need_gap": "order_block_need_gap"},
+    "price_action": {"rsi_low": "price_action_rsi_low", "rsi_high": "price_action_rsi_high",
+                     "down_rsi_low": "price_action_down_rsi_low", "down_rsi_high": "price_action_down_rsi_high",
+                     "align_pct": "price_action_align_pct", "adx_max": "price_action_adx_max"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
@@ -499,6 +514,15 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
 
     smc_min_drop = _get_number(data, "smc_min_drop_pct", 0.3, 0, 10, label=name("smc_min_drop_pct"))
 
+    pa_bands = []
+    for low_key, high_key, low_default, high_default in (("price_action_rsi_low", "price_action_rsi_high", 23.0, 31.0),
+                                                         ("price_action_down_rsi_low", "price_action_down_rsi_high", 14.0, 25.0)):
+        band_low = _get_number(data, low_key, low_default, 0, 100, label=name(low_key))
+        band_high = _get_number(data, high_key, high_default, 0, 100, label=name(high_key))
+        if not band_low < band_high:
+            raise ConfigError(f"{name(low_key)} must be below {name(high_key)} (got {band_low:g} and {band_high:g})")
+        pa_bands.append((band_low, band_high))
+
     return Settings(
         watches=tuple(watches),
         use_closed_candle=_get_bool(data, "use_closed_candle", False, name("use_closed_candle")),
@@ -544,6 +568,13 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         order_block_enabled=_get_bool(data, "order_block_alert", False, name("order_block_alert")),
         ob_min_move_pct=_get_number(data, "order_block_min_move_pct", 2.0, 0, 50, label=name("order_block_min_move_pct")),
         ob_need_gap=_get_bool(data, "order_block_need_gap", True, name("order_block_need_gap")),
+        price_action_enabled=_get_bool(data, "price_action_alert", False, name("price_action_alert")),
+        pa_rsi_low=pa_bands[0][0],
+        pa_rsi_high=pa_bands[0][1],
+        pa_down_rsi_low=pa_bands[1][0],
+        pa_down_rsi_high=pa_bands[1][1],
+        pa_align_pct=_get_number(data, "price_action_align_pct", 1.0, 0, 10, label=name("price_action_align_pct")),
+        pa_adx_max=_get_number(data, "price_action_adx_max", 20.0, 1, 100, label=name("price_action_adx_max")),
     )
 
 
@@ -1396,6 +1427,237 @@ def order_block_zone_id(read: OrderBlockRead) -> Optional[str]:
     return None if read.top is None or read.bottom is None else f"{read.bottom:g}-{read.top:g}"
 
 
+# --------------------------------------------------------------------------- strategies: Price Action
+
+PRICE_ACTION = "price_action"
+PA_INTERVALS = ("1d", "4h", "1h")                  # the support is found on 1d, then refined on 4h and on 1h
+PA_SWING = 3                                       # a swing low / high: lower / higher than the 3 candles on each side
+PA_LOOKBACK = {"1d": 120, "4h": 180, "1h": 240}    # supports are looked for this many candles back (120 days, 30 days, 10 days)
+PA_NEAR_PCT = 1.0                                  # "price at the support": the latest 1h low is at most this % above the zone top
+PA_ADX_LENGTH = 14                                 # ADX(14) with smoothing 14 on 4h, TradingView's built-in "ADX" / "DMI"
+PA_ADX_INTERVAL = "4h"
+PA_STATUS_RANK = {"strong": 0, "buy": 1, "ready": 2}
+
+
+@dataclass(frozen=True)
+class Zone:
+    """A support (or resistance) zone on one timeframe."""
+    bottom: float
+    top: float
+    kind: str      # "engulfing" (a bullish / bearish engulfing candle) or "swing" (a swing low / high)
+    ago: int       # the candle that made it was this many candles before the latest one
+
+
+@dataclass(frozen=True)
+class PriceActionRead:
+    """One coin judged by the Price Action strategy."""
+    ok: bool                                            # listed: READY, BUY or STRONG BUY
+    reason: Optional[str]                               # why not, when not ok
+    status: Optional[str] = None                        # "ready" | "buy" | "strong"
+    rsi: Optional[float] = None                         # the 1h RSI of the latest candle
+    band: Optional[Tuple[float, float]] = None          # the 1h RSI band used (the down band when the 1h trend is down)
+    trends: Tuple[Tuple[str, Optional[str]], ...] = ()  # (interval, trend) for 1d, 4h and 1h
+    zones: Tuple[Tuple[str, Optional[Zone]], ...] = ()  # the support found on 1d, then refined on 4h and 1h (None: none near it)
+    zone: Optional[Zone] = None                         # the support price is at: the most refined one
+    spread_pct: Optional[float] = None                  # how far apart the three support lows are, % of price
+    aligned: bool = False                               # all three zones found and spread_pct <= pa_align_pct
+    adx: Optional[float] = None                         # ADX(14) on 4h
+    consolidating: bool = False                         # adx under pa_adx_max: the market moves sideways
+    resistance: Optional[Zone] = None                   # the nearest 1d resistance above price (the target)
+    price: Optional[float] = None                       # the latest 1h close
+
+
+def _has_ohlc(candles: Sequence[float]) -> bool:
+    parts = [getattr(candles, name, None) for name in ("opens", "highs", "lows")]
+    return all(part is not None and len(part) == len(candles) for part in parts)
+
+
+def _rma(values: Sequence[float], length: int) -> List[float]:
+    """Pine's ta.rma (Wilder's moving average): seeded by the SMA of the first `length` values, then alpha = 1 / length. One value
+    per input from index length - 1 on."""
+    if len(values) < length:
+        return []
+    out = [sum(values[:length]) / length]
+    for value in values[length:]:
+        out.append((out[-1] * (length - 1) + value) / length)
+    return out
+
+
+def adx(candles: Sequence[float], length: int = PA_ADX_LENGTH) -> Optional[float]:
+    """The latest ADX, like TradingView's ta.dmi(length, length): +DM / -DM / true range from the second candle on, each smoothed with
+    ta.rma, DX = 100 * |+DI - -DI| / (+DI + -DI), ADX = ta.rma(DX). None without open / high / low or with too few candles."""
+    if not _has_ohlc(candles):
+        return None
+    highs, lows, closes = candles.highs, candles.lows, list(candles)   # type: ignore[attr-defined]
+    plus, minus, ranges = [], [], []
+    for i in range(1, len(closes)):
+        up, down = highs[i] - highs[i - 1], lows[i - 1] - lows[i]
+        plus.append(up if up > down and up > 0 else 0.0)
+        minus.append(down if down > up and down > 0 else 0.0)
+        ranges.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+    smooth_range, smooth_plus, smooth_minus = _rma(ranges, length), _rma(plus, length), _rma(minus, length)
+    dx = []
+    for r, p, m in zip(smooth_range, smooth_plus, smooth_minus):
+        di_plus, di_minus = (100 * p / r, 100 * m / r) if r else (0.0, 0.0)
+        total = di_plus + di_minus
+        dx.append(abs(di_plus - di_minus) / (total if total else 1.0))
+    smooth_dx = _rma(dx, length)
+    return 100 * smooth_dx[-1] if smooth_dx else None
+
+
+def _suffix(values: Sequence[float], pick: Callable[[float, float], float], empty: float) -> List[float]:
+    """out[i] = pick over values[i + 1:] (`empty` for the last one): the lowest / highest close AFTER each candle."""
+    out = [empty] * len(values)
+    for i in range(len(values) - 2, -1, -1):
+        out[i] = pick(values[i + 1], out[i + 1])
+    return out
+
+
+def support_zones(candles: Sequence[float], lookback: int) -> List[Zone]:
+    """Unbroken support zones at or under the latest close, from the last `lookback` candles (the latest candle itself never counts):
+      - a bullish engulfing candle: a green candle whose body covers the previous red candle's body (it opens at or under that close and
+        closes at or above that open); zone = the lower low of the two candles up to the engulfing candle's open;
+      - a swing low: a low under the PA_SWING candles on each side; zone = that low up to the bottom of its body.
+    Unbroken = no candle after it closed under the zone bottom."""
+    if not _has_ohlc(candles):
+        return []
+    opens, lows, closes = candles.opens, candles.lows, list(candles)   # type: ignore[attr-defined]
+    n, now = len(closes), len(closes) - 1
+    lowest_after = _suffix(closes, min, float("inf"))
+    zones: List[Zone] = []
+    for i in range(max(1, n - lookback), now):
+        if (closes[i] > opens[i] and closes[i - 1] < opens[i - 1]
+                and opens[i] <= closes[i - 1] and closes[i] >= opens[i - 1]):
+            zones.append(Zone(min(lows[i - 1], lows[i]), opens[i], "engulfing", now - i))
+        if (i >= PA_SWING and i + PA_SWING <= now
+                and all(lows[i] < lows[k] for k in range(i - PA_SWING, i + PA_SWING + 1) if k != i)):
+            zones.append(Zone(lows[i], min(opens[i], closes[i]), "swing", now - i))
+    return [z for z in zones if lowest_after[now - z.ago] >= z.bottom and z.bottom <= closes[now]]
+
+
+def resistance_zones(candles: Sequence[float], lookback: int) -> List[Zone]:
+    """Unbroken resistance zones above the latest close: bearish engulfing candles (zone = the engulfing candle's open up to the higher
+    high of the two) and swing highs (zone = the top of the body up to the high). Unbroken = no candle after it closed above the zone top."""
+    if not _has_ohlc(candles):
+        return []
+    opens, highs, closes = candles.opens, candles.highs, list(candles)   # type: ignore[attr-defined]
+    n, now = len(closes), len(closes) - 1
+    highest_after = _suffix(closes, max, float("-inf"))
+    zones: List[Zone] = []
+    for i in range(max(1, n - lookback), now):
+        if (closes[i] < opens[i] and closes[i - 1] > opens[i - 1]
+                and opens[i] >= closes[i - 1] and closes[i] <= opens[i - 1]):
+            zones.append(Zone(opens[i], max(highs[i - 1], highs[i]), "engulfing", now - i))
+        if (i >= PA_SWING and i + PA_SWING <= now
+                and all(highs[i] > highs[k] for k in range(i - PA_SWING, i + PA_SWING + 1) if k != i)):
+            zones.append(Zone(max(opens[i], closes[i]), highs[i], "swing", now - i))
+    return [z for z in zones if highest_after[now - z.ago] <= z.top and z.bottom > closes[now]]
+
+
+def level_gap(a: Zone, b: Zone) -> float:
+    """How far apart two supports are, in price: the distance between their lows (the support line a trader draws). Zone heights differ
+    a lot between timeframes (one long wick makes a tall zone), so overlapping zones alone would line up far too easily."""
+    return abs(a.bottom - b.bottom)
+
+
+def _nearest_support(zones: Sequence[Zone]) -> Optional[Zone]:
+    """The 1d support: the nearest bullish engulfing zone under price (the owner's priority), else the nearest swing low."""
+    engulfing = [z for z in zones if z.kind == "engulfing"]
+    pool = engulfing or list(zones)
+    return max(pool, key=lambda z: (z.top, -z.ago)) if pool else None
+
+
+def _closest_to(zones: Sequence[Zone], anchor: Zone) -> Optional[Zone]:
+    """The zone of a lower timeframe that refines `anchor`: the one closest to it, an engulfing one first, then the nearest to price."""
+    return min(zones, key=lambda z: (level_gap(z, anchor), z.kind != "engulfing", -z.top)) if zones else None
+
+
+def levels_spread(zones: Sequence[Optional[Zone]], price: float) -> Optional[float]:
+    """How far apart the support lows of the zones are (highest minus lowest), % of price; None when one is missing."""
+    if not zones or any(z is None for z in zones) or not price:
+        return None
+    lows = [z.bottom for z in zones if z is not None]
+    return (max(lows) - min(lows)) / price * 100
+
+
+def price_action_read(settings: Settings, candles_1h: Sequence[float], get_4h: Callable[[], Optional[Sequence[float]]],
+                      get_1d: Callable[[], Optional[Sequence[float]]], period: int) -> PriceActionRead:
+    """Price Action (spot, buy signals only), the owner's rules of 2026-12-24, cheapest first (4h and 1d are read only when needed):
+      1. the 1h RSI is inside pa_rsi_low..high, or pa_down_rsi_low..high when the 1h trend is down (price under the EMA trend_ema);
+      2. the 1d support: the nearest unbroken bullish engulfing zone under price, else the nearest swing low (support_zones);
+      3. refined on 4h: the 4h support whose low is closest to the 1d one; 4. refined on 1h: the same against the 4h support;
+      price must be AT the most refined zone: the latest 1h low at most PA_NEAR_PCT % above its top.
+    That is READY. BUY when the three support lows line up: within pa_align_pct % of price (5). STRONG BUY when the market is
+    also consolidating: 4h ADX(14) under pa_adx_max (the owner: support and resistance work best in a sideways market). The trends of
+    1d, 4h and 1h are shown; only the 1h one matters (it picks the RSI band). Liquidation is NOT checked (the owner checks it by hand)."""
+    try:
+        series = rsi_series(list(candles_1h), period)
+    except ValueError:
+        return PriceActionRead(False, "1h RSI unknown")
+    rsi = series[-1]
+    if rsi is None:
+        return PriceActionRead(False, "1h RSI unknown")
+    trend_1h = own_trend(candles_1h, settings)
+    down = trend_1h == DOWNTREND
+    band = (settings.pa_down_rsi_low, settings.pa_down_rsi_high) if down else (settings.pa_rsi_low, settings.pa_rsi_high)
+    if not band[0] <= rsi <= band[1]:
+        return PriceActionRead(False, f"1h RSI {rsi:.2f} not in {band[0]:g}-{band[1]:g}" + (" (1h trend down)" if down else ""),
+                               rsi=rsi, band=band)
+    if not _has_ohlc(candles_1h):
+        return PriceActionRead(False, "1h candles have no open / high / low", rsi=rsi, band=band)
+    candles_1d = get_1d()
+    if candles_1d is None or not _has_ohlc(candles_1d):
+        return PriceActionRead(False, "1d candles unavailable", rsi=rsi, band=band)
+    d1 = _nearest_support(support_zones(candles_1d, PA_LOOKBACK["1d"]))
+    if d1 is None:
+        return PriceActionRead(False, "no unbroken 1d support under price", rsi=rsi, band=band)
+    candles_4h = get_4h()
+    if candles_4h is None or not _has_ohlc(candles_4h):
+        return PriceActionRead(False, "4h candles unavailable", rsi=rsi, band=band)
+    h4 = _closest_to(support_zones(candles_4h, PA_LOOKBACK["4h"]), d1)
+    h1 = _closest_to(support_zones(candles_1h, PA_LOOKBACK["1h"]), h4 or d1)
+    zone = h1 or h4 or d1
+    price, low_now = candles_1h[-1], candles_1h.lows[-1]   # type: ignore[attr-defined]
+    trends = (("1d", own_trend(candles_1d, settings)), ("4h", own_trend(candles_4h, settings)), ("1h", trend_1h))
+    zones = (("1d", d1), ("4h", h4), ("1h", h1))
+    if low_now > zone.top * (1 + PA_NEAR_PCT / 100):
+        return PriceActionRead(False, f"price is {(low_now / zone.top - 1) * 100:.1f}% above the support {zone.bottom:g}-{zone.top:g}",
+                               rsi=rsi, band=band, trends=trends, zones=zones, zone=zone, price=price)
+    spread = levels_spread([d1, h4, h1], price)
+    aligned = spread is not None and spread <= settings.pa_align_pct
+    strength = adx(candles_4h)
+    consolidating = strength is not None and strength < settings.pa_adx_max
+    status = "strong" if aligned and consolidating else "buy" if aligned else "ready"
+    above = resistance_zones(candles_1d, PA_LOOKBACK["1d"])
+    resistance = min(above, key=lambda z: (z.bottom, z.ago)) if above else None
+    return PriceActionRead(True, None, status, rsi, band, trends, zones, zone, spread, aligned, strength, consolidating, resistance, price)
+
+
+def price_action_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> PriceActionRead:
+    """The Price Action verdict of a coin read through `fetch` (on the website the cycle's cache: the 1h and 1d candles are there
+    already; the 4h ones are read only for a coin whose 1h RSI is in its band)."""
+    def on(interval: str) -> Optional[Sequence[float]]:
+        try:
+            return fetch(replace(watch, interval=interval), settings.use_closed_candle)
+        except FetchError:
+            return None
+    candles_1h = on("1h")
+    if candles_1h is None:
+        return PriceActionRead(False, "1h candles unavailable")
+    return price_action_read(settings, candles_1h, lambda: on("4h"), lambda: on("1d"), watch.period)
+
+
+def price_action_state_key(watch: Watch, settings: Settings) -> str:
+    """State key for the Price Action push; changing an RSI band starts from a clean slate."""
+    return (f"strategy:{PRICE_ACTION}:{watch.key}:{settings.pa_rsi_low:g}-{settings.pa_rsi_high:g}:"
+            f"{settings.pa_down_rsi_low:g}-{settings.pa_down_rsi_high:g}")
+
+
+def price_action_zone_id(read: PriceActionRead) -> Optional[str]:
+    """Which support a signal is about (kept in the state, so a new support is a new entry with its own push count)."""
+    return None if read.zone is None else f"{read.zone.bottom:g}-{read.zone.top:g}"
+
+
 def rsi_last_two(candles: Sequence[float], period: int) -> Optional[Tuple[float, float]]:
     """(the previous candle's RSI, the latest RSI), or None with too few candles. On a live candle the latest still moves."""
     try:
@@ -1938,6 +2200,46 @@ def build_order_block_message(hits: Sequence[ObHit], settings: Settings,
     return title, body, short
 
 
+PaHit = Tuple[Watch, PriceActionRead]
+PA_MARKS = {"strong": "\U0001F4AA STRONG BUY", "buy": "\u2705 BUY", "ready": "\u23F3 READY"}
+
+
+def build_price_action_message(hits: Sequence[PaHit], settings: Settings,
+                               now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for the coins at a Price Action support: STRONG BUY first, then BUY, then READY, then the
+    lowest 1h RSI. Each coin shows the support it is at, whether the 1d / 4h / 1h levels line up, the 4h ADX, the trends and the target."""
+    hits = sorted(hits, key=lambda h: (PA_STATUS_RANK.get(h[1].status or "ready", 3), h[1].rsi or 0.0, h[0].symbol))
+    counts = [(status, sum(1 for _, read in hits if read.status == status)) for status in ("strong", "buy", "ready")]
+    parts = [f"{n} {PA_MARKS[status].split(' ', 1)[1]}" for status, n in counts if n]
+    best = hits[0][1].status if hits else "ready"
+    icon = PA_MARKS.get(best or "ready", PA_MARKS["ready"]).split(" ", 1)[0]
+    title = f"{icon} Price Action \u00B7 " + " \u00B7 ".join(parts)
+    blocks: List[str] = []
+    for w, read in hits:
+        zone = read.zone
+        lines = [f"{PA_MARKS.get(read.status or 'ready')}  {w.symbol}   \U0001F4B5 {_fmt_level(read.price or 0.0, w.symbol)}"]
+        if zone is not None:
+            lines.append(f"     Support {_fmt_level(zone.bottom, w.symbol)} - {_fmt_level(zone.top, w.symbol)}")
+        levels = (f"Levels line up ({read.spread_pct:.1f}%)" if read.aligned
+                  else f"Levels apart ({read.spread_pct:.1f}%)" if read.spread_pct is not None else "Levels apart")
+        lines.append(f"     {levels} \u2502 ADX {_fmt_rsi(read.adx, 0)}")
+        trends = " ".join(f"{iv}{TREND_ICONS.get(trend, TREND_ICONS[None])}" for iv, trend in read.trends)
+        lines.append(f"     {OB_INTERVAL} RSI {_fmt_rsi(read.rsi)} \u2502 {trends}")
+        if read.resistance is not None and read.price:
+            target = read.resistance.bottom
+            lines.append(f"     Target {_fmt_level(target, w.symbol)} ({(target / read.price - 1) * 100:+.1f}%)")
+        blocks.append("\n".join(lines))
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    rules = (f"\U0001F9ED 1d support (engulfing first) > 4h > 1h\n"
+             f"\U0001F3AF 1h RSI {settings.pa_rsi_low:g}-{settings.pa_rsi_high:g}"
+             f" (1h down: {settings.pa_down_rsi_low:g}-{settings.pa_down_rsi_high:g})\n"
+             f"\u2705 BUY = levels within {settings.pa_align_pct:g}%\n"
+             f"\U0001F4AA STRONG = + 4h ADX under {settings.pa_adx_max:g}")
+    body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {(read.status or 'ready').upper()}" for w, read in hits)
+    return title, body, short
+
+
 V1Hit = Tuple[Watch, float, float, Context, bool]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain), BUY?
 
 
@@ -2060,7 +2362,7 @@ def run_check(
     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Checks every coin, then sends up to FIVE notifications (never one per coin):
+    """Checks every coin, then sends up to SIX notifications (never one per coin):
       1. the RSI range alert: every coin whose RSI is inside its range;
       2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
          AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
@@ -2071,7 +2373,9 @@ def run_check(
          BUY when the RSI is also rising on that candle and the 30m RSI is above the 1h RSI;
       5. the Order Block strategy (if alerts.strategies and alerts.order_block are on): every coin whose price is back in a fresh strong
          bullish order block on 1h (READY); BUY when this candle is the green confirmation in the zone, the RSI is rising and the 30m RSI
-         is above the 1h RSI. A new block, or READY turning BUY, is a new entry with its own push count.
+         is above the 1h RSI. A new block, or READY turning BUY, is a new entry with its own push count;
+      6. the Price Action strategy (if alerts.strategies and alerts.price_action are on): every coin at a 1d support refined on 4h and 1h
+         with its 1h RSI in the band: READY, BUY when the three levels line up, STRONG BUY when the 4h ADX also says consolidation.
     A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
     default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
     the count restarts when the condition ends. A failed push is not counted.
@@ -2082,6 +2386,7 @@ def run_check(
     v1_hits: List[V1Hit] = []
     smc_hits: List[SmcHit] = []
     ob_hits: List[ObHit] = []
+    pa_hits: List[PaHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
@@ -2164,6 +2469,8 @@ def run_check(
         smc_prev = state.get(smc_key, {})
         ob_key = order_block_state_key(watch, settings)
         ob_prev = state.get(ob_key, {})
+        pa_key = price_action_state_key(watch, settings)
+        pa_prev = state.get(pa_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -2180,6 +2487,8 @@ def run_check(
                 new_state[smc_key] = smc_prev
             if ob_prev:
                 new_state[ob_key] = ob_prev
+            if pa_prev:
+                new_state[pa_key] = pa_prev
             continue
 
         inside, _ = evaluate(rsi, watch, bool(prev.get("inside", False)))
@@ -2255,6 +2564,22 @@ def run_check(
                 ob_hits.append((watch, closes[-1], ob, rsi_30m, buy))
             new_state[ob_key] = {**condition_state(ob.ok, counted, due, rsi, now_iso), "status": status, "zone": zone}
 
+        if settings.price_action_push:
+            def frame(interval: str, w: Watch = watch, own: Sequence[float] = closes) -> Optional[Sequence[float]]:
+                return own if w.interval == interval else candles_on(w, interval)
+            candles_1h = frame("1h")
+            pa = (price_action_read(settings, candles_1h, lambda: frame("4h"), lambda: frame("1d"), watch.period)
+                  if candles_1h is not None else PriceActionRead(False, "1h candles unavailable"))
+            status = pa.status if pa.ok else None
+            zone = price_action_zone_id(pa) if pa.ok else None
+            log.info("%-28s Price Action: %s", watch.label, f"{status.upper()} {zone}" if status else f"skip, {pa.reason}")
+            # a new support, or a status change (READY / BUY / STRONG BUY), is a new entry with its own push count
+            counted = pa_prev if pa_prev.get("status") == status and pa_prev.get("zone") == zone else {}
+            due = alert_due(pa.ok, counted, limit)
+            if due:
+                pa_hits.append((watch, pa))
+            new_state[pa_key] = {**condition_state(pa.ok, counted, due, rsi, now_iso), "status": status, "zone": zone}
+
     if hits and notifier is not None:
         title, text, short = build_message(hits)
         try:
@@ -2319,6 +2644,19 @@ def run_check(
                 _unmark_alert(new_state[order_block_state_key(hit[0], settings)])
     elif settings.order_block_push and not ob_hits:
         log.info("no coin is retesting a strong order block")
+
+    if pa_hits and notifier is not None:
+        title, text, short = build_price_action_message(pa_hits, settings)
+        try:
+            notifier.send(title, text, short, group=BARK_GROUP_STRATEGY)
+            log.info("Price Action alert sent for %d coin(s): %s", len(pa_hits), short)
+        except NotifyError as exc:
+            log.error("Price Action notification failed, will retry next run: %s", exc)
+            failures += 1
+            for hit in pa_hits:
+                _unmark_alert(new_state[price_action_state_key(hit[0], settings)])
+    elif settings.price_action_push and not pa_hits:
+        log.info("no coin is at a Price Action support")
 
     return new_state, failures
 
@@ -2653,6 +2991,8 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
         active_keys |= {smc_state_key(w, settings) for w in settings.watches}
     if settings.order_block_push:
         active_keys |= {order_block_state_key(w, settings) for w in settings.watches}
+    if settings.price_action_push:
+        active_keys |= {price_action_state_key(w, settings) for w in settings.watches}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     return RunPlan(settings, state, meta, top_failed)
 

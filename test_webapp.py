@@ -2497,5 +2497,26 @@ class PriceActionRowAndPayloadTests(TempCase):
         json.dumps(payload)
 
 
+
+class RsiMoveRowTests(TempCase):
+    def test_the_row_says_whether_the_rsi_rises_against_the_previous_candle(self):
+        settings = settings_for(self.tmp)
+        for series in (RISING, FALLING):
+            row = compute_row(settings.watches[0], settings, "coin", fake_fetch(series), lambda s: None, {}, 1.0)
+            prev, now = ra.rsi_last_two(series, settings.watches[0].period)
+            self.assertAlmostEqual(row["rsiPrev"], prev)
+            self.assertEqual(row["rsiRising"], now > prev)
+            self.assertAlmostEqual(row["rsi"], now)
+        up = with_ohlc(list(FALLING[:-1]) + [FALLING[-2] * 1.05])                  # the last candle jumps: RSI up
+        self.assertTrue(compute_row(settings.watches[0], settings, "coin", fake_fetch(up), lambda s: None, {}, 1.0)["rsiRising"])
+        down = with_ohlc(list(RISING[:-1]) + [RISING[-2] * 0.95])                   # the last candle drops: RSI down
+        self.assertFalse(compute_row(settings.watches[0], settings, "coin", fake_fetch(down), lambda s: None, {}, 1.0)["rsiRising"])
+
+    def test_unknown_when_there_are_too_few_candles(self):
+        from rsiweb.dashboard import rsi_move
+        self.assertEqual(rsi_move([1.0, 2.0, 3.0], 14), {"rsiPrev": None, "rsiRising": None})
+        self.assertEqual(rsi_move([], 14), {"rsiPrev": None, "rsiRising": None})
+
+
 if __name__ == "__main__":
     unittest.main()

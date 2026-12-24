@@ -89,6 +89,7 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "interval": watch.interval, "period": watch.period, "low": watch.low, "high": watch.high,
         "price": candles[-1] if candles else None,
         "rsi": rsi,
+        **rsi_move(candles, watch.period),
         "trend": _frame(frames, settings.trend_interval)[1],
         "frames": [{"interval": iv, "rsi": r, "trend": t} for iv, r, t in frames if iv in shown],
         "strategies": strategies,
@@ -97,6 +98,13 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
         "level": level,
         "updatedAt": now,
     }
+
+
+def rsi_move(candles: Sequence[float], period: int) -> Dict[str, Any]:
+    """{"rsiPrev": the previous candle's RSI, "rsiRising": latest above it (equal is not rising)} on the coin's own candles, which the
+    row already has (no Binance call). Both None when unknown."""
+    pair = ra.rsi_last_two(candles, period) if candles else None
+    return {"rsiPrev": None if pair is None else pair[0], "rsiRising": None if pair is None else pair[1] > pair[0]}
 
 
 def _zone_dict(zone: Optional[ra.Zone]) -> Optional[Dict[str, Any]]:

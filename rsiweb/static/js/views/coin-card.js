@@ -10,6 +10,14 @@ import { staleBadge } from '../freshness.js';
 
 const clamp = (n) => Math.min(100, Math.max(0, n));
 
+// Is the RSI rising or falling against the previous candle of the coin's own chart? Arrow and word only, no colour: green / red
+// stay price direction. Null when unknown.
+function rsiMove(row, cls) {
+  if (row.rsiRising == null) return null;
+  const was = row.rsiPrev == null ? '' : `, was ${rsi(row.rsiPrev)} on the previous ${row.interval} candle`;
+  return h('span', { class: cls, title: `RSI ${row.rsiRising ? 'rising' : 'falling'}${was}` }, row.rsiRising ? '▲ Rising' : '▼ Falling');
+}
+
 // Where the coin's RSI sits against its own alert range: { kind, text }.
 export function rsiState(row) {
   if (row.rsi == null) return { kind: 'unknown', text: 'RSI unavailable' };
@@ -124,7 +132,8 @@ export function compactCard(row, meta, copy, open, copyLink) {
     h('div', { class: 'cc-line-row' },
       h('div', { class: 'cc-line', title: `RSI length ${row.period} on the ${row.interval} chart` },
         h('span', { class: 'tf' }, `${row.interval} RSI`),
-        h('b', { class: 'cc-rsi-val num' }, rsi(row.rsi))),
+        h('b', { class: 'cc-rsi-val num' }, rsi(row.rsi)),
+        row.level && row.level.atLevel ? rsiMove(row, 'cc-rsi-move') : null),   // at the RSI level: which way it is heading
       chartLinks(row.symbol, row.market, copyLink)),
     h('div', { class: 'cc-foot' },
       h('div', { class: 'cc-trend', title: known ? `Price is ${frame.trend === 'up' ? 'above' : 'below'} its EMA ${meta.trendEma} on ${row.interval}` : 'Trend unknown' },
@@ -148,7 +157,7 @@ export function detailCard(row, meta, copy, copyLink) {
       h('div', { class: 'cc-price num', title: 'Last price' }, price(row.price))),
     h('section', { class: 'cc-rsi' },
       h('div', { class: 'cc-rsi-top' },
-        h('div', { class: 'rsi-val num' }, rsi(row.rsi), h('small', null, 'RSI')),
+        h('div', { class: 'rsi-val num' }, rsi(row.rsi), h('small', null, 'RSI'), rsiMove(row, 'rsi-move')),
         h('span', { class: `pill ${state.kind}` }, state.text)),
       gauge(row, state)),
     h('section', { class: 'cc-block' },

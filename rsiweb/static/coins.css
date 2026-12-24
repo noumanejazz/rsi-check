@@ -103,6 +103,8 @@
 .tv-acts.wide { flex-wrap: wrap; gap: 8px; }
 .tv-acts.wide .btn { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 12px; text-decoration: none; color: var(--text); }
 .cc-rsi-val { font-size: 15px; }
+.cc-rsi-move { font-size: 12px; font-weight: 700; white-space: nowrap; }   /* RSI direction: arrow + word, no colour */
+.rsi-move { font-size: 13px; font-weight: 700; margin-left: 10px; color: var(--muted); }
 .cc-details {
   flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); border-radius: 9px; cursor: pointer;

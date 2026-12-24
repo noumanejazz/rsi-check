@@ -117,6 +117,14 @@ SECTIONS: Tuple[Section, ...] = (
               "The new low must be this far under the lowest low since the previous swing, so an equal low does not count. 0 = any.",
               0.3, 0, 10, parent="alerts.smc"),
     ), "Push is off. These still decide which coins the Strategies page lists."),
+    Section("Order Block", "strategies",
+            "Price back in a fresh strong 1h order block: the last red candle before a move that broke the last swing high. BUY when this candle is green in the zone, the 1h RSI is rising and the 30m RSI is above the 1h RSI, else READY.", (
+        Field("alerts.order_block", "bool", "Send this push", "", False, parent="alerts.strategies"),
+        Field("order_block.min_move_pct", "float", "Strong move of at least (%)",
+              "How far above the zone the break of structure must close. 0 = any.", 2, 0, 50, parent="alerts.order_block"),
+        Field("order_block.need_gap", "bool", "The move must leave a gap",
+              "A candle whose low is above the high two candles before it (a fair value gap).", True, parent="alerts.order_block"),
+    ), "Push is off. These still decide which coins the Strategies page lists."),
     Section("Refresh", "general", "How often everything is read again.", (
         Field("web.refresh_minutes", "int", "Run everything every (minutes)",
               "One run reads all coins, sends the alerts and refreshes this page.", 5, 1, 60),

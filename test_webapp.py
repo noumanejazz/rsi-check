@@ -1022,7 +1022,7 @@ class PayloadTests(TempCase):
             watch.key: {"inside": True, "alerts": 2, "checked_at": "2026-12-23T10:00:00+00:00"},
             ra.level_state_key(watch, settings): {"inside": True, "alerts": 1}}))
         payload = dashboard_payload(store, state, settings, None, 20.0)
-        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "v1Scalping": 0, "smc": 0})
+        self.assertEqual(payload["rows"][0]["alerts"], {"range": 2, "level": 1, "v1Scalping": 0, "smc": 0, "orderBlock": 0})
         meta = payload["meta"]
         self.assertEqual((meta["now"], meta["paused"], meta["levelAlert"], meta["alertLimit"]), (20.0, False, True, 3))
         self.assertEqual(meta["engineLastRun"], 1798020000.0)  # 2026-12-23 10:00 UTC
@@ -1062,9 +1062,10 @@ class PayloadTests(TempCase):
         self.assertIn("engineStale", meta)
         self.assertEqual(payload["rows"][0]["updatedAt"], 100.0)
         row = {"symbol": "BTCUSDT", "price": 1.0, "updatedAt": 77.0,
-               "strategies": {ra.V1_SCALPING: {"ok": True, "ha1h": True, "ha30m": True}, ra.SMC: {"ok": True}}}
+               "strategies": {ra.V1_SCALPING: {"ok": True, "ha1h": True, "ha30m": True}, ra.SMC: {"ok": True},
+                              ra.ORDER_BLOCK: {"ok": True}}}
         listed = strategies_payload([row], settings)
-        self.assertEqual([s["id"] for s in listed], [ra.V1_SCALPING, ra.SMC])
+        self.assertEqual([s["id"] for s in listed], [ra.V1_SCALPING, ra.SMC, ra.ORDER_BLOCK])
         for strategy in listed:
             self.assertEqual([c["updatedAt"] for c in strategy["coins"]], [77.0])
 
@@ -1145,7 +1146,9 @@ class SettingsTests(TempCase):
                 "web.refresh_minutes": "web_refresh_minutes", "alerts.strategies": "strategies_enabled",
                 "alerts.v1_scalping": "v1_scalping_enabled", "v1_scalping.rsi_low": "v1_scalping_rsi_low",
                 "v1_scalping.rsi_high": "v1_scalping_rsi_high", "alerts.smc": "smc_enabled", "smc.rsi_low": "smc_rsi_low",
-                "smc.rsi_high": "smc_rsi_high", "smc.min_drop_pct": "smc_min_drop_pct"}
+                "smc.rsi_high": "smc_rsi_high", "smc.min_drop_pct": "smc_min_drop_pct",
+                "alerts.order_block": "order_block_enabled", "order_block.min_move_pct": "ob_min_move_pct",
+                "order_block.need_gap": "ob_need_gap"}
         explicit = {"alerts.range", "rsi.interval", "rsi.period", "rsi_range.rsi_low", "rsi_range.rsi_high",
                     "leading_rsi.interval", "trend.interval", "trend.ema"}  # set in MINIMAL_CONFIG
         for key, name in attr.items():
@@ -1278,7 +1281,7 @@ class StrategyPayloadTests(TempCase):
 
     def test_the_page_lists_v1_scalping_with_its_rules_and_the_coins_that_follow_them(self):
         _, payload = self.payload(series={"BTCUSDT": V1_OK, "ETHUSDT": dict(V1_OK, **{"1d": FALLING})})
-        v1, _smc = payload["strategies"]
+        v1, _smc, _ob = payload["strategies"]
         self.assertEqual((v1["id"], v1["name"]), ("v1_scalping", "V1 Scalping"))
         self.assertEqual(v1["rules"], ["1h trend is up (price above EMA 20)", "1d trend is up (price above EMA 20)",
                                        "1h RSI is between 50 and 55", "30m RSI is above the 1h RSI",
@@ -2360,6 +2363,79 @@ class SmokeAgainstTheRealConfig(unittest.TestCase):
         self.assertGreater(len(settings.watches), 0)
         self.assertEqual(settings.web_port, 8765)
         describe_settings(config.CONFIG_PATH, Path("/nonexistent/config.web.json"))
+
+
+
+def icp_1h(upto):
+    """The real ICPUSDT 1h candles of the Order Block fixture, up to the candle that opens `upto` ("DD HH:MM", December 2026, UTC)."""
+    import ob_fixture_icp as icp
+    first = ra.datetime.strptime(icp.FIRST_CANDLE_UTC, "%Y-%m-%d %H:%M")
+    i = int((ra.datetime.strptime(f"2026-12-{upto}", "%Y-%m-%d %H:%M") - first).total_seconds() // 3600)
+    return ra.Closes(icp.CLOSES[:i + 1], icp.LOWS[:i + 1], False, icp.OPENS[:i + 1], icp.HIGHS[:i + 1])
+
+
+OB_BUY_1H = icp_1h("23 15:00")      # the green confirmation candle back in the 1.407 - 1.417 zone, the RSI rising
+OB_READY_1H = icp_1h("23 13:00")    # the first touch of that zone
+
+
+class OrderBlockRowAndPayloadTests(TempCase):
+    def settings(self, **alerts):
+        return settings_for(self.tmp, strategy_config(**alerts))
+
+    def row(self, one_h, settings=None, thirty=RISING):
+        settings = settings or self.settings()
+        return compute_row(settings.watches[0], settings, "coin", fake_fetch(dict(V1_OK, **{"1h": one_h, "30m": thirty})),
+                           lambda s: None, {}, 1.0)
+
+    def test_a_coin_in_a_strong_block_has_the_zone_in_its_row_with_the_push_off_too(self):
+        row = self.row(OB_BUY_1H)
+        ob = row["strategies"]["order_block"]
+        self.assertFalse(self.settings().order_block_push)
+        self.assertEqual((ob["ok"], ob["reason"], ob["bottom"], ob["top"], ob["touchAgo"]), (True, None, 1.407, 1.417, 2))
+        self.assertEqual((ob["reclaim"], ob["rising"], ob["buy"]), (True, True, True))   # 30m RSI 58.7 is above the 1h RSI
+        self.assertAlmostEqual(ob["rsi1h"], ra.wilder_rsi(OB_BUY_1H, 14))
+        self.assertGreater(ob["movePct"], 2)
+        self.assertFalse(self.row(OB_BUY_1H, thirty=FALLING)["strategies"]["order_block"]["buy"])   # 30m below: READY
+        self.assertFalse(self.row(OB_READY_1H)["strategies"]["order_block"]["buy"])                # the red touch candle: READY
+        json.dumps(row)
+
+    def test_a_coin_without_a_signal_says_why(self):
+        ob = self.row(icp_1h("23 00:00"))["strategies"]["order_block"]
+        self.assertEqual((ob["ok"], ob["buy"], ob["reason"]), (False, False, "waiting for price to come back to 1.407-1.417"))
+
+    def test_the_page_lists_order_block_buy_first_with_its_rules_and_the_pushes_sent(self):
+        settings = self.settings(strategies=True, order_block=True)
+        store = DashboardStore()
+        for symbol, one_h in (("BTCUSDT", OB_READY_1H), ("ETHUSDT", OB_BUY_1H)):
+            watch = next(w for w in settings.watches if w.symbol == symbol)
+            store.put(compute_row(watch, settings, "coin", fake_fetch(dict(V1_OK, **{"1h": one_h})), lambda s: None, {}, 10.0))
+        eth = next(w for w in settings.watches if w.symbol == "ETHUSDT")
+        (self.tmp / "state.json").write_text(json.dumps({ra.order_block_state_key(eth, settings): {"inside": True, "alerts": 2}}))
+        payload = dashboard_payload(store, StateReader(self.tmp / "state.json"), settings, None, 20.0)
+        ob = payload["strategies"][2]
+        self.assertEqual((ob["id"], ob["name"]), ("order_block", "Order Block"))
+        self.assertIn("Strong block: the break closed at least 2% above the zone and left a gap "
+                      "(a candle whose low is above the high two candles before it)", ob["rules"])
+        self.assertEqual(len(ob["rules"]), 7)
+        self.assertIn("rules 1 to 4 is READY", ob["note"])
+        self.assertEqual([(c["symbol"], c["status"], c["pushes"]) for c in ob["coins"]],
+                         [("ETHUSDT", "buy", 2), ("BTCUSDT", "ready", 0)])                 # the BUY coin first
+        coin = ob["coins"][0]
+        self.assertEqual((coin["bottom"], coin["top"], coin["touchAgo"], coin["reclaim"]), (1.407, 1.417, 2, True))
+        self.assertEqual(ob["push"], {"strategies": True, "strategy": True, "on": True})
+        self.assertEqual(ob["limit"], 3)
+        self.assertEqual(payload["rows"][0]["alerts"]["orderBlock"] + payload["rows"][1]["alerts"]["orderBlock"], 2)
+        json.dumps(payload)
+
+    def test_the_rules_and_the_switches_follow_the_settings(self):
+        text = strategy_config(strategies=True, order_block=True).replace(
+            '"rsi_range": {', '"order_block": {"min_move_pct": 3.5, "need_gap": false},\n  "rsi_range": {')
+        settings = settings_for(self.tmp, text)
+        ob = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), settings, None, 2.0)["strategies"][2]
+        self.assertIn("Strong block: the break closed at least 3.5% above the zone", ob["rules"])
+        lonely = settings_for(self.tmp, strategy_config(order_block=True))    # the sub-switch alone does not turn the push on
+        ob = dashboard_payload(DashboardStore(), StateReader(self.tmp / "none.json"), lonely, None, 2.0)["strategies"][2]
+        self.assertEqual(ob["push"], {"strategies": False, "strategy": True, "on": False})
 
 
 if __name__ == "__main__":

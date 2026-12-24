@@ -1,7 +1,7 @@
 import { h, clear, copyText } from '../dom.js';
 import { coinIcon } from '../coin-icon.js';
 import { chartLinks, copyChartLink } from '../tradingview.js';
-import { ago, change, price, rsi, trendMark } from '../format.js';
+import { ago, change, pct, price, rsi, trendMark } from '../format.js';
 import { staleBadge } from '../freshness.js';
 
 // The Strategies page: each strategy with its rules, and the coins that follow every rule right now. A coin on the
@@ -90,8 +90,39 @@ function smcCard(coin, strategy, copySymbol, copyLink, meta) {
     pushes(coin, strategy));
 }
 
+// Order Block: price is back in a fresh strong 1h order block (first retest, no close under the zone) = READY. A green BUY SIGNAL when
+// this candle is the confirmation (green, in the zone, closing at or above its bottom), the 1h RSI is rising and the 30m RSI is above it.
+function obCard(coin, strategy, copySymbol, copyLink, meta) {
+  const buy = coin.status === 'buy';
+  const fromTop = coin.price != null && coin.top ? (coin.price / coin.top - 1) * 100 : null;
+  return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
+    head(coin, copySymbol),
+    h('div', { class: 's-top' },
+      h('div', { class: 's-badges' },
+        buy
+          ? h('span', { class: 'status-badge buy-badge', title: 'Back in a strong order block, this candle is the green confirmation in the zone, the 1h RSI is rising and the 30m RSI is above it' }, '✅ BUY SIGNAL')
+          : h('span', { class: 'status-badge ready-badge', title: 'Back in a strong order block. Not a BUY yet: it needs a green candle in the zone, the 1h RSI rising and the 30m RSI above the 1h RSI' }, '⏳ READY'),
+        staleBadge(coin.updatedAt, meta)),
+      chartLinks(coin.symbol, 'spot', copyLink)),
+    h('div', { class: 's-cells' },
+      cell('Zone', h('b', { class: 'num', title: "The block candle's high down to the move's lowest low" }, `${price(coin.bottom)} – ${price(coin.top)}`)),
+      cell('Stop', h('b', { class: 'num', title: 'A low under the zone breaks the block' }, `under ${price(coin.bottom)}`)),
+      cell('Price vs zone top', h('b', { class: 'num' }, pct(fromTop))),
+      cell('Touched', h('b', null, coin.touchAgo ? `${coin.touchAgo} candle${coin.touchAgo === 1 ? '' : 's'} ago` : 'This candle')),
+      cell('Block', h('b', null, `${coin.blockAgo} candles ago`)),
+      cell('Move', h('b', { class: 'num', title: 'How far above the zone the break of structure closed' }, pct(coin.movePct))),
+      cell('1h RSI', h('b', { class: 'num' }, rsi(coin.rsi1h))),
+      cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
+      cell('This candle', h('b', { title: 'Needed for BUY: green, trading in the zone, closing at or above its bottom' },
+        coin.reclaim ? '▲ Green in the zone' : 'Not yet')),
+      cell('RSI on this candle', h('b', { title: 'Needed for BUY: the 1h RSI is higher than on the candle before' },
+        coin.rising ? '▲ Rising' : '▼ Not rising'))),
+    pushes(coin, strategy));
+}
+
 function coinCard(coin, strategy, copySymbol, copyLink, meta) {
   if (strategy.id === 'smc') return smcCard(coin, strategy, copySymbol, copyLink, meta);
+  if (strategy.id === 'order_block') return obCard(coin, strategy, copySymbol, copyLink, meta);
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
     head(coin, copySymbol),

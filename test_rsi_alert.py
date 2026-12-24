@@ -3147,6 +3147,308 @@ class SmcMessageTests(unittest.TestCase):
             self.assertLessEqual(len(line), 45, line)
 
 
+# --------------------------------------------------------------------------- Order Block strategy
+
+def _ob_chart(tail=None, gap=True, flat_after=0, upto=None):
+    """A hand-made 1h chart with ONE strong bullish order block (o, h, l, c per candle):
+       0..39  a calm zigzag around 100 (every high the same, so no swing high)
+       41     the swing high (104)
+       46     the block: the last red candle, its low the move's lowest low -> zone 97.00 - 98.30
+       47..50 the move up: 50 closes at 105.2, above the swing high = the break of structure (+7.02 % above the zone);
+              48's low (99.8) is above 46's high (98.3) = a gap
+       51..56 the pull-back towards the zone (56's low 98.6 is still above it)
+       57     the first touch: low 98.0 in the zone, a red candle -> READY
+       58     the confirmation: green, low 98.1 in the zone, close 99.4, the RSI turning up -> BUY material
+    `tail` replaces the candles from 57 on, `gap=False` gives the move overlapping wicks (no gap), `flat_after` puts that many flat
+    candles right after the break, `upto` cuts the chart after that candle index."""
+    rows = [(100.0, 100.3, 99.9, 100.2) if k % 2 == 0 else (100.2, 100.3, 99.9, 100.0) for k in range(40)]
+    rows += [(100.0, 103.0, 99.9, 102.5), (102.5, 104.0, 102.0, 103.0), (103.0, 103.2, 101.0, 101.5),
+             (101.5, 101.8, 100.0, 100.3), (100.3, 100.6, 98.5, 99.0), (99.0, 99.4, 97.6, 98.0), (98.0, 98.3, 97.0, 97.3),
+             (97.3, 99.5, 97.2, 99.3), (99.3, 101.5, 99.8 if gap else 98.2, 101.3), (101.3, 103.5, 101.0 if gap else 99.4, 103.2),
+             (103.2, 105.5, 103.0 if gap else 101.4, 105.2)]
+    rows += [(105.2, 105.4, 105.0, 105.2)] * flat_after
+    rows += [(105.2, 106.0, 104.8, 105.8), (105.8, 106.3, 105.0, 105.5), (105.5, 105.7, 103.5, 103.8),
+             (103.8, 104.0, 101.5, 101.8), (101.8, 102.0, 99.5, 99.8), (99.8, 100.0, 98.6, 98.9)]
+    rows += tail if tail is not None else [(98.9, 99.0, 98.0, 98.4), (98.4, 99.6, 98.1, 99.4)]
+    if upto is not None:
+        rows = rows[:upto + 1]
+    return ra.Closes([r[3] for r in rows], [r[2] for r in rows], False, [r[0] for r in rows], [r[1] for r in rows])
+
+
+OB_BUY = _ob_chart()                 # ends on the confirmation candle (58)
+OB_READY = _ob_chart(upto=57)        # ends on the first touch (57)
+
+
+def ob_settings(**kw):
+    return smc_settings(**kw)
+
+
+class OrderBlockReadTests(unittest.TestCase):
+    """Order Block: price back in a fresh STRONG bullish order block (a 2 % move with a gap, the first retest, no close under the zone)
+    = READY. BUY also needs the confirmation candle (green, in the zone, closing at or above its bottom), the RSI rising and the 30m RSI
+    above the 1h RSI (owner's choices, 2026-12-24)."""
+
+    def test_the_first_touch_is_ready_with_the_zone_and_the_move(self):
+        read = ra.order_block_read(ob_settings(), OB_READY, 14)
+        self.assertEqual((read.ok, read.reason), (True, None))
+        self.assertEqual((read.top, read.bottom, read.block_ago, read.touch_ago), (98.3, 97.0, 11, 0))
+        self.assertAlmostEqual(read.move_pct, (105.2 / 98.3 - 1) * 100, places=2)
+        self.assertEqual((read.reclaim, read.rising), (False, False))                 # a red candle with the RSI falling
+        self.assertFalse(ra.order_block_is_buy(read, 99.0))
+        self.assertAlmostEqual(read.rsi, ra.wilder_rsi(OB_READY, 14))
+
+    def test_the_green_candle_back_in_the_zone_with_the_rsi_rising_is_the_buy_candle(self):
+        read = ra.order_block_read(ob_settings(), OB_BUY, 14)
+        self.assertEqual((read.ok, read.touch_ago, read.reclaim, read.rising), (True, 1, True, True))
+        self.assertTrue(ra.order_block_is_buy(read, read.rsi + 0.01))
+        self.assertFalse(ra.order_block_is_buy(read, read.rsi))                       # equal is not above
+        self.assertFalse(ra.order_block_is_buy(read, None))                           # an unreadable 30m is not above
+        no_signal = ra.order_block_read(ob_settings(), _ob_chart(upto=56), 14)
+        self.assertFalse(ra.order_block_is_buy(no_signal, 99.0))
+
+    def test_a_green_candle_above_the_zone_is_not_the_confirmation(self):
+        """A late candle that never trades back in the zone is no entry (it was the SOL 20 Dec loss in the owner's charts)."""
+        late = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 99.9, 98.5, 99.8)])      # green, but its low 98.5 is above the zone
+        read = ra.order_block_read(ob_settings(), late, 14)
+        self.assertEqual((read.ok, read.reclaim, read.rising), (True, False, True))
+        self.assertFalse(ra.order_block_is_buy(read, 99.0))
+
+    def test_before_the_retest_it_waits_for_the_zone(self):
+        read = ra.order_block_read(ob_settings(), _ob_chart(upto=56), 14)
+        self.assertEqual((read.ok, read.reason), (False, "waiting for price to come back to 97-98.3"))
+        self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(upto=50), 14).reason,
+                         "the strong order block was just made: wait for price to come back")
+
+    def test_a_close_under_the_zone_breaks_the_block(self):
+        broken = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 98.5, 96.5, 96.8)])
+        self.assertEqual(ra.order_block_read(ob_settings(), broken, 14).reason, "the zone broke: a candle closed under 97")
+        wick = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 99.6, 96.5, 99.4)])      # a wick under the zone that closes back in it
+        self.assertTrue(ra.order_block_read(ob_settings(), wick, 14).ok)
+
+    def test_only_the_first_retest_counts_and_only_for_six_candles(self):
+        stay = [(98.9, 99.0, 98.0, 98.4)] + [(98.4, 99.0, 98.2, 98.8)] * 7               # touch at 57, then 7 more candles
+        self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(tail=stay[:7]), 14).touch_ago, 6)   # 6 candles after: listed
+        read = ra.order_block_read(ob_settings(), _ob_chart(tail=stay), 14)
+        self.assertEqual((read.ok, read.reason), (False, "the strong order block was already retested"))
+
+    def test_a_block_without_a_retest_for_100_candles_expires(self):
+        late = _ob_chart(flat_after=ra.OB_MAX_AGE)                                     # the retest comes 101+ candles after the break
+        self.assertEqual(ra.order_block_read(ob_settings(), late, 14).reason,
+                         "the strong order block expired (no retest within 100 candles)")
+        self.assertTrue(ra.order_block_read(ob_settings(), _ob_chart(flat_after=ra.OB_MAX_AGE - 8), 14).ok)
+
+    def test_a_weak_move_or_no_gap_is_not_a_strong_block(self):
+        self.assertEqual(ra.order_block_read(ob_settings(ob_min_move_pct=7.1), OB_BUY, 14).reason, "no strong order block")
+        self.assertTrue(ra.order_block_read(ob_settings(ob_min_move_pct=7.0), OB_BUY, 14).ok)
+        no_gap = _ob_chart(gap=False)
+        self.assertEqual(ra.order_block_read(ob_settings(), no_gap, 14).reason, "no strong order block")
+        self.assertTrue(ra.order_block_read(ob_settings(ob_need_gap=False), no_gap, 14).ok)
+
+    def test_too_few_candles_and_plain_lists(self):
+        self.assertEqual(ra.order_block_read(ob_settings(), list(OB_BUY), 14).reason, "1h candles have no open / high / low")
+        self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(upto=9), 14).reason, "1h RSI unknown")
+        self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(upto=45), 14).reason, "no strong order block")
+
+    def test_the_owners_icp_chart(self):
+        """Real ICPUSDT 1h candles, 12 to 24 Dec 2026, the chart the owner checked block by block. Strong blocks that price came back to:
+        19 Dec 17:00 (retested 20 Dec 03:00), 18 Dec 11:00 (retested 21 Dec 09:00, closed under it the next candle) and 22 Dec 17:00
+        (retested 23 Dec 13:00, the green confirmation at 15:00, +2 % after it). The 16 Dec bottom block was never retested and the
+        19 Dec 07:00 block was weak (a 0.98 % move): neither is listed."""
+        import ob_fixture_icp as icp
+        first = ra.datetime.strptime(icp.FIRST_CANDLE_UTC, "%Y-%m-%d %H:%M")
+        listed, buys, reasons = {}, [], {}
+        for i in range(len(icp.CLOSES)):
+            hour = (first + ra.timedelta(hours=i)).strftime("%d %H:%M")
+            candles = ra.Closes(icp.CLOSES[:i + 1], icp.LOWS[:i + 1], False, icp.OPENS[:i + 1], icp.HIGHS[:i + 1])
+            read = ra.order_block_read(ob_settings(), candles, 14)
+            reasons[hour] = read.reason
+            if read.ok:
+                listed[hour] = (read.bottom, read.top)
+                if read.reclaim and read.rising:
+                    buys.append(hour)
+        self.assertEqual(sorted(set(listed.values())), [(1.407, 1.417), (1.431, 1.446), (1.514, 1.537)])
+        self.assertEqual([h for h, zone in listed.items() if zone == (1.407, 1.417)],
+                         ["23 13:00", "23 14:00", "23 15:00", "23 16:00", "23 17:00", "23 18:00", "23 19:00"])
+        self.assertEqual([h for h, zone in listed.items() if zone == (1.431, 1.446)], ["21 09:00"])
+        self.assertNotIn("21 10:00", listed)                                           # closed under 1.431: the block is gone
+        self.assertEqual(reasons["21 10:00"], "waiting for price to come back to 1.311-1.352")   # the untouched 16 Dec bottom block
+        self.assertEqual(buys, ["20 05:00", "23 15:00", "23 17:00"])                  # the green confirmation candles in the zone
+        self.assertEqual(reasons["24 15:00"], "the strong order block was already retested")   # 23 Dec 21:00 is weak (1.96 %, no gap)
+        self.assertNotIn((1.525, 1.534), listed.values())
+
+    def test_status_reads_the_1h_candles(self):
+        seen = []
+
+        def fetch(coin, closed):
+            seen.append((coin.interval, closed))
+            return OB_BUY
+        self.assertTrue(ra.order_block_status(watch(interval="4h"), ob_settings(use_closed_candle=True), fetch).ok)
+        self.assertEqual(seen, [("1h", True)])
+        down = ra.order_block_status(watch(), ob_settings(), lambda *_: (_ for _ in ()).throw(ra.FetchError("down")))
+        self.assertEqual((down.ok, down.reason), (False, "1h candles unavailable"))
+
+
+class OrderBlockConfigTests(unittest.TestCase):
+    def load(self, **sections):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"coins": ["BTCUSDT"], "rsi": {"interval": "1h", "period": 14},
+                                        "rsi_range": {"rsi_low": 25, "rsi_high": 30}, **sections}))
+            return ra.load_settings(path, Path(d) / "none.json")
+
+    def test_off_by_default_a_2_percent_move_with_a_gap_and_it_needs_both_switches(self):
+        s = self.load()
+        self.assertEqual((s.order_block_enabled, s.order_block_push, s.ob_min_move_pct, s.ob_need_gap), (False, False, 2.0, True))
+        self.assertFalse(self.load(alerts={"order_block": True}).order_block_push)
+        self.assertFalse(self.load(alerts={"strategies": True}).order_block_push)
+        self.assertTrue(self.load(alerts={"strategies": True, "order_block": True}).order_block_push)
+
+    def test_keys_are_read_and_validated(self):
+        s = self.load(order_block={"min_move_pct": 3.5, "need_gap": False})
+        self.assertEqual((s.ob_min_move_pct, s.ob_need_gap), (3.5, False))
+        self.assertEqual(self.load(order_block={"min_move_pct": 0}).ob_min_move_pct, 0.0)
+        for bad in ({"min_move_pct": -0.1}, {"min_move_pct": 51}, {"min_move_pct": "2"}, {"min_move_pct": True},
+                    {"need_gap": "true"}, {"need_gap": 1}):
+            with self.assertRaises(ra.ConfigError, msg=bad):
+                self.load(order_block=bad)
+        with self.assertRaisesRegex(ra.ConfigError, "order_block.nope: unknown setting"):
+            self.load(order_block={"nope": 1})
+        with self.assertRaises(ra.ConfigError):
+            self.load(alerts={"order_block": "true"})
+
+
+class OrderBlockRunTests(unittest.TestCase):
+    """run_check: one combined Order Block push in the strategy group, with the usual per-coin limit."""
+
+    BUY_30M = _ohlc([100.0 + i for i in range(100)])                    # 30m RSI 100: above any 1h RSI
+    LOW_30M = _ohlc([200.0 - i for i in range(100)])                    # 30m RSI 0: below any 1h RSI
+
+    def settings(self, *watches, on=True, master=True, **kw):
+        return ob_settings(watches=watches, strategies_enabled=master, order_block_enabled=on, **kw)
+
+    def go(self, s, state=None, notifier=None, series=OB_BUY, thirty=BUY_30M, calls=None, per_symbol=None):
+        n = notifier or FakeNotifier()
+
+        def fetch(w, _closed):
+            if calls is not None:
+                calls.append((w.symbol, w.interval))
+            found = (per_symbol or {}).get(w.symbol, series) if w.interval != "30m" else thirty
+            if isinstance(found, Exception):
+                raise found
+            return found
+        new_state, fails = ra.run_check(s, n, state or {}, fetch=fetch, sleep=NO_SLEEP)
+        return n, new_state, fails
+
+    def test_a_buy_gets_one_push_in_the_strategy_group(self):
+        w = watch(low=0, high=10)                 # the range alert never matches
+        s = self.settings(w)
+        n, state, fails = self.go(s)
+        self.assertEqual((fails, len(n.sent), n.groups), (0, 1, ["rsi-strategy"]))
+        title, body = n.sent[0]
+        self.assertEqual(title, "✅ Order Block · 1 BUY")
+        self.assertIn("✅ BUY  BTCUSDT   \U0001F4B5 $99.40", body)
+        self.assertIn("Zone $97.00 - $98.30", body)
+        self.assertIn("Stop under $97.00", body)
+        self.assertIn("│ 30m 100.0", body)
+        self.assertIn("Touched 1h ago │ move +7.0%", body)
+        self.assertIn("1h block, move 2%+ + gap", body)
+        entry = state[ra.order_block_state_key(w, s)]
+        self.assertEqual((entry["inside"], entry["alerts"], entry["status"], entry["zone"]), (True, 1, "buy", "97-98.3"))
+
+    def test_a_low_30m_rsi_or_a_red_touch_candle_is_ready(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, _ = self.go(s, thirty=self.LOW_30M)
+        self.assertEqual(n.sent[0][0], "⏳ Order Block · 1 READY")
+        n, state, _ = self.go(s, series=OB_READY)
+        self.assertEqual(n.sent[0][0], "⏳ Order Block · 1 READY")
+        self.assertIn("Touched now", n.sent[0][1])
+        self.assertEqual(state[ra.order_block_state_key(w, s)]["status"], "ready")
+
+    def test_ready_turning_buy_and_a_new_zone_are_new_entries(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state = FakeNotifier(), {}
+        for expected in (1, 2, 3, 3):                                       # READY: the usual limit of 3
+            _, state, _ = self.go(s, state, n, series=OB_READY)
+            self.assertEqual(len(n.sent), expected)
+        _, state, _ = self.go(s, state, n)                                 # BUY now: a new entry
+        self.assertEqual((len(n.sent), state[ra.order_block_state_key(w, s)]["alerts"]), (4, 1))
+        state[ra.order_block_state_key(w, s)]["zone"] = "1-2"               # as if it were another block
+        _, state, _ = self.go(s, state, n)
+        self.assertEqual((len(n.sent), state[ra.order_block_state_key(w, s)]["alerts"]), (5, 1))
+
+    def test_nothing_is_sent_or_asked_for_when_it_is_off(self):
+        w = watch(low=0, high=10)
+        for kwargs in (dict(on=False, master=True), dict(on=True, master=False)):
+            calls = []
+            n, state, fails = self.go(self.settings(w, **kwargs), calls=calls)
+            self.assertEqual((fails, n.sent, calls), (0, [], [("BTCUSDT", "1h")]), kwargs)
+            self.assertFalse([k for k in state if k.startswith("strategy:order_block")], kwargs)
+
+    def test_no_signal_is_skipped_not_a_failure_and_a_failed_push_is_not_counted(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, series=_ob_chart(upto=56))
+        self.assertEqual((fails, n.sent), (0, []))
+        self.assertFalse(state[ra.order_block_state_key(w, s)]["inside"])
+        _, state, fails = self.go(s, notifier=FakeNotifier(fail=True))
+        entry = state[ra.order_block_state_key(w, s)]
+        self.assertEqual((fails, entry["alerts"], entry["inside"]), (1, 0, False))
+
+    def test_two_coins_share_one_push_buy_first(self):
+        a, b = watch(symbol="AAAUSDT", low=0, high=10), watch(symbol="BBBUSDT", low=0, high=10)
+        n, _, fails = self.go(self.settings(a, b), per_symbol={"AAAUSDT": OB_READY})
+        self.assertEqual((fails, len(n.sent), n.sent[0][0]), (0, 1, "✅ Order Block · 1 BUY · 1 READY"))
+        self.assertLess(n.sent[0][1].index("BBBUSDT"), n.sent[0][1].index("AAAUSDT"))
+
+    def test_a_coin_with_another_timeframe_is_judged_on_its_1h_candles(self):
+        calls = []
+        n, _, fails = self.go(self.settings(watch(interval="4h", low=0, high=10)), calls=calls)
+        self.assertEqual((fails, len(n.sent)), (0, 1))
+        self.assertEqual(sorted(i for _, i in calls), ["1h", "30m", "4h"])
+
+    def test_prepare_run_keeps_the_state_only_while_the_push_is_on_and_new_rules_are_a_clean_slate(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            _, state, _ = self.go(s)
+            ra.save_state(state, path)
+            self.assertIn(ra.order_block_state_key(w, s), ra.prepare_run(s, path, fetch_top=lambda: []).state)
+            self.assertNotIn(ra.order_block_state_key(w, s),
+                             ra.prepare_run(self.settings(w, on=False), path, fetch_top=lambda: []).state)
+        self.assertNotEqual(ra.order_block_state_key(w, s), ra.order_block_state_key(w, self.settings(w, ob_min_move_pct=3.0)))
+        self.assertNotEqual(ra.order_block_state_key(w, s), ra.order_block_state_key(w, self.settings(w, ob_need_gap=False)))
+
+
+class OrderBlockMessageTests(unittest.TestCase):
+    def hit(self, symbol="SOLUSDT", price=57.1, top=57.46, bottom=56.29, rsi=38.4, rsi_30m=41.0, touch_ago=1, buy=True):
+        read = ra.OrderBlockRead(True, None, rsi, top, bottom, 22, touch_ago, 6.47, buy, buy)
+        return (watch(symbol=symbol), price, read, rsi_30m, buy)
+
+    def test_title_body_and_short_text(self):
+        hits = [self.hit("ETHUSDT", touch_ago=0, buy=False), self.hit(), self.hit("ICPUSDT", 1.41, 1.417, 1.407, touch_ago=3, buy=False)]
+        title, body, short = ra.build_order_block_message(hits, ob_settings(), now=ra.datetime(2026, 1, 1, 15, 5))
+        self.assertEqual(title, "✅ Order Block · 1 BUY · 2 READY")
+        self.assertEqual(short, "SOLUSDT 56.29-57.46, ETHUSDT 56.29-57.46, ICPUSDT 1.407-1.417")   # BUY first, then the latest touch
+        self.assertIn("✅ BUY  SOLUSDT   \U0001F4B5 $57.10", body)
+        self.assertIn("Zone $1.407 - $1.417", body)                                   # zone prices are not rounded to 2 decimals
+        self.assertIn("1h RSI 38.40 │ 30m 41.0", body)
+        self.assertIn("Touched 3h ago │ move +6.5%", body)
+        self.assertIn("BUY = green in zone + RSI up", body)
+        self.assertTrue(body.endswith("Checked 3:05 PM"))
+        self.assertEqual(ra.build_order_block_message([self.hit(buy=False)], ob_settings())[0], "⏳ Order Block · 1 READY")
+        self.assertNotIn("gap", ra.build_order_block_message([self.hit()], ob_settings(ob_need_gap=False))[1].split("\n")[0])
+
+    def test_lines_fit_a_phone(self):
+        _, body, _ = ra.build_order_block_message([self.hit("BTCUSDT", 95432.12, 96800.55, 95010.0, rsi_30m=None, buy=False)],
+                                                  ob_settings(ob_min_move_pct=12.5))
+        self.assertIn("│ 30m n/a", body)
+        for line in body.splitlines():
+            self.assertLessEqual(len(line), 45, line)
+
+
 # --------------------------------------------------------------------------- smoothed Heiken Ashi status
 
 def _pine_smoothed_ha(opens, highs, lows, closes, len1=10, len2=10):

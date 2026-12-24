@@ -49,6 +49,20 @@ in the `rsi-strategy` group; state key `strategy:smc:<watch.key>:<low>-<high>`; 
 "RSI on this candle" cell). READY stays on the page and in the push; BUY coins sort first; the state entry has `status` and a READY turning BUY is a
 new entry with its own push count (same as V1). No trend filter (the owner did not ask for one).
 
+Optional **Order Block** strategy (`alerts.order_block` sub-switch under the same master `alerts.strategies`; built 2026-12-24 after the owner checked
+the blocks on ICP / SOL / XRP charts): a strong bullish 1h order block = a candle CLOSES above the last swing high not yet broken (break of structure; swing
+high = above the `OB_SWING` (5) candles on each side, known 5 candles later), the block is the last red candle at or before the move's lowest low, zone = its
+high down to that low; strong = the break closes at least `order_block.min_move_pct` (2) % above the zone AND (`order_block.need_gap`, true) a gap
+(a candle whose low is above the high two candles before it). Weak blocks are ignored (owner: "only the proper order block"). **READY** = price back in the
+zone for the FIRST time (a low at or under the top, within `OB_MAX_AGE` = 100 candles of the break), listed for `OB_CONFIRM_MAX` = 6 candles after that touch,
+and no candle since closed under the zone. **BUY** = READY + this candle is the confirmation (`reclaim`: low in the zone, green, close at or above the bottom; a green
+candle above the zone is a late entry, not a BUY) + 1h RSI rising + 30m RSI strictly above the 1h RSI (owner's choice: the SMC-style confirmation).
+`order_block_read()` is the one rule (pure, scans the last `OB_LOOKBACK` = 300 candles), `order_block_is_buy()` the one BUY decision, `order_block_status()`
+reads the 1h candles through the cache for the website; push `build_order_block_message()` (zone prices via `_fmt_level()`, ~5 significant digits) in
+`rsi-strategy`; state key `strategy:order_block:<watch.key>:<min_move>-<gap|nogap>` with `status` AND `zone`, so a new block or READY turning BUY is a new
+entry. The real-candle test is `ob_fixture_icp.py` (ICP 12..24 Dec: READY 23 Dec 13:00, BUY candles 20 Dec 05:00 / 23 Dec 15:00 / 17:00). Hand check before
+building: 1 of 5 strong-block retests reached +2 % on three charts, the owner chose to build it anyway.
+
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
 (`api.alternative.me/fng/?limit=8`, free, no key; owner's choice over CoinMarketCap's key-based API) at each
 `fear_greed.times` (Pakistan time, `PKT` = fixed UTC+5) on send days: day offset from `fear_greed.start_date`
@@ -87,7 +101,7 @@ TradingView's RSI and EMA exactly (same length, source = close, chart timeframe)
   pushes only appear when the app is open. Keep those notifiers but leave them off.
 - **Never commit secrets.** `.env` is gitignored. On GitHub the Bark key is the `BARK_KEY` repository
   secret, read from the environment by `load_env()`.
-- **One combined message per alert type per run** (range, level, V1 Scalping, SMC), never one push per coin.
+- **One combined message per alert type per run** (range, level, V1 Scalping, SMC, Order Block), never one push per coin.
 - RSI must stay **Wilder RSI** (RMA seeded by SMA) and EMA must stay **SMA-seeded**, matching
   TradingView's `ta.rsi` / `ta.ema`. Tests pin both against independent references.
 
@@ -187,7 +201,7 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   new candles would not help); the Binance ticker costs 200 weight per 100 symbols per window, so the table takes the
   price changes from the candles (`change_minutes`) and uses the ticker only when `fetch_changes` is passed; and
   `ProcessType: Background` in the LaunchAgent made a run 1.7x slower (16 s instead of 10 s), so `start.sh` sets none. The
-  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `v1_scalping_read`, `smc_status`),
+  rules the table shows are the alerts' own functions (`evaluate_band`, `at_level`, `level_skip_reason`, `v1_scalping_read`, `smc_status`, `order_block_status`),
   and `EngineAlertTests` pins that the coins pushed to the phone are exactly the coins the page marks in range, with the
   same RSI, from candles read once. `RateGate` stores each request's *expiry time* and only compares it (never
   `start - window`): float rounding made the subtraction form spin forever for about 1 in 3000 clock values.
@@ -266,9 +280,10 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (241 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (166 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (264 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (170 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `smc_fixture_zec.py` | 200 real ZECUSDT 1h candles (closes and lows, 14 to 22 Dec 2026) for the SMC regression test; plain numbers, no code |
+| `ob_fixture_icp.py` | 300 real ICPUSDT 1h candles (OHLC, 12 to 24 Dec 2026) for the Order Block regression test; plain numbers, no code |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |
 | `.vscode/settings.json` | Opens `config.json` as JSON with Comments |
@@ -335,7 +350,7 @@ Top to bottom:
    then one block per `SnapshotRow`, lowest own-interval RSI first, n/a last: `SYM - $price`,
    `30m 45.10📈 │ 1h 47.03📈 │ 4h 54.36📉`, `1h +0.4% │ 4h -1.2% │ 1d +3.5% │ 7d -10%` (`_fmt_change`: no decimals from 10 %).
 8. **Run**: `run_check()` sends the range push (unless `range_enabled` is off: then range state stays
-   `inside: false`), then the level push, then the V1 Scalping push, then the SMC push
+   `inside: false`), then the level push, then the V1 Scalping push, then the SMC push, then the Order Block push
    (V1: `v1_scalping_check()` takes lazy fetchers and returns None or why not, cheapest rule first: 1h RSI band, 1h trend, 30m RSI above,
    1d trend; the website calls the same function through `v1_scalping_read(settings, frames)`; `run_check`'s `candles_on()` reads each interval
    once per coin and derives RSI and trend from it; `V1_INTERVALS` = 30m / 1h / 1d; `snapshot_intervals()` / `snapshot_frames()` take `extra=` so only
@@ -439,6 +454,8 @@ commented in `config.json`.
 | `alerts.strategies` / `alerts.v1_scalping` | `strategies_alert` / `v1_scalping_alert` (default false) | master switch / V1 Scalping sub-switch; `Settings.v1_scalping_push` needs both; the website shows the sub-switch (`Field.parent`) only while the master is on |
 | `v1_scalping.rsi_low` / `.rsi_high` | `v1_scalping_rsi_low` / `v1_scalping_rsi_high` (0..100, low < high, default 50 / 55) | the 1h RSI band, inclusive |
 | `alerts.smc` | `smc_alert` (default false) | the SMC sub-switch; `Settings.smc_push` needs `alerts.strategies` too |
+| `alerts.order_block` | `order_block_alert` (default false) | the Order Block sub-switch; `Settings.order_block_push` needs `alerts.strategies` too |
+| `order_block.min_move_pct` / `.need_gap` | `order_block_min_move_pct` (0..50, default 2) / `order_block_need_gap` (default true) | what makes a block strong: the break closes this % above the zone, and the move left a gap |
 | `smc.rsi_low` / `.rsi_high` | `smc_rsi_low` / `smc_rsi_high` (0..100, low < high, default 30 / 40) | the SMC 1h RSI band, inclusive |
 | `smc.min_drop_pct` | `smc_min_drop_pct` (0..10, default 0.3) | % the SMC signal candle's low must undercut the lowest low since the previous swing |
 | `alerts.paused` | `notifications_paused` (default false) | mute every scheduled push; set by the website's switch (see Pause) |

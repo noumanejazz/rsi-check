@@ -35,6 +35,7 @@
     "strategies": false,
     "v1_scalping": false,      // V1 Scalping (settings in v1_scalping)
     "smc": false,              // SMC (settings in smc)
+    "order_block": false,      // Order Block (settings in order_block)
     // Channels. Bark is the only one that works reliably in Pakistan.
     "notify": { "bark": true, "ntfy": false, "telegram": false, "macos": false },
     // true = mute everything: coins are still checked (and shown on the website) but no push is sent,
@@ -101,6 +102,20 @@
     "rsi_low": 27,             // widened from the 30 default
     "rsi_high": 42,            // widened from the 40 default
     "min_drop_pct": 0.3        // % the new low must undercut the lowest low since the previous swing (0 = any amount)
+  },
+
+  // ─── Order Block (strategy) ─────────────────────────────────────────────
+  // A bullish order block on 1h: a candle CLOSES above the last swing high (a break of structure; a swing high is higher
+  // than the 5 candles on each side). The block is the last red candle before that move; its zone runs from that candle's
+  // high down to the move's lowest low. Only STRONG blocks count: the break closes at least min_move_pct % above the zone
+  // and (need_gap) the move left a gap (a candle whose low is above the high two candles before it).
+  // READY when price comes back into the zone for the FIRST time (listed for 6 candles after that touch) and no candle has
+  // closed under the zone. BUY when, on top of that, this candle is green, trades in the zone and closes at or above its
+  // bottom AND the 1h RSI is rising AND the 30m RSI is above the 1h RSI (no settings for those). The stop is a low under
+  // the zone. A block is used once and expires after 100 candles without a retest. Follows other.use_closed_candle.
+  "order_block": {
+    "min_move_pct": 2,         // % the break of structure must close above the zone
+    "need_gap": true           // the move must leave a gap (a fair value gap)
   },
 
   // ─── Trend ──────────────────────────────────────────────────────────────

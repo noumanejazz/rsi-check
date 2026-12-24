@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), the V1 Scalping and SMC strategies, a
+"""Binance RSI alerts: RSI range, RSI level (uptrend coins only), the V1 Scalping, SMC and Order Block strategies, a
 twice-daily uptrend list and a scheduled crypto Fear & Greed Index push.
 
 Runs ONE check per invocation; launchd schedules it (see install.sh: ./install.sh 5s|2m|1h|1d).
@@ -163,6 +163,14 @@ class Settings:
     smc_rsi_low: float = 30.0          # SMC: the 1h RSI must be inside [low, high]
     smc_rsi_high: float = 40.0
     smc_min_drop_pct: float = 0.3      # SMC: the new low must undercut the lowest low since the previous swing by this many %
+    order_block_enabled: bool = False  # alerts.order_block: the Order Block push (also needs strategies_enabled)
+    ob_min_move_pct: float = 2.0       # Order Block: the move that broke structure must be at least this many % above the zone
+    ob_need_gap: bool = True           # Order Block: ... and must have left a gap (a fair value gap)
+
+    @property
+    def order_block_push(self) -> bool:
+        """True when the Order Block push is on: the Strategy notifications switch AND its Order Block sub-switch."""
+        return self.strategies_enabled and self.order_block_enabled
 
     @property
     def smc_push(self) -> bool:
@@ -322,13 +330,14 @@ CONFIG_SECTIONS: Dict[str, Dict[str, str]] = {
     "alerts": {"range": "range_alert", "level": "level_alert",
                "daily_trend_list": "daily_trend_alert", "fear_greed": "fear_greed_alert", "notify": "notify",
                "paused": "notifications_paused", "strategies": "strategies_alert", "v1_scalping": "v1_scalping_alert",
-               "smc": "smc_alert"},
+               "smc": "smc_alert", "order_block": "order_block_alert"},
     "rsi": {"market": "market", "interval": "interval", "period": "period"},
     "rsi_range": {"rsi_low": "rsi_low", "rsi_high": "rsi_high"},
     "rsi_level": {"level": "rsi_level", "tolerance": "rsi_level_tolerance", "min_gain_7d": "rsi_level_min_gain_7d"},
     "leading_rsi": {"interval": "leading_rsi_interval"},
     "v1_scalping": {"rsi_low": "v1_scalping_rsi_low", "rsi_high": "v1_scalping_rsi_high"},
     "smc": {"rsi_low": "smc_rsi_low", "rsi_high": "smc_rsi_high", "min_drop_pct": "smc_min_drop_pct"},
+    "order_block": {"min_move_pct": "order_block_min_move_pct", "need_gap": "order_block_need_gap"},
     "trend": {"interval": "trend_interval", "ema": "trend_ema", "daily_list_times": "daily_trend_times"},
     "fear_greed": {"times": "fear_greed_times", "every_days": "fear_greed_every_days",
                    "start_date": "fear_greed_start_date"},
@@ -532,6 +541,9 @@ def load_settings(path: Path = CONFIG_PATH, overlay_path: Optional[Path] = None)
         smc_rsi_low=smc_low,
         smc_rsi_high=smc_high,
         smc_min_drop_pct=smc_min_drop,
+        order_block_enabled=_get_bool(data, "order_block_alert", False, name("order_block_alert")),
+        ob_min_move_pct=_get_number(data, "order_block_min_move_pct", 2.0, 0, 50, label=name("order_block_min_move_pct")),
+        ob_need_gap=_get_bool(data, "order_block_need_gap", True, name("order_block_need_gap")),
     )
 
 
@@ -1241,6 +1253,149 @@ def smc_state_key(watch: Watch, settings: Settings) -> str:
     return f"strategy:{SMC}:{watch.key}:{settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}"
 
 
+# --------------------------------------------------------------------------- strategies: Order Block
+
+ORDER_BLOCK = "order_block"
+OB_INTERVAL = "1h"
+OB_SWING = 5           # a swing high is higher than the 5 candles before it and the 5 after it (so it is known 5 candles later)
+OB_MAX_AGE = 100       # a block that price has not come back to within this many candles after its break expires
+OB_CONFIRM_MAX = 6     # a retested block stays listed for this many candles after the first touch, then it is used up
+OB_LOOKBACK = 300      # only the latest candles are scanned (a block older than OB_MAX_AGE can never be listed anyway)
+
+
+@dataclass(frozen=True)
+class OrderBlockRead:
+    """One coin judged by the Order Block strategy from its 1h candles."""
+    ok: bool                            # a fresh strong block is being retested right now (READY)
+    reason: Optional[str]               # why not, when not ok
+    rsi: Optional[float] = None         # the 1h RSI of the latest candle
+    top: Optional[float] = None         # the zone: the block candle's high ...
+    bottom: Optional[float] = None      # ... down to the lowest low of the move (also the stop: a low under it)
+    block_ago: Optional[int] = None     # the block candle was this many candles before the latest one
+    touch_ago: Optional[int] = None     # price first came back into the zone this many candles ago (0 = this candle)
+    move_pct: Optional[float] = None    # the break-of-structure close, % above the zone top
+    reclaim: bool = False               # (only a BUY needs it) this candle trades in the zone, is green and closes at or above the zone bottom
+    rising: bool = False                # (only a BUY needs it) the RSI is higher than on the candle before
+
+
+def _ob_swing_high(highs: Sequence[float], s: int) -> bool:
+    return (s - OB_SWING >= 0 and s + OB_SWING < len(highs)
+            and all(highs[s] > highs[k] for k in range(s - OB_SWING, s + OB_SWING + 1) if k != s))
+
+
+def _strong_blocks(settings: Settings, opens: Sequence[float], highs: Sequence[float], lows: Sequence[float],
+                   closes: Sequence[float], start: int) -> List[Tuple[int, int, float, float, float]]:
+    """Every strong bullish order block from candle `start` on, as (block index, break index, zone top, zone bottom, move %).
+    A break of structure (BOS) is a candle that CLOSES above the latest swing high that is not broken yet and was already known
+    (its 5 right-hand candles are all before the break). The block is the last red candle at or before the lowest low between that
+    swing high and the break; the zone is that candle's high down to the move's lowest low. Strong = the break closes at least
+    ob_min_move_pct % above the zone top AND (when ob_need_gap) the move left a gap: a candle whose low is above the high two
+    candles before it. One block per candle: the first break that points at it makes it."""
+    blocks: List[Tuple[int, int, float, float, float]] = []
+    seen = set()
+    unbroken: List[int] = []      # known swing highs not broken yet, oldest first
+    for i in range(start, len(closes)):
+        s = i - OB_SWING - 1      # the newest swing high that is known when candle i closes
+        if s >= start and _ob_swing_high(highs, s):
+            unbroken.append(s)
+        if not unbroken or not closes[i] > highs[unbroken[-1]]:
+            continue
+        sh = unbroken[-1]
+        unbroken = [k for k in unbroken if highs[k] >= closes[i]]   # every swing high this close took out is broken
+        lo = min(range(sh + 1, i + 1), key=lambda k: lows[k])
+        j = next((k for k in range(lo, sh, -1) if closes[k] < opens[k]), None)
+        if j is None or j in seen:
+            continue
+        seen.add(j)
+        top, bottom = highs[j], min(lows[j:lo + 1])
+        move = (closes[i] / top - 1) * 100 if top else 0.0
+        gap = any(lows[k + 1] > highs[k - 1] for k in range(lo + 1, i))
+        if move >= settings.ob_min_move_pct and (gap or not settings.ob_need_gap):
+            blocks.append((j, i, top, bottom, move))
+    return blocks
+
+
+def order_block_read(settings: Settings, candles: Sequence[float], period: int) -> OrderBlockRead:
+    """Order Block on the coin's 1h candles (the last one is "now": the live candle, or the last closed one when use_closed_candle).
+    A coin is READY when price is back in a FRESH STRONG bullish order block (see _strong_blocks):
+      1. price came back into the zone (a low at or under the zone top) for the first time since the break, within OB_MAX_AGE candles;
+      2. that first touch was at most OB_CONFIRM_MAX candles ago (later the block counts as used);
+      3. no candle since the touch closed under the zone bottom (that breaks the block).
+    The latest such block is the one shown. A BUY (see order_block_is_buy) also needs this candle to be the confirmation: trading in the
+    zone, green and closing at or above the zone bottom (`reclaim`), the 1h RSI rising, and the 30m RSI above the 1h RSI. Owner's choices
+    (2026-12-24): only strong blocks (a 2 % move with a gap), the first retest only, a BUY only with the SMC-style RSI confirmation."""
+    opens, highs, lows = (getattr(candles, name, None) for name in ("opens", "highs", "lows"))
+    n = len(candles)
+    if opens is None or highs is None or lows is None or not len(opens) == len(highs) == len(lows) == n:
+        return OrderBlockRead(False, f"{OB_INTERVAL} candles have no open / high / low")
+    try:
+        series = rsi_series(list(candles), period)
+    except ValueError:
+        return OrderBlockRead(False, f"{OB_INTERVAL} RSI unknown")
+    now = n - 1
+    rsi_now, before = series[now], series[now - 1]
+    closes = list(candles)
+    blocks = _strong_blocks(settings, opens, highs, lows, closes, max(0, n - OB_LOOKBACK))
+    if not blocks:
+        return OrderBlockRead(False, "no strong order block", rsi_now)
+    listed: List[Tuple[int, int, int, float, float, float]] = []   # (touch, break, block, top, bottom, move)
+    waiting: Optional[Tuple[float, float]] = None
+    why = "no strong order block"   # every block below replaces it (or sets `waiting`, or is listed)
+    for j, bos, top, bottom, move in blocks:   # oldest first, so the reason left is the latest block's
+        if bos >= now:
+            why = "the strong order block was just made: wait for price to come back"
+            continue
+        touch = next((k for k in range(bos + 1, min(now, bos + OB_MAX_AGE) + 1) if lows[k] <= top), None)
+        if touch is None:
+            if now - bos <= OB_MAX_AGE:
+                waiting = (bottom, top)   # the latest untouched block is the one to watch
+            else:
+                why = f"the strong order block expired (no retest within {OB_MAX_AGE} candles)"
+            continue
+        if now - touch > OB_CONFIRM_MAX:
+            why = "the strong order block was already retested"
+            continue
+        if any(closes[k] < bottom for k in range(touch, now + 1)):
+            why = f"the zone broke: a candle closed under {bottom:g}"
+            continue
+        listed.append((touch, bos, j, top, bottom, move))
+    if not listed:
+        if waiting is not None:
+            return OrderBlockRead(False, f"waiting for price to come back to {waiting[0]:g}-{waiting[1]:g}", rsi_now)
+        return OrderBlockRead(False, why, rsi_now)
+    touch, _, j, top, bottom, move = max(listed)   # the latest retest (then the latest break) wins
+    reclaim = lows[now] <= top and closes[now] > opens[now] and closes[now] >= bottom
+    rising = rsi_now is not None and before is not None and rsi_now > before
+    return OrderBlockRead(True, None, rsi_now, top, bottom, now - j, now - touch, round(move, 2), reclaim, rising)
+
+
+def order_block_is_buy(read: OrderBlockRead, rsi_30m: Optional[float]) -> bool:
+    """BUY = READY (a fresh strong block being retested) AND this candle is the confirmation (in the zone, green, closing at or above the
+    zone bottom) AND the 1h RSI is rising AND the 30m RSI is strictly above the 1h RSI. An unknown 30m RSI is not above. The phone and the
+    website both ask this."""
+    return bool(read.ok and read.reclaim and read.rising and read.rsi is not None and rsi_30m is not None and rsi_30m > read.rsi)
+
+
+def order_block_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]) -> OrderBlockRead:
+    """The Order Block verdict of a coin from its 1h candles read through `fetch` (on the website the cycle's cache, which already holds
+    them: no Binance call). Unreadable candles are a plain "no"."""
+    try:
+        candles = fetch(replace(watch, interval=OB_INTERVAL), settings.use_closed_candle)
+    except FetchError:
+        return OrderBlockRead(False, f"{OB_INTERVAL} candles unavailable")
+    return order_block_read(settings, candles, watch.period)
+
+
+def order_block_state_key(watch: Watch, settings: Settings) -> str:
+    """State key for the Order Block push; changing what makes a block strong starts from a clean slate."""
+    return f"strategy:{ORDER_BLOCK}:{watch.key}:{settings.ob_min_move_pct:g}-{'gap' if settings.ob_need_gap else 'nogap'}"
+
+
+def order_block_zone_id(read: OrderBlockRead) -> Optional[str]:
+    """Which block a READY / BUY is about (kept in the state, so a new block is a new entry with its own push count)."""
+    return None if read.top is None or read.bottom is None else f"{read.bottom:g}-{read.top:g}"
+
+
 def rsi_last_two(candles: Sequence[float], period: int) -> Optional[Tuple[float, float]]:
     """(the previous candle's RSI, the latest RSI), or None with too few candles. On a live candle the latest still moves."""
     try:
@@ -1562,6 +1717,16 @@ def _fmt_price(price: float, symbol: str = "") -> str:
     return f"${text}" if symbol.endswith(_USD_QUOTES) else text
 
 
+def _fmt_level(price: float, symbol: str = "") -> str:
+    """A price level (an order block zone) with about 5 significant digits from 1 up, so a 1.407 - 1.417 zone is not shown as
+    1.41 - 1.42; below 1 the same as _fmt_price."""
+    if price < 1:
+        return _fmt_price(price, symbol)
+    whole, _, decimals = f"{price:,.{4 if price < 10 else 3 if price < 100 else 2}f}".partition(".")
+    text = f"{whole}.{decimals.rstrip('0').ljust(2, '0')}"   # 97.00, 98.30, 1.407: no trailing zeros past two decimals
+    return f"${text}" if symbol.endswith(_USD_QUOTES) else text
+
+
 def _fmt_rsi(rsi: Optional[float], digits: int = 2) -> str:
     return "n/a" if rsi is None else f"{rsi:.{digits}f}"
 
@@ -1737,6 +1902,42 @@ def build_smc_message(hits: Sequence[SmcHit], settings: Settings,
     return title, body, short
 
 
+ObHit = Tuple[Watch, float, OrderBlockRead, Optional[float], bool]  # watch, price, verdict, 30m RSI, BUY?
+
+
+def build_order_block_message(hits: Sequence[ObHit], settings: Settings,
+                              now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Returns (title, full_text, short_text) for the coins whose price is back in a fresh strong bullish order block (READY). A BUY when
+    this candle is the confirmation (green, in the zone, closing at or above its bottom), the 1h RSI is rising and the 30m RSI is above
+    the 1h RSI. BUY coins first, then the most recent retest."""
+    hits = sorted(hits, key=lambda h: (not h[4], h[2].touch_ago or 0, h[0].symbol))
+    buys = sum(1 for h in hits if h[4])
+    parts = ([f"{buys} BUY"] if buys else []) + ([f"{len(hits) - buys} READY"] if len(hits) > buys else [])
+    icon = "\u2705" if buys else "\u23F3"  # (no backslash inside an f-string: Python 3.9 to 3.11 reject it)
+    title = f"{icon} Order Block \u00B7 " + " \u00B7 ".join(parts)
+    blocks: List[str] = []
+    for w, price, read, rsi_30m, buy in hits:
+        mark = "\u2705 BUY" if buy else "\u23F3 READY"
+        bottom, top = _fmt_level(read.bottom or 0.0, w.symbol), _fmt_level(read.top or 0.0, w.symbol)
+        touched = "now" if not read.touch_ago else f"{read.touch_ago}h ago"
+        blocks.append("\n".join([
+            f"{mark}  {w.symbol}   \U0001F4B5 {_fmt_price(price, w.symbol)}",
+            f"     Zone {bottom} - {top}",
+            f"     Stop under {bottom}",
+            f"     {OB_INTERVAL} RSI {_fmt_rsi(read.rsi)} \u2502 {V1_FAST} {_fmt_rsi(rsi_30m, 1)}",
+            f"     Touched {touched} \u2502 move +{read.move_pct or 0.0:.1f}%"]))
+    stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
+    gap = " + gap" if settings.ob_need_gap else ""
+    rules = (f"\U0001F9F1 {OB_INTERVAL} block, move {settings.ob_min_move_pct:g}%+{gap}\n"
+             f"\U0001F501 first return to the zone\n"
+             f"\U0001F7E2 BUY = green in zone + RSI up\n"
+             f"     + {V1_FAST} RSI above {OB_INTERVAL}")
+    body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
+    short = ", ".join(f"{w.symbol} {_fmt_level(read.bottom or 0.0)}-{_fmt_level(read.top or 0.0)}"
+                      for w, _, read, _, _ in hits)
+    return title, body, short
+
+
 V1Hit = Tuple[Watch, float, float, Context, bool]  # watch, 1h RSI, price, context (1d trend, 1h trend, 30m RSI, 7d gain), BUY?
 
 
@@ -1859,7 +2060,7 @@ def run_check(
     fetch: Callable[[Watch, bool], List[float]] = fetch_closes,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Checks every coin, then sends up to FOUR notifications (never one per coin):
+    """Checks every coin, then sends up to FIVE notifications (never one per coin):
       1. the RSI range alert: every coin whose RSI is inside its range;
       2. the RSI level alert (if enabled): every coin whose RSI is at rsi_level +/- tolerance AND in an uptrend
          AND whose leading RSI is above its RSI AND whose 7-day gain is above rsi_level_min_gain_7d;
@@ -1867,7 +2068,10 @@ def run_check(
          1d trends are up, 1h RSI is inside v1_scalping_rsi_low..high and 30m RSI is above the 1h RSI;
       4. the SMC strategy (if alerts.strategies and alerts.smc are on): every coin whose 1h RSI is inside smc_rsi_low..high
          and whose latest 1h candle makes a real lower low than the previous swing low while its RSI is higher than it was there: READY.
-         BUY when the RSI is also rising on that candle and the 30m RSI is above the 1h RSI.
+         BUY when the RSI is also rising on that candle and the 30m RSI is above the 1h RSI;
+      5. the Order Block strategy (if alerts.strategies and alerts.order_block are on): every coin whose price is back in a fresh strong
+         bullish order block on 1h (READY); BUY when this candle is the green confirmation in the zone, the RSI is rising and the 30m RSI
+         is above the 1h RSI. A new block, or READY turning BUY, is a new entry with its own push count.
     A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
     default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
     the count restarts when the condition ends. A failed push is not counted.
@@ -1877,6 +2081,7 @@ def run_check(
     level_hits: List[LevelHit] = []
     v1_hits: List[V1Hit] = []
     smc_hits: List[SmcHit] = []
+    ob_hits: List[ObHit] = []
     failures = 0
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     trends: Dict[Tuple[str, str], Optional[str]] = {}  # one trend fetch per coin per run
@@ -1957,6 +2162,8 @@ def run_check(
         v1_prev = state.get(v1_key, {})
         smc_key = smc_state_key(watch, settings)
         smc_prev = state.get(smc_key, {})
+        ob_key = order_block_state_key(watch, settings)
+        ob_prev = state.get(ob_key, {})
         try:
             closes = fetch(watch, settings.use_closed_candle)
             rsi = wilder_rsi(closes, watch.period)
@@ -1971,6 +2178,8 @@ def run_check(
                 new_state[v1_key] = v1_prev
             if smc_prev:
                 new_state[smc_key] = smc_prev
+            if ob_prev:
+                new_state[ob_key] = ob_prev
             continue
 
         inside, _ = evaluate(rsi, watch, bool(prev.get("inside", False)))
@@ -2030,6 +2239,22 @@ def run_check(
                 smc_hits.append((watch, closes[-1], read, change_pct(candles_1h, SMC_INTERVAL, 7), rsi_30m, buy))
             new_state[smc_key] = {**condition_state(read.ok, counted, due, rsi, now_iso), "status": status}
 
+        if settings.order_block_push:
+            candles_1h = closes if watch.interval == OB_INTERVAL else candles_on(watch, OB_INTERVAL)
+            ob = (order_block_read(settings, candles_1h, watch.period) if candles_1h is not None
+                  else OrderBlockRead(False, f"{OB_INTERVAL} candles unavailable"))
+            rsi_30m = rsi_on(watch, V1_FAST, rsi) if ob.ok else None
+            buy = order_block_is_buy(ob, rsi_30m)
+            status = None if not ob.ok else ("buy" if buy else "ready")
+            zone = order_block_zone_id(ob)
+            log.info("%-28s Order Block: %s", watch.label, f"{status.upper()} {zone}" if status else f"skip, {ob.reason}")
+            # a new block, or READY turning BUY (or back), is a new entry with its own push count
+            counted = ob_prev if ob_prev.get("status") == status and ob_prev.get("zone") == zone else {}
+            due = alert_due(ob.ok, counted, limit)
+            if due:
+                ob_hits.append((watch, closes[-1], ob, rsi_30m, buy))
+            new_state[ob_key] = {**condition_state(ob.ok, counted, due, rsi, now_iso), "status": status, "zone": zone}
+
     if hits and notifier is not None:
         title, text, short = build_message(hits)
         try:
@@ -2081,6 +2306,19 @@ def run_check(
                 _unmark_alert(new_state[smc_state_key(hit[0], settings)])
     elif settings.smc_push and not smc_hits:
         log.info("no coin has an SMC signal")
+
+    if ob_hits and notifier is not None:
+        title, text, short = build_order_block_message(ob_hits, settings)
+        try:
+            notifier.send(title, text, short, group=BARK_GROUP_STRATEGY)
+            log.info("Order Block alert sent for %d coin(s): %s", len(ob_hits), short)
+        except NotifyError as exc:
+            log.error("Order Block notification failed, will retry next run: %s", exc)
+            failures += 1
+            for hit in ob_hits:
+                _unmark_alert(new_state[order_block_state_key(hit[0], settings)])
+    elif settings.order_block_push and not ob_hits:
+        log.info("no coin is retesting a strong order block")
 
     return new_state, failures
 
@@ -2413,6 +2651,8 @@ def prepare_run(settings: Settings, state_path: Optional[Path] = None,
         active_keys |= {v1_scalping_state_key(w, settings) for w in settings.watches}
     if settings.smc_push:
         active_keys |= {smc_state_key(w, settings) for w in settings.watches}
+    if settings.order_block_push:
+        active_keys |= {order_block_state_key(w, settings) for w in settings.watches}
     state = {k: v for k, v in state.items() if k in active_keys}  # prune removed watches
     return RunPlan(settings, state, meta, top_failed)
 

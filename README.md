@@ -11,8 +11,8 @@ per coin (plus an optional market-wide Fear & Greed push):
 2. **RSI level** (optional): a second push for coins whose RSI is at a specific value you set (for example 55)
    **and** whose trend is up **and** whose leading RSI (30m) is above that RSI **and** whose price rose more than
    10 % in 7 days. Coins that miss any of these are skipped.
-3. **Strategies** (optional): a push for the coins that follow a whole strategy: **V1 Scalping** and **SMC** (both
-   below). Each coin is labelled READY or BUY. The website's **Strategies** page lists those coins with or without the push.
+3. **Strategies** (optional): a push for the coins that follow a whole strategy: **V1 Scalping**, **SMC** and
+   **Order Block** (all below). Each coin is labelled READY or BUY. The website's **Strategies** page lists those coins with or without the push.
 4. **Uptrend list**: twice a day (00:00 and 12:00 by default), the coins in an uptrend with their RSI.
 5. **Fear & Greed Index** (optional): the crypto market's Fear & Greed Index (alternative.me) at the times you
    choose, every day or every 2 to 7 days.
@@ -110,7 +110,7 @@ Short version:
 | `alerts.range` | `true` (default): the RSI range push |
 | `alerts.level` | `true`: the RSI level push (default `false`) |
 | `alerts.daily_trend_list` | `true`: send the uptrend list at each time in `trend.daily_list_times`, listing only the coins in an uptrend, each with its current RSI (same interval and length as the alerts, lowest first, `RSI n/a` if it could not be fetched) |
-| `alerts.strategies` / `alerts.v1_scalping` / `alerts.smc` | Strategy pushes (all default `false`). `strategies` is the master switch; `v1_scalping` and `smc` (the sub-switches, shown on the website only while the master is on) pick the V1 Scalping and the SMC push. A push is sent only when the master **and** its sub-switch are on. See [V1 Scalping](#v1-scalping-strategy) and [SMC](#smc-strategy) |
+| `alerts.strategies` / `alerts.v1_scalping` / `alerts.smc` / `alerts.order_block` | Strategy pushes (all default `false`). `strategies` is the master switch; `v1_scalping`, `smc` and `order_block` (the sub-switches, shown on the website only while the master is on) pick the V1 Scalping, SMC and Order Block push. A push is sent only when the master **and** its sub-switch are on. See [V1 Scalping](#v1-scalping-strategy), [SMC](#smc-strategy) and [Order Block](#order-block-strategy) |
 | `alerts.fear_greed` | `true`: the Fear & Greed Index push at `fear_greed.times` (default `false`) |
 | `alerts.notify` | `bark` (iPhone), `macos` (Mac banner), `ntfy`, `telegram` (needs VPN in Pakistan). At least one on |
 | **rsi** (shared by every alert) | |
@@ -132,6 +132,9 @@ Short version:
 | **smc** | |
 | `smc.rsi_low` / `.rsi_high` | The 1h RSI band of the SMC strategy, both included. Default `30` / `40` (`rsi_low` must be below `rsi_high`) |
 | `smc.min_drop_pct` | How far (in %) the SMC signal candle's low must be under the lowest low since the previous swing, default `0.3`. `0` = any amount (an equal low then counts too) |
+| **order_block** | |
+| `order_block.min_move_pct` | A **strong** order block needs the break of structure to close at least this many % above the zone, default `2` (0..50, `0` = any) |
+| `order_block.need_gap` | `true` (default): a strong block also needs the move to leave a gap (a candle whose low is above the high two candles before it) |
 | **trend** | |
 | `trend.interval` / `trend.ema` | Trend = price vs EMA on this timeframe. Default `4h` / `200`. Above = 📈 uptrend, below = 📉 downtrend. The same EMA length gives the 1h trend in each push |
 | `trend.daily_list_times` | Mac install only (GitHub uses the cron in `trend.yml`). List of 24-hour `"HH:MM"` times in your Mac's local time. Default `["00:00", "12:00"]` = midnight and noon. If the Mac was asleep, the missed one is sent at the next check (never two at once) |
@@ -243,6 +246,49 @@ bottom, so price can still fall. It judges the live candle, or the last closed o
   and the 7-day gain, whether or not the push is on.
 - **Phone push:** turn on **Strategy pushes** in Settings, then **SMC** under it (off by default). One combined push per
   check in the same Bark group as V1 Scalping, with the usual cap of `other.alerts_per_entry` pushes per coin.
+
+### Order Block (strategy)
+
+A **bullish order block** on the 1h chart, the boxes you checked on the ICP and SOL charts:
+
+1. a 1h candle **closes above the last swing high** (a *break of structure*; a swing high is higher than the 5 candles on each side);
+2. the **block** is the last red candle before that move; its **zone** runs from that candle's high down to the move's lowest low;
+3. only **strong** blocks count: the break closed at least **2 %** above the zone (`order_block.min_move_pct`) **and** the move left
+   a **gap** (`order_block.need_gap`).
+
+A coin is **READY** (amber) when price comes **back into a strong block's zone for the first time** and no candle has closed under the
+zone. It stays listed for 6 candles after that first touch; after that (or after a close under the zone) the block is used up. A block
+that price has not come back to within 100 candles expires. It becomes a **BUY** (green) when, on top of that:
+
+4. **this candle is the confirmation**: it trades in the zone, is green and closes at or above the zone bottom (a green candle already
+   above the zone does not count: that is a late entry);
+5. the **1h RSI is rising**;
+6. the **30m RSI is above the 1h RSI** (the same confirmation as an SMC BUY).
+
+The **stop** is a low under the zone. On the ICP chart of 12 to 24 Dec it lists the 20 Dec, 21 Dec and 23 Dec retests and gives the
+BUY candle at 23 Dec 15:00 UTC (+2 % within 16 hours); the 16 Dec bottom block was never retested and the weak blocks are not listed. A
+test pins it on those real candles (`ob_fixture_icp.py`). Checked by hand on three charts before it was built: of 5 strong-block retests
+only 1 reached +2 %, so treat it as an alert to look at the chart, not a sure trade. It judges the live candle, or the last closed one
+with `other.use_closed_candle`.
+
+```
+✅ Order Block · 1 BUY · 1 READY
+🧱 1h block, move 2%+ + gap
+🔁 first return to the zone
+🟢 BUY = green in zone + RSI up
+     + 30m RSI above 1h
+
+✅ BUY  ICPUSDT   💵 $1.423
+     Zone $1.407 - $1.417
+     Stop under $1.407
+     1h RSI 42.50 │ 30m 47.3
+     Touched 2h ago │ move +3.8%
+```
+
+- **Website:** an **Order Block** card on the **Strategies** tab lists those coins (BUY first, then the latest retest) with the zone,
+  the stop, price against the zone top, when the zone was touched, the move, both RSIs and the two BUY conditions.
+- **Phone push:** turn on **Strategy pushes** in Settings, then **Order Block** under it (off by default). One combined push per check
+  in the same Bark group as the other strategies. A new block, or READY turning BUY, is a new entry with its own push count.
 
 ### coin_overrides
 

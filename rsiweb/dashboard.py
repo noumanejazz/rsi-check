@@ -71,6 +71,10 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
     strategies[ra.SMC] = {"ok": smc.ok, "reason": smc.reason, "rsi1h": smc.rsi, "rsi30m": rsi_30m, "prevRsi": smc.prev_rsi,
                           "prevLow": smc.prev_low, "low": smc.low, "prevAgo": smc.prev_ago, "gain7d": smc_gain,
                           "rising": smc.rising, "buy": ra.smc_is_buy(smc, rsi_30m)}
+    ob = ra.order_block_status(watch, settings, fetch)   # Order Block reads the same 1h candles (in the cycle's cache already)
+    strategies[ra.ORDER_BLOCK] = {"ok": ob.ok, "reason": ob.reason, "rsi1h": ob.rsi, "rsi30m": rsi_30m, "top": ob.top,
+                                  "bottom": ob.bottom, "blockAgo": ob.block_ago, "touchAgo": ob.touch_ago, "movePct": ob.move_pct,
+                                  "reclaim": ob.reclaim, "rising": ob.rising, "buy": ra.order_block_is_buy(ob, rsi_30m)}
 
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
@@ -224,7 +228,7 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
                  "on": settings.v1_scalping_push},
         "limit": settings.max_alerts_per_entry,
         "coins": coins,
-    }, smc_strategy(rows, settings)]
+    }, smc_strategy(rows, settings), order_block_strategy(rows, settings)]
 
 
 def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
@@ -257,6 +261,40 @@ def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[
     }
 
 
+def order_block_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
+    """The Order Block entry of the Strategies page: the coins whose price is back in a fresh strong 1h bullish order block (READY), BUY
+    ones (this candle the green confirmation in the zone, the RSI rising, the 30m RSI above the 1h RSI) first, then the latest retest."""
+    coins = []
+    for row in rows:
+        ob = (row.get("strategies") or {}).get(ra.ORDER_BLOCK) or {}
+        if ob.get("ok"):
+            coins.append({"symbol": row["symbol"], "price": row.get("price"), "rsi1h": ob.get("rsi1h"), "rsi30m": ob.get("rsi30m"),
+                          "status": "buy" if ob.get("buy") else "ready", "top": ob.get("top"), "bottom": ob.get("bottom"),
+                          "blockAgo": ob.get("blockAgo"), "touchAgo": ob.get("touchAgo"), "movePct": ob.get("movePct"),
+                          "reclaim": bool(ob.get("reclaim")), "rising": bool(ob.get("rising")),
+                          "pushes": (row.get("alerts") or {}).get("orderBlock", 0), "updatedAt": row.get("updatedAt")})
+    coins.sort(key=lambda c: (c["status"] != "buy", c["touchAgo"] is None, c["touchAgo"] or 0, c["symbol"]))   # BUY first
+    gap = " and left a gap (a candle whose low is above the high two candles before it)" if settings.ob_need_gap else ""
+    return {
+        "id": ra.ORDER_BLOCK, "name": "Order Block",
+        "rules": [f"A {ra.OB_INTERVAL} candle closed above the last swing high (a break of structure)",
+                  "The block is the last red candle before that move; its zone runs from that candle's high down to the move's low",
+                  f"Strong block: the break closed at least {settings.ob_min_move_pct:g}% above the zone{gap}",
+                  f"Price is back in the zone for the first time (listed for {ra.OB_CONFIRM_MAX} candles after that touch) and no candle "
+                  "has closed under it",
+                  "This candle trades in the zone, is green and closes at or above the zone bottom (for BUY)",
+                  f"{ra.OB_INTERVAL} RSI is rising on this candle (for BUY)",
+                  f"{ra.V1_FAST} RSI is above the {ra.OB_INTERVAL} RSI (for BUY)"],
+        "note": ("A coin that follows rules 1 to 4 is READY. When rules 5 to 7 hold too it is a BUY. The stop is a low under the zone. "
+                 f"A block is used once, and expires when price has not come back within {ra.OB_MAX_AGE} candles. "
+                 "It follows your \"closed candles only\" setting."),
+        "push": {"strategies": settings.strategies_enabled, "strategy": settings.order_block_enabled,
+                 "on": settings.order_block_push},
+        "limit": settings.max_alerts_per_entry,
+        "coins": coins,
+    }
+
+
 def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optional[ra.Settings],
                       settings_error: Optional[str], now: float) -> Dict[str, Any]:
     """{meta, fearGreed, rows}. Each row also gets how many pushes the alert run has sent for it (read from
@@ -273,7 +311,8 @@ def dashboard_payload(store: DashboardStore, state: StateReader, settings: Optio
                 "range": ra.alerts_sent(data.get(watch.key, {})),
                 "level": ra.alerts_sent(data.get(ra.level_state_key(watch, settings), {})),
                 "v1Scalping": ra.alerts_sent(data.get(ra.v1_scalping_state_key(watch, settings), {})),
-                "smc": ra.alerts_sent(data.get(ra.smc_state_key(watch, settings), {}))}
+                "smc": ra.alerts_sent(data.get(ra.smc_state_key(watch, settings), {})),
+                "orderBlock": ra.alerts_sent(data.get(ra.order_block_state_key(watch, settings), {}))}
         rows.append(row)
     last = state.last_check()
     meta: Dict[str, Any] = {

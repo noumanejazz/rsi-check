@@ -31,20 +31,22 @@ push count. The rule is always read on 30m / 1h / 1d, whatever
 the coin's own timeframe. The website's **Strategies** page lists the same coins (a green BUY SIGNAL or amber READY badge, RSIs, trends, 7d gain, the Heiken Ashi
 candle on 1h / 30m; BUY first), the push labels each coin BUY or READY the same way, with the push on or off on the page. A strategy list (`strategies_payload()`) means a V2 is one more rule function + entry.
 
-Optional **SMC** strategy (`alerts.smc` sub-switch under the same master `alerts.strategies`): a coin is a signal when its 1h RSI is inside
-`smc.rsi_low..rsi_high` (30..40, inclusive) AND its latest 1h candle makes a lower low than the previous RSI swing low while its RSI is higher than at
-that swing (price down, RSI up = what the owner draws on TradingView and calls "hidden bullish"; it is a *regular* bullish divergence). The swing is
+Optional **SMC** strategy (`alerts.smc` sub-switch under the same master `alerts.strategies`): a coin is a **READY** signal (amber) when its 1h RSI is inside
+`smc.rsi_low..rsi_high` (30..40, inclusive) AND its latest 1h candle makes a REAL lower low than the previous RSI swing low AND its RSI is higher than at that swing (price down,
+RSI up = what the owner draws on TradingView and calls "hidden bullish"; it is a *regular* bullish divergence). **All three are a MUST** (owner, 2026-12-24, with a screenshot of
+"RSI low 55.2 -> 40.3": "for SMC this is must: price lower than the previous low and RSI higher than the previous low"); a coin whose RSI is lower than at the old low is not listed, not even as READY.
+It is a **BUY** (green) when, on top of that, (a) the RSI is rising on this candle (above the previous candle's RSI) = `SmcRead.rising` and (b) the 30m RSI is strictly above the 1h RSI.
+(a) and (b) are optional: the owner first made "RSI higher than at the previous low and rising on this candle" optional as one piece (same day) and then corrected that only the "rising on this candle" part is
+optional; BUY = rising AND 30m above 1h, not either / not only rising. `smc_is_buy(read, rsi_30m)` is the one place that decides BUY (the push, the table row and the Strategies page all call it). The swing is
 `_is_rsi_swing_low` (RSI lower than the 5 candles before and the 5 after, 5..60 back, `SWING_*` constants; the separate confirmed-divergence alert that
 used this definition was REMOVED at the owner's request, SMC replaces it). It judges the LATEST candle, so it fires on the low itself instead of 5 candles
 after it (early, cannot know the bottom). The latest candle must be a REAL new low (lower than every candle since the swing by at least
-`smc.min_drop_pct` = 0.3 %: equal lows are not lower lows) AND the RSI must be rising on it (above the previous candle's RSI): the owner's ZEC example (22 Dec 2026,
-only the 18:00 UTC candle is a signal) needed both, three look-alikes were two equal lows and one candle with the RSI still falling; a test pins it on real
-candles (`smc_fixture_zec.py`). Hour times in the owner's TradingView are UTC (Pakistan time is +5 h). It follows `use_closed_candle`
+`smc.min_drop_pct` = 0.3 %: equal lows are not lower lows). The owner's ZEC example (22 Dec 2026): the 18:00 UTC candle is the only one whose RSI is also rising (the BUY candidate); 17:00 (RSI above its old-low value
+but still falling) is READY; 05:00 (RSI below its old-low value) and two equal lows are not listed; a test pins it on real candles (`smc_fixture_zec.py`). Hour times in the owner's TradingView are UTC (Pakistan time is +5 h). It follows `use_closed_candle`
 (the owner chose that over "always closed"). `smc_read()` is the one rule (pure, on the 1h candles), `smc_status()` reads those candles through the
 cache for the website, `run_check` calls `smc_read` with the coin's own candles when they are 1h, else `candles_on(w, "1h")`; push `build_smc_message()`
-in the `rsi-strategy` group; state key `strategy:smc:<watch.key>:<low>-<high>`; the Strategies page has an SMC card (`smc_strategy()` in `dashboard.py`).
-Those conditions make a coin READY (amber); an optional fourth makes it a BUY (green): the 30m RSI strictly above the 1h RSI (owner's words: "if that is also
-green that means buy else ready"). READY stays on the page and in the push; BUY coins sort first; the state entry has `status` and a READY turning BUY is a
+in the `rsi-strategy` group; state key `strategy:smc:<watch.key>:<low>-<high>`; the Strategies page has an SMC card (`smc_strategy()` in `dashboard.py`, a coin's `rising` flag shows as the
+"RSI on this candle" cell). READY stays on the page and in the push; BUY coins sort first; the state entry has `status` and a READY turning BUY is a
 new entry with its own push count (same as V1). No trend filter (the owner did not ask for one).
 
 Optional **Fear & Greed** push (`alerts.fear_greed`): the crypto Fear & Greed Index from alternative.me
@@ -157,6 +159,10 @@ one) goes to `web.url` and, when it changed, to the phone through Bark (group `r
   an IP, else the socket address) the wait doubles from 60 s to 1 h; 60 wrong an hour from everyone blocks all logins.
 - **Coin icons come from the Mac, never from a CDN:** the browser only loads images from this site (CSP `img-src 'self' data:`), so `icons.py`
   downloads them server-side (a new outbound call to Binance's asset list and `bin.bnbstatic.com`, nothing sent but the coin names) and serves them itself.
+- **Never let the page hang on "Loading…" (fixed 2026-12-24):** `make_server()` builds `WebServer` with `request_queue_size = config.LISTEN_BACKLOG` (128; Python's default
+  of 5 reset ~40 % of a 12-wide burst, measured; a browser asks for ~25 page files at once, one reset module file stops `main.js` silently and the page stays on the placeholder). A test
+  pins a 12-wide burst on the real server. `static/js/boot-watch.js` is a classic (non-module) script that, 8 s after load, reloads once if `#boot-loading` is still there, then shows a "Reload" button
+  (`sessionStorage` flag, no loop without storage). `index.html` therefore has two `<script src>` and still no inline code.
 - **Security rules to keep:** loopback bind; cookie `HttpOnly; SameSite=Strict` (+ `Secure` when `X-Forwarded-Proto` is
   https); every POST/PUT needs `X-RSI-Web: 1` and a same-origin `Origin`; body cap 64 KB; static files only from
   `rsiweb/static` with known extensions (no hidden files, no traversal); CSP `default-src 'none'; script-src 'self'; ...`, so
@@ -260,8 +266,8 @@ read/write, scoped to this repo only). The owner's main GitHub account (`chnouma
 | File | Purpose |
 |---|---|
 | `rsi_alert.py` | The whole tool (single module, stdlib only) |
-| `test_rsi_alert.py` | unittest suite (232 tests, no network) |
-| `test_webapp.py` | unittest suite for the website (158 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
+| `test_rsi_alert.py` | unittest suite (241 tests, no network) |
+| `test_webapp.py` | unittest suite for the website (166 tests: fake `fetch`, a real server on a random loopback port in a temp folder, fake `cloudflared`) |
 | `smc_fixture_zec.py` | 200 real ZECUSDT 1h candles (closes and lows, 14 to 22 Dec 2026) for the SMC regression test; plain numbers, no code |
 | `test_lidwatch.py` | unittest suite for the shell scripts (lidwatch.sh, server-mode.sh, trigger.sh, start.sh, stop.sh; stub commands on `PATH`, macOS only, no real system changes) |
 | `config.json` | Coins, alerts, RSI, trend and notifier settings in commented sections (no secrets) |

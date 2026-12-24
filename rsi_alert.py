@@ -1165,18 +1165,22 @@ class SmcRead:
     prev_low: Optional[float] = None   # the candle low at the previous swing low
     low: Optional[float] = None        # the latest candle's low
     prev_ago: Optional[int] = None     # the previous swing low was this many candles before the latest one
+    rising: bool = False               # (optional, only a BUY needs it) the RSI is higher than on the candle before
 
 
 def smc_read(settings: Settings, candles: Sequence[float], period: int) -> SmcRead:
     """SMC on the coin's 1h candles (the last one is "now": the live candle, or the last closed one when use_closed_candle).
-    A coin is a signal when ALL of this holds, checked cheapest first:
+    A coin is a signal (READY) when ALL of this holds, checked cheapest first:
       1. the 1h RSI of the latest candle is inside [smc_rsi_low, smc_rsi_high] (inclusive);
       2. the latest candle's low is LOWER than the candle low at the previous RSI swing low (an RSI swing low: RSI lower than the 5
          candles before and the 5 after it, found among candles that all came before this one, 5..60 candles back);
       3. the latest candle is a REAL new low: lower than every candle since that swing, by at least smc_min_drop_pct %
          (an equal low a few cents under the last one is not a lower low);
-      4. the RSI of the latest candle is HIGHER than the RSI at that swing (a regular bullish divergence) AND higher than
-         the RSI of the candle before it: price down, RSI moving up, on this very candle.
+      4. the RSI of the latest candle is HIGHER than the RSI at that swing: price down, RSI up (a regular bullish divergence). A MUST
+         (owner, 2026-12-24: "for SMC this is must: price lower than the previous low and RSI higher than the previous low"); a coin whose RSI
+         is lower than at the old low is not listed.
+    `rising` is NOT a rule (owner's choice, 2026-12-24: "rising on this candle" is optional): it says whether the RSI is also higher than the
+    RSI of the candle before it. A signal without it stays READY; with it (and the 30m RSI above the 1h RSI, see smc_is_buy) it is a BUY.
     It does not wait for the 5 candles that would confirm the new low, so it speaks on the low candle itself, early, and cannot know
     that the low is the bottom."""
     try:
@@ -1211,11 +1215,14 @@ def smc_read(settings: Settings, candles: Sequence[float], period: int) -> SmcRe
         return no(f"the new low is only {drop:.2f}% under the lowest low since the swing (needs {settings.smc_min_drop_pct:g}%)", prev)
     if not rsi_now > prev_rsi:
         return no(f"RSI {rsi_now:.2f} is not above {prev_rsi:.2f} at the previous low", prev)
-    before = series[now - 1]
-    assert before is not None
-    if not rsi_now > before:
-        return no(f"RSI is not rising on this candle ({before:.2f} to {rsi_now:.2f})", prev)
-    return SmcRead(True, None, rsi_now, prev_rsi, lows[prev], lows[now], now - prev)
+    before = series[now - 1]  # never None: the swing before it has an RSI, and every candle after that has one too
+    return SmcRead(True, None, rsi_now, prev_rsi, lows[prev], lows[now], now - prev, before is not None and rsi_now > before)
+
+
+def smc_is_buy(read: SmcRead, rsi_30m: Optional[float]) -> bool:
+    """BUY = a READY signal (smc_read ok: the RSI is already higher than at the previous low) whose 1h RSI is also rising on this candle
+    AND whose 30m RSI is strictly above the 1h RSI. An unknown 30m RSI is not above. The phone and the website both ask this."""
+    return bool(read.ok and read.rising and read.rsi is not None and rsi_30m is not None and rsi_30m > read.rsi)
 
 
 def smc_status(watch: Watch, settings: Settings, fetch: Callable[[Watch, bool], List[float]]
@@ -1705,8 +1712,8 @@ SmcHit = Tuple[Watch, float, SmcRead, Optional[float], Optional[float], bool]  #
 def build_smc_message(hits: Sequence[SmcHit], settings: Settings,
                       now: Optional[datetime] = None) -> Tuple[str, str, str]:
     """Returns (title, full_text, short_text) for the coins with an SMC signal: 1h RSI in the band, and price at a real lower low
-    than the previous swing low while the RSI is higher than it was there and rising. READY, and BUY when the 30m RSI is above the
-    1h RSI too. BUY coins first, then the lowest 1h RSI."""
+    than the previous swing low while the RSI is higher than it was there (READY). A BUY when the RSI is also rising on that candle
+    and the 30m RSI is above the 1h RSI. BUY coins first, then the lowest 1h RSI."""
     hits = sorted(hits, key=lambda h: (not h[5], h[2].rsi or 0.0))
     buys = sum(1 for h in hits if h[5])
     parts = ([f"{buys} BUY"] if buys else []) + ([f"{len(hits) - buys} READY"] if len(hits) > buys else [])
@@ -1723,8 +1730,8 @@ def build_smc_message(hits: Sequence[SmcHit], settings: Settings,
         blocks.append("\n".join(lines))
     stamp = (now or datetime.now()).strftime("%I:%M %p").lstrip("0")
     rules = (f"\U0001F3AF {SMC_INTERVAL} RSI {settings.smc_rsi_low:g}-{settings.smc_rsi_high:g}\n"
-             f"\U0001F4C9 lower low, RSI higher and rising\n"
-             f"\U0001F7E2 BUY = {V1_FAST} RSI above {SMC_INTERVAL} RSI")
+             f"\U0001F4C9 lower low, RSI higher than at that low\n"
+             f"\U0001F7E2 BUY = RSI rising + {V1_FAST} above {SMC_INTERVAL}")
     body = rules + "\n\n" + "\n\n".join(blocks) + f"\n\n\U0001F552 Checked {stamp}"
     short = ", ".join(f"{w.symbol} {read.rsi:.1f}" for w, _, read, _, _, _ in hits if read.rsi is not None)
     return title, body, short
@@ -1859,8 +1866,8 @@ def run_check(
       3. the V1 Scalping strategy (if alerts.strategies and alerts.v1_scalping are on): every coin whose 1h and
          1d trends are up, 1h RSI is inside v1_scalping_rsi_low..high and 30m RSI is above the 1h RSI;
       4. the SMC strategy (if alerts.strategies and alerts.smc are on): every coin whose 1h RSI is inside smc_rsi_low..high
-         and whose latest 1h candle makes a real lower low than the previous swing low while its RSI is higher than it was there
-         and rising: READY, and BUY when the 30m RSI is above the 1h RSI as well.
+         and whose latest 1h candle makes a real lower low than the previous swing low while its RSI is higher than it was there: READY.
+         BUY when the RSI is also rising on that candle and the 30m RSI is above the 1h RSI.
     A coin is pushed on up to settings.max_alerts_per_entry runs in a row while its condition holds (3 by
     default, 1 with alert_once_per_entry, 0 = every run), counted per alert type in its state ("alerts");
     the count restarts when the condition ends. A failed push is not counted.
@@ -2014,7 +2021,7 @@ def run_check(
             read = smc_read(settings, candles_1h, watch.period) if candles_1h is not None else SmcRead(
                 False, f"{SMC_INTERVAL} candles unavailable", None)
             rsi_30m = rsi_on(watch, V1_FAST, rsi) if read.ok else None
-            buy = read.ok and rsi_30m is not None and read.rsi is not None and rsi_30m > read.rsi
+            buy = smc_is_buy(read, rsi_30m)
             status = None if not read.ok else ("buy" if buy else "ready")
             log.info("%-28s SMC: %s", watch.label, status.upper() if status else f"skip, {read.reason}")
             counted = smc_prev if smc_prev.get("status") == status else {}  # READY turning BUY is a new entry with its own push count

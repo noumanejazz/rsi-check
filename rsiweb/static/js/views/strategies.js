@@ -65,8 +65,8 @@ function gainCell(value) {
   return cell('7d gain', h('b', { class: `num ${gain.cls}` }, gain.arrow ? `${gain.arrow} ${gain.text}` : gain.text));
 }
 
-// SMC: the 1h RSI is in its band and the latest 1h candle made a real lower low while the RSI is higher than at the previous low
-// and rising. READY on those; a green BUY SIGNAL when the 30m RSI is above the 1h RSI as well.
+// SMC: the 1h RSI is in its band, the latest 1h candle made a real lower low and the RSI is higher than at the previous low = READY.
+// A green BUY SIGNAL when the RSI is also rising on this candle (coin.rising) AND the 30m RSI is above the 1h RSI.
 function smcCard(coin, strategy, copySymbol, copyLink, meta) {
   const buy = coin.status === 'buy';
   return h('article', { class: `scard ${buy ? 'buy' : 'ready'}` },
@@ -74,8 +74,8 @@ function smcCard(coin, strategy, copySymbol, copyLink, meta) {
     h('div', { class: 's-top' },
       h('div', { class: 's-badges' },
         buy
-          ? h('span', { class: 'status-badge buy-badge', title: 'Lower low with a rising RSI, and the 30m RSI is above the 1h RSI' }, '✅ BUY SIGNAL')
-          : h('span', { class: 'status-badge ready-badge', title: 'Lower low with a rising RSI; the 30m RSI is not above the 1h RSI yet' }, '⏳ READY'),
+          ? h('span', { class: 'status-badge buy-badge', title: 'Lower low with a higher RSI, the RSI is rising on this candle, and the 30m RSI is above the 1h RSI' }, '✅ BUY SIGNAL')
+          : h('span', { class: 'status-badge ready-badge', title: 'Lower low with a higher RSI than at the previous low. Not a BUY yet: it needs the RSI rising on this candle and the 30m RSI above the 1h RSI' }, '⏳ READY'),
         staleBadge(coin.updatedAt, meta)),
       chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
@@ -83,6 +83,8 @@ function smcCard(coin, strategy, copySymbol, copyLink, meta) {
       cell('30m RSI', h('b', { class: 'num' }, rsi(coin.rsi30m))),
       cell('Previous low', h('b', null, `${coin.prevAgo} candles ago`)),
       cell('RSI low', h('b', { class: 'num', title: 'RSI at the previous low, then now' }, `${rsi(coin.prevRsi, 1)} → ${rsi(coin.rsi1h, 1)}`)),
+      cell('RSI on this candle', h('b', { title: 'Needed for BUY: the 1h RSI is higher than on the candle before' },
+        coin.rising ? '▲ Rising' : '▼ Not rising')),
       cell('Price low', h('b', { class: 'num', title: 'Candle low at the previous low, then now' }, `${price(coin.prevLow)} → ${price(coin.low)}`)),
       gainCell(coin.gain7d)),
     pushes(coin, strategy));

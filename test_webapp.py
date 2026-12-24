@@ -1484,9 +1484,33 @@ class SmcRowAndPayloadTests(TempCase):
         self.assertAlmostEqual(smc["gain7d"], ra.change_pct(SMC_1H, "1h", 7))
         self.assertAlmostEqual(smc["rsi30m"], ra.wilder_rsi(RISING, 14))             # the 30m candles of V1_OK
         self.assertTrue(smc["buy"])                                                  # 30m RSI 58.7 is above the 1h RSI 30.7
+        self.assertTrue(smc["rising"])                                               # and the RSI is rising on this candle
         self.assertFalse(self.row(SMC_1H, series={"30m": FALLING})["strategies"]["smc"]["buy"])   # below it: only READY
         self.assertFalse(row["strategies"]["v1_scalping"]["ok"])        # 1h RSI 33 is nowhere near V1's 50-55
         json.dumps(row)
+
+    def test_a_rsi_not_rising_on_this_candle_is_listed_as_ready_never_buy(self):
+        """Owner's choice: "rising on this candle" is optional; without it a coin is READY even when its 30m RSI is above the 1h RSI."""
+        not_rising = smc_candles(41)                                                 # RSI above its old-low value, but dropping on this candle
+        smc = self.row(not_rising)["strategies"]["smc"]                              # the 30m candles are RISING: far above the 1h RSI
+        self.assertEqual((smc["ok"], smc["reason"], smc["rising"], smc["buy"]), (True, None, False, False))
+        self.assertGreater(smc["rsi30m"], smc["rsi1h"])
+        settings = self.settings(strategies=True, smc=True)
+        store = DashboardStore()
+        store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(dict(V1_OK, **{"1h": not_rising})), lambda s: None, {}, 10.0))
+        coin = dashboard_payload(store, StateReader(self.tmp / "none.json"), settings, None, 20.0)["strategies"][1]["coins"][0]
+        self.assertEqual((coin["status"], coin["rising"]), ("ready", False))
+
+    def test_a_rsi_lower_than_at_the_previous_low_is_not_on_the_page(self):
+        """The owner's screenshot ("RSI low 55.2 -> 40.3"): price down and RSI down too. Not a signal, not even READY."""
+        lower = smc_candles(16)                                                      # RSI 34.1, but 39.1 at the previous low
+        smc = self.row(lower)["strategies"]["smc"]
+        self.assertEqual((smc["ok"], smc["buy"]), (False, False))
+        self.assertTrue(smc["reason"].startswith("RSI 34.06 is not above 39.14 at the previous low"))
+        settings = self.settings(strategies=True, smc=True)
+        store = DashboardStore()
+        store.put(compute_row(settings.watches[0], settings, "coin", fake_fetch(dict(V1_OK, **{"1h": lower})), lambda s: None, {}, 10.0))
+        self.assertEqual(dashboard_payload(store, StateReader(self.tmp / "none.json"), settings, None, 20.0)["strategies"][1]["coins"], [])
 
     def test_a_coin_without_a_signal_says_why(self):
         smc = self.row(SMC_NONE)["strategies"]["smc"]
@@ -1507,10 +1531,12 @@ class SmcRowAndPayloadTests(TempCase):
         self.assertEqual(smc["rules"], [
             "1h RSI is between 30 and 40",
             "Price makes a real lower low (at least 0.3% under the lowest low since the previous swing low)",
-            "RSI is higher than at that previous low, and rising on this candle",
+            "RSI is higher than at that previous low (price down, RSI up)",
+            "RSI is rising on this candle (for BUY)",
             "30m RSI is above the 1h RSI (for BUY)"])
         self.assertIn("early", smc["note"])
-        self.assertIn("READY", smc["note"])
+        self.assertIn("rules 1 to 3 is READY", smc["note"])
+        self.assertIn("rules 4 and 5", smc["note"])
         self.assertEqual([c["symbol"] for c in smc["coins"]], ["ETHUSDT", "BTCUSDT"])           # the BUY coin first
         self.assertEqual([c["status"] for c in smc["coins"]], ["buy", "ready"])
         self.assertEqual([c["pushes"] for c in smc["coins"]], [2, 0])
@@ -1565,6 +1591,21 @@ class EngineSmcTests(TempCase):
         self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 1 READY")
         self.assertIn("\u2705 BUY  AAAUSDT", text)
         self.assertIn("\u23F3 READY  BBBUSDT", text)
+
+    def test_the_page_and_the_phone_agree_on_ready_and_on_a_rsi_lower_than_at_the_old_low(self):
+        # FFF: RSI above its old-low value but dropping now = READY. GGG: RSI lower than at the old low = not listed anywhere.
+        self.SERIES = {"FFFUSDT": smc_candles(41), "GGGUSDT": smc_candles(16), "AAAUSDT": SMC_1H}
+        self.THIRTY = {"FFFUSDT": RISING, "GGGUSDT": RISING, "AAAUSDT": RISING}    # every 30m RSI is above its 1h RSI
+        self.config.write_text(strategy_config(strategies=True, smc=True).replace(
+            '"coins": ["BTCUSDT", "ETHUSDT"]', '"coins": ["FFFUSDT", "GGGUSDT", "AAAUSDT"]'))
+        payload = self.cycle()
+        page = {c["symbol"]: (c["status"], c["rising"]) for c in payload["strategies"][1]["coins"]}
+        self.assertEqual(page, {"AAAUSDT": ("buy", True), "FFFUSDT": ("ready", False)})
+        (title, text, _), = [p for p in self.push.sent if "SMC" in p[0]]
+        self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 1 READY")
+        self.assertIn("\u2705 BUY  AAAUSDT", text)
+        self.assertIn("\u23F3 READY  FFFUSDT", text)
+        self.assertNotIn("GGGUSDT", text)
 
     def test_the_phone_and_the_page_list_the_same_coins(self):
         payload = self.cycle()
@@ -1846,9 +1887,14 @@ class StaticTests(TempCase):
         index = (config.STATIC_DIR / "index.html").read_text()
         self.assertNotIn("onclick=", index)
         self.assertNotIn("<style", index)
-        self.assertEqual(index.count("<script"), 1)
+        self.assertEqual(index.count("<script"), 2)                                       # both external files, no inline code
+        self.assertEqual(index.count("<script src=") + index.count("<script type=\"module\" src="), 2)
         self.assertIn('<script type="module" src="/js/main.js">', index)
-        for url in ("/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js", "/js/coin-icon.js", "/js/tradingview.js",
+        self.assertIn('<script src="/js/boot-watch.js">', index)                          # reloads a page stuck on "Loading…"
+        self.assertIn('id="boot-loading"', index)                                         # the placeholder it watches
+        watch = (config.STATIC_DIR / "js" / "boot-watch.js").read_text()
+        self.assertIn("getElementById('boot-loading')", watch)
+        for url in ("/js/boot-watch.js", "/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js", "/js/coin-icon.js", "/js/tradingview.js",
                     "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js", "/js/views/strategies.js",
                     "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
                     "/js/views/password-card.js"):
@@ -1898,6 +1944,33 @@ class HttpTests(TempCase):
         self.assertEqual(status, 200)
         self.cookie = headers["set-cookie"].split(";")[0]
         return headers["set-cookie"]
+
+    def test_a_burst_of_requests_like_a_browsers_page_load_is_never_reset(self):
+        """A browser asks for ~25 files at once. With Python's default accept backlog (5) a 12-wide burst lost about 39% of its
+        connections ("connection reset"); one lost module file leaves the page on "Loading…" for good. Measured, so pin it."""
+        self.assertGreaterEqual(self.server.request_queue_size, 64)
+        self.assertEqual(self.server.request_queue_size, config.LISTEN_BACKLOG)
+        failures, lock = [], threading.Lock()
+
+        def one():
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                conn.request("GET", "/js/main.js")
+                response = conn.getresponse()
+                body = response.read()
+                conn.close()
+                if response.status != 200 or not body:
+                    raise OSError(f"status {response.status}")
+            except OSError as exc:
+                with lock:
+                    failures.append(repr(exc))
+        for _ in range(40):
+            threads = [threading.Thread(target=one) for _ in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(failures, [])
 
     def test_page_is_served_with_security_headers(self):
         status, headers, body = self.call("GET", "/", csrf=False, cookie=False)

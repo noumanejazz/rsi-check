@@ -90,13 +90,13 @@
   },
 
   // ─── SMC (strategy) ─────────────────────────────────────────────────────
-  // A signal when the coin's 1h RSI is between rsi_low and rsi_high (both included) AND its latest 1h candle makes a
-  // LOWER low than the previous RSI swing low while the RSI is HIGHER than it was at that low (price down, RSI up: a
-  // bullish divergence). It speaks on the low candle itself, not 5 candles after it, so it is early and cannot know the low
-  // is the bottom. Two more conditions keep it to the one clear candle: the new low must be a REAL
-  // lower low (min_drop_pct below the lowest low since the previous swing, so an equal low does not count) and the RSI must
-  // be moving up on that very candle (higher than on the candle before). Those make the coin READY; it is a BUY when the
-  // 30m RSI is also above the 1h RSI (no setting for that). Follows other.use_closed_candle (false = live candle).
+  // READY when the coin's 1h RSI is between rsi_low and rsi_high (both included) AND its latest 1h candle makes a REAL
+  // LOWER low than the previous RSI swing low (min_drop_pct below the lowest low since that swing, so an equal low does not
+  // count) AND the RSI is HIGHER than it was at that low (price down, RSI up: a bullish divergence). All three are a must:
+  // a coin whose RSI is lower than at the previous low is not listed. It speaks on the low candle itself, not 5 candles after
+  // it, so it is early and cannot know the low is the bottom. BUY when, on top of that, the RSI is rising on that very candle
+  // (higher than on the candle before) AND the 30m RSI is above the 1h RSI (no settings for those two; without them the coin
+  // stays READY). Follows other.use_closed_candle (false = live candle).
   "smc": {
     "rsi_low": 27,             // widened from the 30 default
     "rsi_high": 42,            // widened from the 40 default

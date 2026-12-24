@@ -196,22 +196,27 @@ call per coin when your Trend timeframe is not 1d.
 
 ### SMC (strategy)
 
-A coin is an **SMC signal** when all three hold:
+A coin is an **SMC signal** (**READY**, amber) when all three hold, and **all three are a must**:
 
 1. its **1h RSI is between 30 and 40** (`smc.rsi_low` / `rsi_high`, both included);
-2. its **latest 1h candle makes a real lower low** than the previous RSI swing low while the **RSI is higher** than it was
-   at that low: price down, RSI up, the picture you drew with the two blue lines (textbooks call this a *regular* bullish
-   divergence);
-3. on that very candle the **RSI is moving up** (higher than on the candle before).
+2. its **latest 1h candle makes a real lower low** than the previous RSI swing low (price down);
+3. its **RSI is higher** than it was at that previous low (RSI up): the picture you drew with the two blue lines (textbooks call
+   this a *regular* bullish divergence). A coin whose RSI is **lower** than at the previous low (for example "RSI low 55.2 → 40.3")
+   is not listed at all, not even as READY.
 
-Those three make the coin **READY** (amber). It becomes a **BUY** (green) when a fourth, optional condition holds too: the
-**30m RSI is above the 1h RSI**. A READY coin stays on the list and in the push; it is just not a BUY yet.
+It becomes a **BUY** (green) when two more, optional, conditions hold too:
+
+4. the **RSI is rising on that very candle** (higher than on the candle before);
+5. the **30m RSI is above the 1h RSI**.
+
+A READY coin stays on the list and in the push; it is just not a BUY yet. The website card shows an **RSI on this candle** cell
+(▲ Rising / ▼ Not rising) so you can see why a coin is READY.
 
 The previous swing low is the nearest one before the latest candle (an RSI lower than the 5 candles before and the 5 after
 it, found among candles that all came before the latest one, 5 to 60 candles back). "Real" means the new low is lower than every candle since that
 swing by at least `smc.min_drop_pct` (0.3 %), so an equal low a few cents under the last one is not a lower low. On the ZEC
-chart of 22 Dec this leaves exactly one signal, the candle you circled (18:00 UTC), and drops three look-alikes: two equal lows
-and one candle where the RSI was still falling. **SMC speaks on the low
+chart of 22 Dec the candle you circled (18:00 UTC) is the only one whose RSI is also rising (a BUY candidate); 17:00 (RSI higher than at
+the old low but still falling) is READY; 05:00 (RSI lower than at the old low) and two equal lows are not listed. **SMC speaks on the low
 candle itself** instead of waiting for five more candles to confirm it: earlier, but nobody can know yet that this low is the
 bottom, so price can still fall. It judges the live candle, or the last closed one if you turn on
 `other.use_closed_candle` ("Closed candles only" in Settings).
@@ -219,8 +224,8 @@ bottom, so price can still fall. It judges the live candle, or the last closed o
 ```
 ✅ SMC · 1 BUY · 1 READY
 🎯 1h RSI 30-40
-📉 lower low, RSI higher and rising
-🟢 BUY = 30m RSI above 1h RSI
+📉 lower low, RSI higher than at that low
+🟢 BUY = RSI rising + 30m above 1h
 
 ✅ BUY  SOLUSDT   💵 $120.50
      1h RSI 34.20 (was 24.10) │ 30m 36.0

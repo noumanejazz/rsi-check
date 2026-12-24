@@ -70,7 +70,7 @@ def compute_row(watch: ra.Watch, settings: ra.Settings, source: str,
     rsi_30m = _frame(frames, ra.V1_FAST)[0]
     strategies[ra.SMC] = {"ok": smc.ok, "reason": smc.reason, "rsi1h": smc.rsi, "rsi30m": rsi_30m, "prevRsi": smc.prev_rsi,
                           "prevLow": smc.prev_low, "low": smc.low, "prevAgo": smc.prev_ago, "gain7d": smc_gain,
-                          "buy": bool(smc.ok and rsi_30m is not None and smc.rsi is not None and rsi_30m > smc.rsi)}
+                          "rising": smc.rising, "buy": ra.smc_is_buy(smc, rsi_30m)}
 
     moves: Dict[str, Optional[float]] = {}
     for label, minutes in ra.SNAPSHOT_CHANGE_WINDOWS:
@@ -229,8 +229,8 @@ def strategies_payload(rows: Sequence[Dict[str, Any]], settings: ra.Settings) ->
 
 def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[str, Any]:
     """The SMC entry of the Strategies page: the coins whose 1h RSI is in the band and whose latest 1h candle makes a real lower low
-    than the previous swing low while the RSI is higher than it was there and rising (READY), BUY ones (the 30m RSI above the 1h RSI
-    too) first, then the lowest 1h RSI."""
+    than the previous swing low while the RSI is higher than it was there (READY), BUY ones (the RSI also rising on that candle, and
+    the 30m RSI above the 1h RSI) first, then the lowest 1h RSI."""
     coins = []
     for row in rows:
         smc = (row.get("strategies") or {}).get(ra.SMC) or {}
@@ -238,16 +238,17 @@ def smc_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) -> Dict[
             coins.append({"symbol": row["symbol"], "price": row.get("price"), "rsi1h": smc.get("rsi1h"),
                           "rsi30m": smc.get("rsi30m"), "status": "buy" if smc.get("buy") else "ready",
                           "prevRsi": smc.get("prevRsi"), "prevLow": smc.get("prevLow"), "low": smc.get("low"),
-                          "prevAgo": smc.get("prevAgo"), "gain7d": smc.get("gain7d"),
+                          "prevAgo": smc.get("prevAgo"), "gain7d": smc.get("gain7d"), "rising": bool(smc.get("rising")),
                           "pushes": (row.get("alerts") or {}).get("smc", 0), "updatedAt": row.get("updatedAt")})
     coins.sort(key=lambda c: (c["status"] != "buy", c["rsi1h"] is None, c["rsi1h"] or 0, c["symbol"]))   # BUY first
     return {
         "id": ra.SMC, "name": "SMC",
         "rules": [f"{ra.SMC_INTERVAL} RSI is between {settings.smc_rsi_low:g} and {settings.smc_rsi_high:g}",
                   f"Price makes a real lower low (at least {settings.smc_min_drop_pct:g}% under the lowest low since the previous swing low)",
-                  "RSI is higher than at that previous low, and rising on this candle",
+                  "RSI is higher than at that previous low (price down, RSI up)",
+                  "RSI is rising on this candle (for BUY)",
                   f"{ra.V1_FAST} RSI is above the {ra.SMC_INTERVAL} RSI (for BUY)"],
-        "note": ("A coin that follows rules 1 to 3 is READY. When rule 4 holds too it is a BUY. A signal shows on the candle "
+        "note": ("A coin that follows rules 1 to 3 is READY. When rules 4 and 5 hold too it is a BUY. A signal shows on the candle "
                  "that makes the lower low, not 5 candles later, so it is early: price can still fall further. "
                  "It follows your \"closed candles only\" setting."),
         "push": {"strategies": settings.strategies_enabled, "strategy": settings.smc_enabled, "on": settings.smc_push},

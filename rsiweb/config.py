@@ -35,6 +35,9 @@ CSRF_HEADER = "X-RSI-Web"
 MAX_BODY_BYTES = 64 * 1024
 DRAIN_LIMIT_BYTES = 1024 * 1024  # an unwanted request body is read (and dropped) up to this much
 HANDLER_TIMEOUT_S = 15
+LISTEN_BACKLOG = 128             # connections that may wait to be accepted (macOS caps it at kern.ipc.somaxconn = 128). Python's
+                                 # default is 5: a browser opens ~25 file requests at once, the surplus got "connection reset" and
+                                 # a module that fails to load leaves the page on "Loading…" for good (measured: 39% of a 12-wide burst)
 REFRESH_COOLDOWN_S = 30
 SECURITY_HEADERS = {
     "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "

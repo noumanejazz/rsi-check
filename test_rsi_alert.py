@@ -2751,7 +2751,8 @@ def smc_settings(**kw):
 
 
 class SmcReadTests(unittest.TestCase):
-    """SMC: 1h RSI in 30-40, the latest candle a lower low than the previous RSI swing low, RSI higher than it was there."""
+    """SMC: 1h RSI in 30-40, the latest candle a real lower low than the previous RSI swing low AND the RSI higher than it was there =
+    READY (all three are a MUST). The RSI also rising on this candle is NOT a rule (owner's choice): `rising` says so, and only a BUY needs it."""
 
     def test_a_lower_low_with_a_higher_rsi_inside_the_band_is_a_signal(self):
         read = ra.smc_read(smc_settings(), SMC_OK, 14)
@@ -2765,6 +2766,7 @@ class SmcReadTests(unittest.TestCase):
         self.assertEqual(read.prev_ago, 17)
         self.assertEqual(ra.smc_read(smc_settings(), SMC_OK_2, 14).prev_ago, 12)
         self.assertGreater(read.rsi, series[-2])                                     # and the RSI is moving up on this very candle
+        self.assertTrue(read.rising)
 
     def test_the_rsi_band_is_inclusive_and_follows_the_settings(self):
         self.assertTrue(ra.smc_read(smc_settings(smc_rsi_low=SMC_RSI), SMC_OK, 14).ok)
@@ -2779,9 +2781,8 @@ class SmcReadTests(unittest.TestCase):
             (_smc_series(1), "1h RSI 41.03 not in 30-40"),
             (_smc_series(23), "price is not below the previous swing low"),
             (_smc_series(19), "a candle since the swing went lower than this one"),
-            (_smc_series(16), "RSI 34.06 is not above 39.14 at the previous low"),
+            (_smc_series(16), "RSI 34.06 is not above 39.14 at the previous low"),    # the owner's case: price down, RSI DOWN too
             (_smc_series(37), "the new low is only 0.29% under the lowest low since the swing (needs 0.3%)"),
-            (_smc_series(41), "RSI is not rising on this candle (36.78 to 33.79)"),
         ]
         for candles, start in cases:
             read = ra.smc_read(smc_settings(), candles, 14)
@@ -2797,10 +2798,37 @@ class SmcReadTests(unittest.TestCase):
         self.assertRegex(strict.reason, r"the new low is only \d\.\d\d% under the lowest low since the swing \(needs 5%\)")
         self.assertTrue(ra.smc_read(smc_settings(smc_min_drop_pct=0.0), SMC_OK, 14).ok)
 
-    def test_the_rsi_must_be_moving_up_on_the_latest_candle(self):
-        falling = ra.smc_read(smc_settings(), _smc_series(41), 14)
-        self.assertEqual(falling.reason, "RSI is not rising on this candle (36.78 to 33.79)")
-        self.assertGreater(falling.rsi, falling.prev_rsi)                           # higher than the old low, but dropping now
+    def test_the_rsi_must_be_higher_than_at_the_previous_low(self):
+        """Owner (2026-12-24, with a screenshot of "RSI low 55.2 -> 40.3"): for SMC it is a MUST that the price is lower than the previous
+        low AND the RSI is higher than at the previous low. A lower RSI is not listed, not even as READY."""
+        lower = ra.smc_read(smc_settings(), _smc_series(16), 14)                    # RSI 34.06, but 39.14 at the old low
+        self.assertEqual((lower.ok, lower.reason), (False, "RSI 34.06 is not above 39.14 at the previous low"))
+        self.assertLess(lower.rsi, lower.prev_rsi)
+        self.assertFalse(lower.rising)
+        higher = ra.smc_read(smc_settings(), SMC_OK, 14)                            # RSI 30.68 against 27.33 at the old low
+        self.assertEqual((higher.ok, higher.rsi > higher.prev_rsi), (True, True))   # higher: listed
+
+    def test_the_rsi_rising_on_this_candle_is_optional_it_only_decides_buy(self):
+        """Owner (2026-12-24): "rising on this candle" is not mandatory. Without it the coin is still a signal (READY); with it, and a 30m
+        RSI above the 1h RSI, it is a BUY."""
+        falling = ra.smc_read(smc_settings(), _smc_series(41), 14)                  # above the old low (27.08) but dropping now (36.78 to 33.79)
+        self.assertEqual((falling.ok, falling.reason, falling.rising), (True, None, False))
+        self.assertGreater(falling.rsi, falling.prev_rsi)
+        series = ra.rsi_series(list(_smc_series(41)), 14)
+        self.assertGreater(series[-2], series[-1])                                  # the RSI dropped on the latest candle
+        both = ra.smc_read(smc_settings(), SMC_OK, 14)
+        self.assertEqual((both.ok, both.rising), (True, True))
+
+    def test_buy_needs_the_rsi_rising_and_a_30m_rsi_strictly_above_the_1h_rsi(self):
+        yes = ra.smc_read(smc_settings(), SMC_OK, 14)
+        not_rising = ra.smc_read(smc_settings(), _smc_series(41), 14)
+        self.assertTrue(ra.smc_is_buy(yes, yes.rsi + 0.01))
+        self.assertFalse(ra.smc_is_buy(yes, yes.rsi))                                # equal is not above
+        self.assertFalse(ra.smc_is_buy(yes, yes.rsi - 5))
+        self.assertFalse(ra.smc_is_buy(yes, None))                                   # an unreadable 30m is not above
+        self.assertFalse(ra.smc_is_buy(not_rising, 99.0))                            # a strong 30m RSI alone is only READY
+        self.assertFalse(ra.smc_is_buy(ra.smc_read(smc_settings(), _smc_series(16), 14), 99.0))   # RSI lower than at the old low: no signal at all
+        self.assertFalse(ra.smc_is_buy(ra.smc_read(smc_settings(), _smc_series(19), 14), 99.0))   # not a signal at all
 
     def test_the_owners_zec_chart_has_exactly_one_signal_candle(self):
         """Real ZECUSDT 1h candles, 22 Dec 2026. The owner circled the candle that opens at 18:00 UTC (23:00 Pakistan time). From
@@ -2808,7 +2836,7 @@ class SmcReadTests(unittest.TestCase):
         import smc_fixture_zec as zec
         settings = smc_settings(smc_rsi_low=27.0, smc_rsi_high=42.0)               # the owner's band
         first = ra.datetime.strptime(zec.FIRST_CANDLE_UTC, "%Y-%m-%d %H:%M")
-        flagged, reasons = [], {}
+        flagged, rising, reasons = [], [], {}
         for i in range(len(zec.CLOSES)):
             hour = first + ra.timedelta(hours=i)
             if not ra.datetime(2026, 12, 22, 4) <= hour <= ra.datetime(2026, 12, 22, 23):
@@ -2817,14 +2845,19 @@ class SmcReadTests(unittest.TestCase):
             reasons[hour.strftime("%H:%M")] = read.reason
             if read.ok:
                 flagged.append(hour.strftime("%H:%M"))
-        self.assertEqual(flagged, ["18:00"])
-        self.assertIn("the new low is only 0.07%", reasons["06:00"])
+                if read.rising:
+                    rising.append(hour.strftime("%H:%M"))
+        self.assertEqual(rising, ["18:00"])                                         # the candle the owner circled: the only BUY candidate
+        self.assertEqual(flagged, ["17:00", "18:00"])                               # READY: a real lower low in the band with the RSI above its old-low value
+        self.assertIn("the new low is only 0.07%", reasons["06:00"])                # the two equal lows are no signal at all
         self.assertIn("the new low is only 0.08%", reasons["08:00"])
-        self.assertEqual(reasons["17:00"], "RSI is not rising on this candle (38.00 to 33.53)")
+        self.assertTrue(reasons["05:00"].startswith("RSI 27.06 is not above 40.53 at the previous low"))   # RSI lower than at the old low: not listed
+        self.assertIsNone(reasons["17:00"])                                         # RSI above the old low (26.63) but dropping (38.00 to 33.53): READY, not a BUY
         i = len(zec.CLOSES) - 6                                                     # the 18:00 candle itself
         read = ra.smc_read(settings, ra.Closes(zec.CLOSES[:i + 1], zec.LOWS[:i + 1]), 14)
         self.assertEqual((round(read.low, 1), round(read.prev_low, 1)), (588.3, 595.9))
         self.assertGreater(read.rsi, read.prev_rsi)
+        self.assertTrue(read.rising)
 
     def test_a_latest_low_above_the_swing_low_is_not_a_signal_even_when_the_rsi_is_higher(self):
         self.assertTrue(ra.smc_read(smc_settings(), ra.Closes(list(SMC_OK), [low * 1.2 for low in SMC_OK.lows]), 14).ok)  # same shape, higher
@@ -2945,11 +2978,39 @@ class SmcRunTests(unittest.TestCase):
         self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY")
         self.assertIn("\u2705 BUY  BTCUSDT", body)
         self.assertIn("\u2502 30m 100.0", body)
-        self.assertIn("BUY = 30m RSI above 1h RSI", body)
+        self.assertIn("BUY = RSI rising + 30m above 1h", body)
         self.assertEqual(state[ra.smc_state_key(w, s)]["status"], "buy")
         n, state, _ = self.go(s, per_interval={"30m": _ohlc([200.0 - i for i in range(100)])})     # 30m RSI 0: below the 1h RSI
         self.assertEqual(n.sent[0][0], "\u23F3 SMC \u00B7 1 READY")
         self.assertEqual(state[ra.smc_state_key(w, s)]["status"], "ready")
+
+    def test_a_rsi_not_rising_on_this_candle_is_ready_even_with_a_strong_30m_rsi(self):
+        """"Rising on this candle" is optional (owner's choice): the coin is still listed and pushed, as READY; only a BUY needs it."""
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, series=_smc_series(41), per_interval={"30m": self.BUY_30M})   # RSI above its old-low value but dropping now
+        self.assertEqual((fails, len(n.sent), n.sent[0][0]), (0, 1, "\u23F3 SMC \u00B7 1 READY"))
+        self.assertIn("\u23F3 READY  BTCUSDT", n.sent[0][1])
+        entry = state[ra.smc_state_key(w, s)]
+        self.assertEqual((entry["inside"], entry["status"]), (True, "ready"))
+
+    def test_a_rsi_lower_than_at_the_previous_low_is_not_listed_at_all(self):
+        """The owner's screenshot ("RSI low 55.2 -> 40.3"): price down but the RSI down too is no SMC signal, not even READY."""
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, fails = self.go(s, series=_smc_series(16), per_interval={"30m": self.BUY_30M})
+        self.assertEqual((fails, n.sent), (0, []))
+        self.assertFalse(state[ra.smc_state_key(w, s)]["inside"])
+        self.assertIsNone(state[ra.smc_state_key(w, s)]["status"])
+
+    def test_a_ready_coin_whose_rsi_starts_rising_is_a_new_buy_entry(self):
+        w = watch(low=0, high=10)
+        s = self.settings(w)
+        n, state, _ = self.go(s, series=_smc_series(41), per_interval={"30m": self.BUY_30M})
+        self.assertEqual(state[ra.smc_state_key(w, s)]["status"], "ready")
+        n, state, _ = self.go(s, state, n, per_interval={"30m": self.BUY_30M})        # SMC_OK: the RSI is rising now
+        self.assertEqual((len(n.sent), n.sent[-1][0]), (2, "\u2705 SMC \u00B7 1 BUY"))
+        self.assertEqual((state[ra.smc_state_key(w, s)]["status"], state[ra.smc_state_key(w, s)]["alerts"]), ("buy", 1))
 
     def test_an_unreadable_30m_is_ready_not_a_failure(self):
         n, _, fails = self.go(self.settings(watch(low=0, high=10)), per_interval={"30m": ra.FetchError("down")})
@@ -3054,7 +3115,7 @@ class SmcRunTests(unittest.TestCase):
 class SmcMessageTests(unittest.TestCase):
     def hit(self, symbol="SOLUSDT", rsi=34.2, prev_rsi=24.1, price=120.5, prev_low=121.4, low=118.9, ago=9, gain=-8.0,
             rsi_30m=36.0, buy=True):
-        read = ra.SmcRead(True, None, rsi, prev_rsi, prev_low, low, ago)
+        read = ra.SmcRead(True, None, rsi, prev_rsi, prev_low, low, ago, buy)
         return (watch(symbol=symbol), price, read, gain, rsi_30m, buy)
 
     def test_title_body_and_short_text_with_buy_and_ready_coins(self):
@@ -3063,8 +3124,8 @@ class SmcMessageTests(unittest.TestCase):
         self.assertEqual(title, "\u2705 SMC \u00B7 1 BUY \u00B7 2 READY")
         self.assertEqual(short, "SOLUSDT 34.2, ADAUSDT 31.0, ETHUSDT 36.0")        # BUY first, then the lowest 1h RSI
         self.assertIn("1h RSI 30-40", body)
-        self.assertIn("lower low, RSI higher and rising", body)
-        self.assertIn("BUY = 30m RSI above 1h RSI", body)
+        self.assertIn("lower low, RSI higher than at that low", body)
+        self.assertIn("BUY = RSI rising + 30m above 1h", body)
         self.assertIn("\u2705 BUY  SOLUSDT   \U0001F4B5 $120.50", body)
         self.assertIn("\u23F3 READY  ETHUSDT", body)
         self.assertIn("1h RSI 34.20 (was 24.10) \u2502 30m 36.0", body)

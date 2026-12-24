@@ -262,9 +262,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(200, body, content_type)
 
 
+class WebServer(http.server.ThreadingHTTPServer):
+    """One thread per request, with a real accept backlog: the default of 5 reset the surplus of a browser's burst of ~25 requests."""
+    daemon_threads = True
+    request_queue_size = config.LISTEN_BACKLOG
+
+
 def make_server(app: App, router: Router, port: int, host: str = "127.0.0.1") -> http.server.ThreadingHTTPServer:
     """The HTTP server, bound to loopback by default (the tunnel connects from the same machine)."""
     handler = type("BoundHandler", (Handler,), {"app": app, "router": router})
-    server = http.server.ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
-    return server
+    return WebServer((host, port), handler)

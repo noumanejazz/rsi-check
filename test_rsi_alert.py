@@ -3153,12 +3153,12 @@ def _ob_chart(tail=None, gap=True, flat_after=0, upto=None):
     """A hand-made 1h chart with ONE strong bullish order block (o, h, l, c per candle):
        0..39  a calm zigzag around 100 (every high the same, so no swing high)
        41     the swing high (104)
-       46     the block: the last red candle, its low the move's lowest low -> zone 97.00 - 98.30
-       47..50 the move up: 50 closes at 105.2, above the swing high = the break of structure (+7.02 % above the zone);
+       46     the block: the last red candle, its low the move's lowest low -> zone = its body, 97.30 - 98.00
+       47..50 the move up: 50 closes at 105.2, above the swing high = the break of structure (+7.35 % above the zone);
               48's low (99.8) is above 46's high (98.3) = a gap
        51..56 the pull-back towards the zone (56's low 98.6 is still above it)
-       57     the first touch: low 98.0 in the zone, a red candle -> READY
-       58     the confirmation: green, low 98.1 in the zone, close 99.4, the RSI turning up -> BUY material
+       57     the first touch: low 97.9 in the zone, a red candle -> READY
+       58     the confirmation: green, low 97.95 in the zone, close 99.4, the RSI turning up -> BUY material
     `tail` replaces the candles from 57 on, `gap=False` gives the move overlapping wicks (no gap), `flat_after` puts that many flat
     candles right after the break, `upto` cuts the chart after that candle index."""
     rows = [(100.0, 100.3, 99.9, 100.2) if k % 2 == 0 else (100.2, 100.3, 99.9, 100.0) for k in range(40)]
@@ -3169,7 +3169,7 @@ def _ob_chart(tail=None, gap=True, flat_after=0, upto=None):
     rows += [(105.2, 105.4, 105.0, 105.2)] * flat_after
     rows += [(105.2, 106.0, 104.8, 105.8), (105.8, 106.3, 105.0, 105.5), (105.5, 105.7, 103.5, 103.8),
              (103.8, 104.0, 101.5, 101.8), (101.8, 102.0, 99.5, 99.8), (99.8, 100.0, 98.6, 98.9)]
-    rows += tail if tail is not None else [(98.9, 99.0, 98.0, 98.4), (98.4, 99.6, 98.1, 99.4)]
+    rows += tail if tail is not None else [(98.9, 99.0, 97.9, 98.4), (98.4, 99.6, 97.95, 99.4)]
     if upto is not None:
         rows = rows[:upto + 1]
     return ra.Closes([r[3] for r in rows], [r[2] for r in rows], False, [r[0] for r in rows], [r[1] for r in rows])
@@ -3191,8 +3191,8 @@ class OrderBlockReadTests(unittest.TestCase):
     def test_the_first_touch_is_ready_with_the_zone_and_the_move(self):
         read = ra.order_block_read(ob_settings(), OB_READY, 14)
         self.assertEqual((read.ok, read.reason), (True, None))
-        self.assertEqual((read.top, read.bottom, read.block_ago, read.touch_ago), (98.3, 97.0, 11, 0))
-        self.assertAlmostEqual(read.move_pct, (105.2 / 98.3 - 1) * 100, places=2)
+        self.assertEqual((read.top, read.bottom, read.block_ago, read.touch_ago), (98.0, 97.3, 11, 0))   # the body, no wicks
+        self.assertAlmostEqual(read.move_pct, (105.2 / 98.0 - 1) * 100, places=2)
         self.assertEqual((read.reclaim, read.rising), (False, False))                 # a red candle with the RSI falling
         self.assertFalse(ra.order_block_is_buy(read, 99.0))
         self.assertAlmostEqual(read.rsi, ra.wilder_rsi(OB_READY, 14))
@@ -3208,25 +3208,25 @@ class OrderBlockReadTests(unittest.TestCase):
 
     def test_a_green_candle_above_the_zone_is_not_the_confirmation(self):
         """A late candle that never trades back in the zone is no entry (it was the SOL 20 Dec loss in the owner's charts)."""
-        late = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 99.9, 98.5, 99.8)])      # green, but its low 98.5 is above the zone
+        late = _ob_chart(tail=[(98.9, 99.0, 97.9, 98.4), (98.4, 99.9, 98.5, 99.8)])      # green, but its low 98.5 is above the zone
         read = ra.order_block_read(ob_settings(), late, 14)
         self.assertEqual((read.ok, read.reclaim, read.rising), (True, False, True))
         self.assertFalse(ra.order_block_is_buy(read, 99.0))
 
     def test_before_the_retest_it_waits_for_the_zone(self):
         read = ra.order_block_read(ob_settings(), _ob_chart(upto=56), 14)
-        self.assertEqual((read.ok, read.reason), (False, "waiting for price to come back to 97-98.3"))
+        self.assertEqual((read.ok, read.reason), (False, "waiting for price to come back to 97.3-98"))
         self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(upto=50), 14).reason,
                          "the strong order block was just made: wait for price to come back")
 
     def test_a_close_under_the_zone_breaks_the_block(self):
-        broken = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 98.5, 96.5, 96.8)])
-        self.assertEqual(ra.order_block_read(ob_settings(), broken, 14).reason, "the zone broke: a candle closed under 97")
-        wick = _ob_chart(tail=[(98.9, 99.0, 98.0, 98.4), (98.4, 99.6, 96.5, 99.4)])      # a wick under the zone that closes back in it
+        broken = _ob_chart(tail=[(98.9, 99.0, 97.9, 98.4), (98.4, 98.5, 96.5, 96.8)])
+        self.assertEqual(ra.order_block_read(ob_settings(), broken, 14).reason, "the zone broke: a candle closed under 97.3")
+        wick = _ob_chart(tail=[(98.9, 99.0, 97.9, 98.4), (98.4, 99.6, 96.5, 99.4)])      # a wick under the zone that closes back in it
         self.assertTrue(ra.order_block_read(ob_settings(), wick, 14).ok)
 
     def test_only_the_first_retest_counts_and_only_for_six_candles(self):
-        stay = [(98.9, 99.0, 98.0, 98.4)] + [(98.4, 99.0, 98.2, 98.8)] * 7               # touch at 57, then 7 more candles
+        stay = [(98.9, 99.0, 97.9, 98.4)] + [(98.4, 99.0, 98.2, 98.8)] * 7               # touch at 57, then 7 more candles
         self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(tail=stay[:7]), 14).touch_ago, 6)   # 6 candles after: listed
         read = ra.order_block_read(ob_settings(), _ob_chart(tail=stay), 14)
         self.assertEqual((read.ok, read.reason), (False, "the strong order block was already retested"))
@@ -3238,8 +3238,8 @@ class OrderBlockReadTests(unittest.TestCase):
         self.assertTrue(ra.order_block_read(ob_settings(), _ob_chart(flat_after=ra.OB_MAX_AGE - 8), 14).ok)
 
     def test_a_weak_move_or_no_gap_is_not_a_strong_block(self):
-        self.assertEqual(ra.order_block_read(ob_settings(ob_min_move_pct=7.1), OB_BUY, 14).reason, "no strong order block")
-        self.assertTrue(ra.order_block_read(ob_settings(ob_min_move_pct=7.0), OB_BUY, 14).ok)
+        self.assertEqual(ra.order_block_read(ob_settings(ob_min_move_pct=7.4), OB_BUY, 14).reason, "no strong order block")
+        self.assertTrue(ra.order_block_read(ob_settings(ob_min_move_pct=7.3), OB_BUY, 14).ok)
         no_gap = _ob_chart(gap=False)
         self.assertEqual(ra.order_block_read(ob_settings(), no_gap, 14).reason, "no strong order block")
         self.assertTrue(ra.order_block_read(ob_settings(ob_need_gap=False), no_gap, 14).ok)
@@ -3250,10 +3250,11 @@ class OrderBlockReadTests(unittest.TestCase):
         self.assertEqual(ra.order_block_read(ob_settings(), _ob_chart(upto=45), 14).reason, "no strong order block")
 
     def test_the_owners_icp_chart(self):
-        """Real ICPUSDT 1h candles, 12 to 24 Dec 2026, the chart the owner checked block by block. Strong blocks that price came back to:
-        19 Dec 17:00 (retested 20 Dec 03:00), 18 Dec 11:00 (retested 21 Dec 09:00, closed under it the next candle) and 22 Dec 17:00
-        (retested 23 Dec 13:00, the green confirmation at 15:00, +2 % after it). The 16 Dec bottom block was never retested and the
-        19 Dec 07:00 block was weak (a 0.98 % move): neither is listed."""
+        """Real ICPUSDT 1h candles, 12 to 24 Dec 2026, the chart the owner checked block by block, with BODY zones (owner, 24 Dec).
+        Strong blocks that price came back to: 19 Dec 17:00 (retested 20 Dec 03:00, closed under it the next candle), 18 Dec 11:00
+        (retested 21 Dec 09:00, broken the next candle) and 22 Dec 17:00 (retested 23 Dec 14:00, the green confirmation at 15:00, +2 %
+        after it). The 16 Dec bottom block, a big red candle, keeps only the top of its body and was never retested; the weak 19 Dec 07:00
+        block (a 0.98 % move) is not listed."""
         import ob_fixture_icp as icp
         first = ra.datetime.strptime(icp.FIRST_CANDLE_UTC, "%Y-%m-%d %H:%M")
         listed, buys, reasons = {}, [], {}
@@ -3266,15 +3267,25 @@ class OrderBlockReadTests(unittest.TestCase):
                 listed[hour] = (read.bottom, read.top)
                 if read.reclaim and read.rising:
                     buys.append(hour)
-        self.assertEqual(sorted(set(listed.values())), [(1.407, 1.417), (1.431, 1.446), (1.514, 1.537)])
-        self.assertEqual([h for h, zone in listed.items() if zone == (1.407, 1.417)],
-                         ["23 13:00", "23 14:00", "23 15:00", "23 16:00", "23 17:00", "23 18:00", "23 19:00"])
-        self.assertEqual([h for h, zone in listed.items() if zone == (1.431, 1.446)], ["21 09:00"])
-        self.assertNotIn("21 10:00", listed)                                           # closed under 1.431: the block is gone
-        self.assertEqual(reasons["21 10:00"], "waiting for price to come back to 1.311-1.352")   # the untouched 16 Dec bottom block
-        self.assertEqual(buys, ["20 05:00", "23 15:00", "23 17:00"])                  # the green confirmation candles in the zone
+        self.assertEqual(sorted(set(listed.values())), [(1.411, 1.412), (1.434, 1.446), (1.527, 1.534)])
+        self.assertEqual([h for h, zone in listed.items() if zone == (1.411, 1.412)],
+                         ["23 14:00", "23 15:00", "23 16:00", "23 17:00", "23 18:00", "23 19:00", "23 20:00"])
+        self.assertEqual([h for h, zone in listed.items() if zone == (1.434, 1.446)], ["21 09:00"])
+        self.assertEqual([h for h, zone in listed.items() if zone == (1.527, 1.534)], ["20 03:00"])
+        self.assertEqual(buys, ["23 15:00"])                                           # the green confirmation candle in the zone
+        self.assertEqual(reasons["21 10:00"], "waiting for price to come back to 1.34115-1.352")   # the big 16 Dec candle: its top only
         self.assertEqual(reasons["24 15:00"], "the strong order block was already retested")   # 23 Dec 21:00 is weak (1.96 %, no gap)
-        self.assertNotIn((1.525, 1.534), listed.values())
+
+    def test_the_zone_is_the_body_and_a_very_big_body_keeps_only_its_top(self):
+        c = _ob_chart()
+        self.assertEqual(ra.ob_body_zone(c.opens, list(c), 46), (98.0, 97.3))          # body 0.7, under 2x the average (0.54)
+        opens, closes = list(c.opens), list(c)
+        opens[46], closes[46] = 99.5, 97.3                                              # a 2.2 body: over 2x the average
+        average = sum(abs(opens[k] - closes[k]) for k in range(26, 46)) / 20
+        top, bottom = ra.ob_body_zone(opens, closes, 46)
+        self.assertEqual(top, 99.5)
+        self.assertAlmostEqual(bottom, 99.5 - average)                                  # one average body down from the open
+        self.assertEqual(ra.ob_body_zone([1.0, 3.0], [0.5, 1.0], 1), (3.0, 1.0))        # under 5 candles before it: the whole body
 
     def test_status_reads_the_1h_candles(self):
         seen = []
@@ -3347,13 +3358,13 @@ class OrderBlockRunTests(unittest.TestCase):
         title, body = n.sent[0]
         self.assertEqual(title, "✅ Order Block · 1 BUY")
         self.assertIn("✅ BUY  BTCUSDT   \U0001F4B5 $99.40", body)
-        self.assertIn("Zone $97.00 - $98.30", body)
-        self.assertIn("Stop under $97.00", body)
+        self.assertIn("Zone $97.30 - $98.00", body)
+        self.assertIn("Stop under $97.30", body)
         self.assertIn("│ 30m 100.0", body)
-        self.assertIn("Touched 1h ago │ move +7.0%", body)
+        self.assertIn("Touched 1h ago │ move +7.3%", body)
         self.assertIn("1h block, move 2%+ + gap", body)
         entry = state[ra.order_block_state_key(w, s)]
-        self.assertEqual((entry["inside"], entry["alerts"], entry["status"], entry["zone"]), (True, 1, "buy", "97-98.3"))
+        self.assertEqual((entry["inside"], entry["alerts"], entry["status"], entry["zone"]), (True, 1, "buy", "97.3-98"))
 
     def test_a_low_30m_rsi_or_a_red_touch_candle_is_ready(self):
         w = watch(low=0, high=10)

@@ -291,7 +291,8 @@ def order_block_strategy(rows: Sequence[Dict[str, Any]], settings: ra.Settings) 
     return {
         "id": ra.ORDER_BLOCK, "name": "Order Block",
         "rules": [f"A {ra.OB_INTERVAL} candle closed above the last swing high (a break of structure)",
-                  "The block is the last red candle before that move; its zone runs from that candle's high down to the move's low",
+                  f"The block is the last red candle before that move; its zone is that candle's body (only the top part, one average body, "
+                  f"when the body is more than {ra.OB_BIG_BODY:g}x the average of the {ra.OB_AVG_BODY} candles before it)",
                   f"Strong block: the break closed at least {settings.ob_min_move_pct:g}% above the zone{gap}",
                   f"Price is back in the zone for the first time (listed for {ra.OB_CONFIRM_MAX} candles after that touch) and no candle "
                   "has closed under it",

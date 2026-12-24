@@ -51,8 +51,9 @@ new entry with its own push count (same as V1). No trend filter (the owner did n
 
 Optional **Order Block** strategy (`alerts.order_block` sub-switch under the same master `alerts.strategies`; built 2026-12-24 after the owner checked
 the blocks on ICP / SOL / XRP charts): a strong bullish 1h order block = a candle CLOSES above the last swing high not yet broken (break of structure; swing
-high = above the `OB_SWING` (5) candles on each side, known 5 candles later), the block is the last red candle at or before the move's lowest low, zone = its
-high down to that low; strong = the break closes at least `order_block.min_move_pct` (2) % above the zone AND (`order_block.need_gap`, true) a gap
+high = above the `OB_SWING` (5) candles on each side, known 5 candles later), the block is the last red candle at or before the move's lowest low, zone = its BODY
+(`ob_body_zone()`: open down to close, never the wicks; a body over `OB_BIG_BODY` 2x the average body of the `OB_AVG_BODY` 20 candles before it keeps
+only the top, one average body down from the open: owner's screenshots and choice, 2026-12-24); strong = the break closes at least `order_block.min_move_pct` (2) % above the zone AND (`order_block.need_gap`, true) a gap
 (a candle whose low is above the high two candles before it). Weak blocks are ignored (owner: "only the proper order block"). **READY** = price back in the
 zone for the FIRST time (a low at or under the top, within `OB_MAX_AGE` = 100 candles of the break), listed for `OB_CONFIRM_MAX` = 6 candles after that touch,
 and no candle since closed under the zone. **BUY** = READY + this candle is the confirmation (`reclaim`: low in the zone, green, close at or above the bottom; a green

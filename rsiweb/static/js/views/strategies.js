@@ -106,7 +106,7 @@ function obCard(coin, strategy, copySymbol, copyLink, meta) {
         staleBadge(coin.updatedAt, meta)),
       chartLinks(coin.symbol, 'spot', copyLink)),
     h('div', { class: 's-cells' },
-      cell('Zone', h('b', { class: 'num', title: "The block candle's high down to the move's lowest low" }, `${price(coin.bottom)} – ${price(coin.top)}`)),
+      cell('Zone', h('b', { class: 'num', title: "The block candle's body (only its top part when the body is very big)" }, `${price(coin.bottom)} – ${price(coin.top)}`)),
       cell('Stop', h('b', { class: 'num', title: 'A low under the zone breaks the block' }, `under ${price(coin.bottom)}`)),
       cell('Price vs zone top', h('b', { class: 'num' }, pct(fromTop))),
       cell('Touched', h('b', null, coin.touchAgo ? `${coin.touchAgo} candle${coin.touchAgo === 1 ? '' : 's'} ago` : 'This candle')),

@@ -1292,6 +1292,8 @@ OB_SWING = 5           # a swing high is higher than the 5 candles before it and
 OB_MAX_AGE = 100       # a block that price has not come back to within this many candles after its break expires
 OB_CONFIRM_MAX = 6     # a retested block stays listed for this many candles after the first touch, then it is used up
 OB_LOOKBACK = 300      # only the latest candles are scanned (a block older than OB_MAX_AGE can never be listed anyway)
+OB_AVG_BODY = 20       # a block candle's body is compared with the average body of the 20 candles before it ...
+OB_BIG_BODY = 2.0      # ... and more than 2x that is "too big": the zone keeps only its top part, one average body down from the open
 
 
 @dataclass(frozen=True)
@@ -1300,8 +1302,8 @@ class OrderBlockRead:
     ok: bool                            # a fresh strong block is being retested right now (READY)
     reason: Optional[str]               # why not, when not ok
     rsi: Optional[float] = None         # the 1h RSI of the latest candle
-    top: Optional[float] = None         # the zone: the block candle's high ...
-    bottom: Optional[float] = None      # ... down to the lowest low of the move (also the stop: a low under it)
+    top: Optional[float] = None         # the zone: the block candle's open (the top of its body) ...
+    bottom: Optional[float] = None      # ... down to its close, or one average body when the body is too big (the stop: a low under it)
     block_ago: Optional[int] = None     # the block candle was this many candles before the latest one
     touch_ago: Optional[int] = None     # price first came back into the zone this many candles ago (0 = this candle)
     move_pct: Optional[float] = None    # the break-of-structure close, % above the zone top
@@ -1314,12 +1316,25 @@ def _ob_swing_high(highs: Sequence[float], s: int) -> bool:
             and all(highs[s] > highs[k] for k in range(s - OB_SWING, s + OB_SWING + 1) if k != s))
 
 
+def ob_body_zone(opens: Sequence[float], closes: Sequence[float], j: int) -> Tuple[float, float]:
+    """(top, bottom) of the order block zone of red candle j: its BODY, open down to close, never the wicks (owner, 2026-12-24, with
+    TradingView screenshots). A body more than OB_BIG_BODY times the average body of the OB_AVG_BODY candles before it is too big: the
+    zone is then only its top part, from the open down by one average body (fewer than 5 candles before it: the whole body)."""
+    top, bottom = opens[j], closes[j]
+    bodies = [abs(opens[k] - closes[k]) for k in range(max(0, j - OB_AVG_BODY), j)]
+    if len(bodies) >= 5:
+        average = sum(bodies) / len(bodies)
+        if average > 0 and top - bottom > OB_BIG_BODY * average:
+            bottom = top - average
+    return top, bottom
+
+
 def _strong_blocks(settings: Settings, opens: Sequence[float], highs: Sequence[float], lows: Sequence[float],
                    closes: Sequence[float], start: int) -> List[Tuple[int, int, float, float, float]]:
     """Every strong bullish order block from candle `start` on, as (block index, break index, zone top, zone bottom, move %).
     A break of structure (BOS) is a candle that CLOSES above the latest swing high that is not broken yet and was already known
     (its 5 right-hand candles are all before the break). The block is the last red candle at or before the lowest low between that
-    swing high and the break; the zone is that candle's high down to the move's lowest low. Strong = the break closes at least
+    swing high and the break; the zone is its body (see ob_body_zone). Strong = the break closes at least
     ob_min_move_pct % above the zone top AND (when ob_need_gap) the move left a gap: a candle whose low is above the high two
     candles before it. One block per candle: the first break that points at it makes it."""
     blocks: List[Tuple[int, int, float, float, float]] = []
@@ -1338,7 +1353,7 @@ def _strong_blocks(settings: Settings, opens: Sequence[float], highs: Sequence[f
         if j is None or j in seen:
             continue
         seen.add(j)
-        top, bottom = highs[j], min(lows[j:lo + 1])
+        top, bottom = ob_body_zone(opens, closes, j)
         move = (closes[i] / top - 1) * 100 if top else 0.0
         gap = any(lows[k + 1] > highs[k - 1] for k in range(lo + 1, i))
         if move >= settings.ob_min_move_pct and (gap or not settings.ob_need_gap):

@@ -107,8 +107,9 @@
 
   // ─── Order Block (strategy) ─────────────────────────────────────────────
   // A bullish order block on 1h: a candle CLOSES above the last swing high (a break of structure; a swing high is higher
-  // than the 5 candles on each side). The block is the last red candle before that move; its zone runs from that candle's
-  // high down to the move's lowest low. Only STRONG blocks count: the break closes at least min_move_pct % above the zone
+  // than the 5 candles on each side). The block is the last red candle before that move; its zone is that candle's BODY
+  // (open down to close, no wicks), and only the top part (one average body down from the open) when the body is more than
+  // 2x the average body of the 20 candles before it. Only STRONG blocks count: the break closes at least min_move_pct % above the zone
   // and (need_gap) the move left a gap (a candle whose low is above the high two candles before it).
   // READY when price comes back into the zone for the FIRST time (listed for 6 candles after that touch) and no candle has
   // closed under the zone. BUY when, on top of that, this candle is green, trades in the zone and closes at or above its

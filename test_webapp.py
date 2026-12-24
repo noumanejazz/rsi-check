@@ -2377,8 +2377,8 @@ def icp_1h(upto):
     return ra.Closes(icp.CLOSES[:i + 1], icp.LOWS[:i + 1], False, icp.OPENS[:i + 1], icp.HIGHS[:i + 1])
 
 
-OB_BUY_1H = icp_1h("23 15:00")      # the green confirmation candle back in the 1.407 - 1.417 zone, the RSI rising
-OB_READY_1H = icp_1h("23 13:00")    # the first touch of that zone
+OB_BUY_1H = icp_1h("23 15:00")      # the green confirmation candle back in the 1.411 - 1.412 zone (a body), the RSI rising
+OB_READY_1H = icp_1h("23 14:00")    # the first touch of that zone
 
 
 class OrderBlockRowAndPayloadTests(TempCase):
@@ -2394,7 +2394,7 @@ class OrderBlockRowAndPayloadTests(TempCase):
         row = self.row(OB_BUY_1H)
         ob = row["strategies"]["order_block"]
         self.assertFalse(self.settings().order_block_push)
-        self.assertEqual((ob["ok"], ob["reason"], ob["bottom"], ob["top"], ob["touchAgo"]), (True, None, 1.407, 1.417, 2))
+        self.assertEqual((ob["ok"], ob["reason"], ob["bottom"], ob["top"], ob["touchAgo"]), (True, None, 1.411, 1.412, 1))
         self.assertEqual((ob["reclaim"], ob["rising"], ob["buy"]), (True, True, True))   # 30m RSI 58.7 is above the 1h RSI
         self.assertAlmostEqual(ob["rsi1h"], ra.wilder_rsi(OB_BUY_1H, 14))
         self.assertGreater(ob["movePct"], 2)
@@ -2404,7 +2404,7 @@ class OrderBlockRowAndPayloadTests(TempCase):
 
     def test_a_coin_without_a_signal_says_why(self):
         ob = self.row(icp_1h("23 00:00"))["strategies"]["order_block"]
-        self.assertEqual((ob["ok"], ob["buy"], ob["reason"]), (False, False, "waiting for price to come back to 1.407-1.417"))
+        self.assertEqual((ob["ok"], ob["buy"], ob["reason"]), (False, False, "waiting for price to come back to 1.411-1.412"))
 
     def test_the_page_lists_order_block_buy_first_with_its_rules_and_the_pushes_sent(self):
         settings = self.settings(strategies=True, order_block=True)
@@ -2424,7 +2424,7 @@ class OrderBlockRowAndPayloadTests(TempCase):
         self.assertEqual([(c["symbol"], c["status"], c["pushes"]) for c in ob["coins"]],
                          [("ETHUSDT", "buy", 2), ("BTCUSDT", "ready", 0)])                 # the BUY coin first
         coin = ob["coins"][0]
-        self.assertEqual((coin["bottom"], coin["top"], coin["touchAgo"], coin["reclaim"]), (1.407, 1.417, 2, True))
+        self.assertEqual((coin["bottom"], coin["top"], coin["touchAgo"], coin["reclaim"]), (1.411, 1.412, 1, True))
         self.assertEqual(ob["push"], {"strategies": True, "strategy": True, "on": True})
         self.assertEqual(ob["limit"], 3)
         self.assertEqual(payload["rows"][0]["alerts"]["orderBlock"] + payload["rows"][1]["alerts"]["orderBlock"], 2)

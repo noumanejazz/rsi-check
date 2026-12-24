@@ -257,7 +257,9 @@ bottom, so price can still fall. It judges the live candle, or the last closed o
 A **bullish order block** on the 1h chart, the boxes you checked on the ICP and SOL charts:
 
 1. a 1h candle **closes above the last swing high** (a *break of structure*; a swing high is higher than the 5 candles on each side);
-2. the **block** is the last red candle before that move; its **zone** runs from that candle's high down to the move's lowest low;
+2. the **block** is the last red candle before that move; its **zone** is that candle's **body** (open down to close, no wicks). When the
+   body is very big (more than 2× the average body of the 20 candles before it) the zone is only its **top part**, one average body
+   down from the open;
 3. only **strong** blocks count: the break closed at least **2 %** above the zone (`order_block.min_move_pct`) **and** the move left
    a **gap** (`order_block.need_gap`).
 

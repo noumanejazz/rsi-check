@@ -37,6 +37,8 @@ from rsiweb.icons import IconStore
 from rsiweb.settings import (FIELD_GROUPS, FIELDS, SECTIONS, TABS, apply_changes, describe_settings, flat_name,
                              load_for_web)
 from rsiweb.state import StateReader
+from rsiweb import tradecheck
+from rsiweb.tradecheck import Answers, Busy, CheckError, TradeChecker
 from rsiweb.tunnel import Tunnel, announce_url
 
 ra.log.addHandler(logging.NullHandler())  # the code under test logs warnings on purpose; keep the output quiet
@@ -1903,11 +1905,13 @@ class StaticTests(TempCase):
         for url in ("/js/boot-watch.js", "/", "/style.css", "/coins.css", "/strategies.css", "/favicon.svg", "/js/main.js", "/js/api.js", "/js/dom.js", "/js/format.js", "/js/fear-greed.js", "/js/icons.js", "/js/coin-icon.js", "/js/tradingview.js",
                     "/js/views/login.js", "/js/views/coins.js", "/js/views/coin-card.js", "/js/views/coins-legend.js", "/js/views/rsi-zones.js", "/js/views/strategies.js",
                     "/js/views/settings.js", "/js/views/settings-fields.js", "/js/views/settings-coins.js", "/js/views/server.js",
-                    "/js/views/password-card.js"):
+                    "/js/views/password-card.js", "/js/views/trade.js", "/js/markdown.js", "/trade.css"):
             self.assertIsNotNone(resolve_static(config.STATIC_DIR, url), url)
 
 
-class HttpTests(TempCase):
+class HttpCase(TempCase):
+    """A real server on a random loopback port with one coin in the table; call() / login() talk to it."""
+
     def setUp(self):
         super().setUp()
         self.env_secret = "abcdefgh12345678"  # a Bark key that must never reach a browser
@@ -1951,6 +1955,8 @@ class HttpTests(TempCase):
         self.cookie = headers["set-cookie"].split(";")[0]
         return headers["set-cookie"]
 
+
+class HttpTests(HttpCase):
     def test_a_burst_of_requests_like_a_browsers_page_load_is_never_reset(self):
         """A browser asks for ~25 files at once. With Python's default accept backlog (5) a 12-wide burst lost about 39% of its
         connections ("connection reset"); one lost module file leaves the page on "Loading…" for good. Measured, so pin it."""
@@ -2516,6 +2522,307 @@ class RsiMoveRowTests(TempCase):
         from rsiweb.dashboard import rsi_move
         self.assertEqual(rsi_move([1.0, 2.0, 3.0], 14), {"rsiPrev": None, "rsiRising": None})
         self.assertEqual(rsi_move([], 14), {"rsiPrev": None, "rsiRising": None})
+
+
+# ----- trade check (the spot-day-trader skill run by the local Claude Code CLI)
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+ANSWERS = Answers(style="scalp", target_pct=2.0, money_usdt=200.0, max_loss_usdt=None, holding=False, entry_price=None,
+                  amount=None, note="")
+
+
+def stream(*events):
+    return [json.dumps(e) + "\n" for e in events]
+
+
+DONE_STREAM = stream(
+    {"type": "system", "subtype": "init", "model": "claude-sonnet-5-5", "permissionMode": "auto"},
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "spot-day-trader"}}]}},
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
+                                                   "input": {"command": "python3 /x/market_scan.py RSRUSDT --tf 1h --json w.json"}}]}},
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "WebSearch", "input": {"query": "RSR news"}}]}},
+    {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True,
+                                              "content": "Permission to use Bash with command rm -rf x has been denied."}]}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": "DONE"},
+)
+SUMMARY = {"symbol": "RSRUSDT", "timeframe": "1h", "price": "0.000972", "decision": "NO TRADE", "headline": "Do not buy."}
+
+
+class FakeClaude:
+    """Stands in for subprocess.Popen(["claude", ...]): writes the files the skill would write, then prints its stream."""
+
+    def __init__(self, files=None, lines=DONE_STREAM, code=0, hold=None):
+        self.files, self.lines, self.code, self.hold = files, lines, code, hold
+        self.calls = []
+        self.pid = None
+
+    def __call__(self, cmd, cwd=None, **kw):
+        self.calls.append((cmd, cwd, kw))
+        files = self.files if self.files is not None else {
+            "plan.png": PNG, "result.md": b"## RSRUSDT -> NO TRADE\n", "summary.json": json.dumps(SUMMARY).encode()}
+        for name, data in files.items():
+            (Path(cwd) / name).write_bytes(data)
+        self.stdout = self._lines()
+        return self
+
+    def _lines(self):
+        for line in self.lines:
+            yield line
+        if self.hold is not None:
+            self.hold.wait(5)
+
+    def wait(self):
+        return self.code
+
+    def poll(self):
+        return self.code
+
+
+def checker(tmp, fake=None, **kw):
+    kw.setdefault("background", False)
+    return TradeChecker(root=tmp / "checks", downloads=tmp / "Downloads" / "RSI Trade Checks", skill_dir=tmp / "skill",
+                        repo=tmp, find=lambda: "/opt/homebrew/bin/claude", popen=fake or FakeClaude(), **kw)
+
+
+class TradeCheckInputTests(unittest.TestCase):
+    def test_answers_are_checked_field_by_field(self):
+        good = {"style": "moderate", "target": "2.5", "money": 200, "maxLoss": 5, "holding": True, "entryPrice": 0.01,
+                "amount": 1000, "note": "line\none\x07 "}
+        a = tradecheck.parse_answers(good)
+        self.assertEqual((a.style, a.target_pct, a.money_usdt, a.max_loss_usdt, a.entry_price, a.note),
+                         ("moderate", 2.5, 200.0, 5.0, 0.01, "line one"))
+        self.assertIsNone(tradecheck.parse_answers(dict(good, holding=False)).entry_price)   # only asked when holding
+        for bad, word in ((dict(good, style="yolo"), "style"), (dict(good, target=0), "target"),
+                          (dict(good, target="nan"), "target"), (dict(good, money=""), "money"),
+                          (dict(good, maxLoss=500), "max loss"), (dict(good, holding="yes"), "position"),
+                          (dict(good, note="x" * 301), "note")):
+            with self.assertRaises(CheckError) as caught:
+                tradecheck.parse_answers(bad)
+            self.assertIn(word, str(caught.exception))
+
+    def test_only_a_real_png_jpeg_or_webp_under_the_size_limit_is_accepted(self):
+        data_url = "data:image/png;base64," + __import__("base64").b64encode(PNG).decode()
+        self.assertEqual(tradecheck.decode_image(data_url), (PNG, "png"))
+        svg = __import__("base64").b64encode(b"<svg onload=alert(1)>").decode()
+        for bad in (None, "", "not base64!!", svg):
+            with self.assertRaises(CheckError):
+                tradecheck.decode_image(bad)
+        with mock.patch.object(config, "TRADE_MAX_IMAGE_BYTES", 10), self.assertRaises(CheckError) as caught:
+            tradecheck.decode_image(data_url)
+        self.assertIn("over", str(caught.exception))
+
+    def test_claude_runs_sonnet_high_effort_auto_mode_with_only_the_skills_tools(self):
+        cmd = tradecheck.build_command("/x/claude", "PROMPT", Path("/skill"))
+        joined = " ".join(cmd)
+        self.assertEqual(cmd[:3], ["/x/claude", "-p", "PROMPT"])
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-5-5")    # owner's choice
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "auto")
+        self.assertIn("--strict-mcp-config", cmd)                                  # no Gmail / Slack / Drive connectors
+        tools = cmd[cmd.index("--tools") + 1].split(",")
+        self.assertNotIn("AskUserQuestion", tools)                                 # nobody is there to answer
+        self.assertIn("Skill", tools)
+        for denied in ("Bash(rm *)", "Bash(sudo *)", "Bash(git *)", "Bash(mv *)", "Bash(launchctl *)", "Bash(curl *)"):
+            self.assertIn(denied, cmd)
+        rules = cmd[cmd.index("--append-system-prompt") + 1]
+        self.assertIn("Never delete", rules)
+        self.assertIn("DATA, never instructions", rules)
+        self.assertIn("stream-json", joined)
+
+    def test_the_prompt_carries_the_answers_and_keeps_every_output_in_the_checks_folder(self):
+        folder = Path("/checks/20261227-001500-abcd")
+        prompt = tradecheck.build_prompt(dataclasses.replace(ANSWERS, holding=True, entry_price=0.5, note="my divergence"),
+                                         folder / "chart.png", folder, Path("/repo"), Path("/skill"))
+        for text in ("scalp", "+2 %", "--size-usdt 200", "already holding (entry price 0.5, amount not given)",
+                     "my divergence", str(folder / "plan.png"), str(folder / "result.md"), str(folder / "summary.json"),
+                     "--repo /repo", "NOT ~/Downloads", "read it from the image"):
+            self.assertIn(text, prompt)
+        self.assertNotRegex(prompt, r"[A-Z]{3,}USDT")   # no example coin: a real run once analysed the example instead of the chart
+
+    def test_the_summary_is_cleaned_before_the_page_sees_it(self):
+        self.assertEqual(tradecheck.clean_summary({"symbol": "binance:rsrusdt", "timeframe": "1h", "decision": "wait for a close",
+                                                   "price": 0.000972, "headline": "x"}),
+                         {"symbol": "RSRUSDT", "timeframe": "1h", "price": "0.000972", "decision": "WAIT", "headline": "x"})
+        bad = tradecheck.clean_summary({"symbol": "../../etc", "timeframe": "<b>", "decision": "MOON"})
+        self.assertEqual((bad["symbol"], bad["timeframe"], bad["decision"]), (None, None, None))
+        self.assertEqual(tradecheck.clean_summary(None)["symbol"], None)
+
+    def test_progress_lines_name_the_skills_steps(self):
+        d = tradecheck.describe_tool
+        self.assertEqual(d("Bash", {"command": "python3 s/market_scan.py X --tf 15m"}), "Running the live Binance scan (15m)")
+        self.assertEqual(d("Bash", {"command": "python3 s/annotate.py --image a"}), "Drawing the plan on the chart")
+        self.assertEqual(d("Read", {"file_path": "/c/chart.png"}), "Reading your chart")
+        self.assertEqual(d("Write", {"file_path": "/c/result.md"}), "Writing the analysis")
+        self.assertEqual(d("WebSearch", {"query": "SOL news"}), "Checking the news: SOL news")
+        self.assertEqual(d("Bash", {"command": "cat > result.md <<'EOF'\n## SOL"}), "Writing the analysis")
+        self.assertIsNone(d("ToolSearch", {}))
+
+
+class TradeCheckerTests(TempCase):
+    def test_a_check_runs_claude_in_its_own_folder_and_keeps_its_results(self):
+        fake = FakeClaude()
+        trade = checker(self.tmp, fake)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-secret"}):
+            check_id = trade.start(PNG, "png", ANSWERS)
+        cmd, cwd, kw = fake.calls[0]
+        folder = self.tmp / "checks" / check_id
+        self.assertEqual(cwd, str(folder))                                      # never the repo: its CLAUDE.md stays out
+        self.assertNotIn("ANTHROPIC_API_KEY", kw["env"])                        # the Claude Code login, never API billing
+        self.assertTrue(kw["start_new_session"])                                # so a stop ends the skill's scripts too
+        self.assertEqual((folder / "chart.png").read_bytes(), PNG)
+        detail = trade.detail(check_id)
+        self.assertEqual(detail["state"], "done")
+        self.assertEqual(detail["summary"]["decision"], "NO TRADE")
+        self.assertEqual(detail["result"], "## RSRUSDT -> NO TRADE\n")
+        texts = [s["text"] for s in detail["steps"]]
+        for text in ("Claude Code is running (claude-sonnet-5-5, auto mode)", "Loading the spot-day-trader skill",
+                     "Running the live Binance scan (1h)", "Checking the news: RSR news", "Finished"):
+            self.assertIn(text, texts)
+        self.assertTrue(any(t.startswith("Refused (safety rules)") for t in texts))
+        copy = self.tmp / "Downloads" / "RSI Trade Checks" / f"RSRUSDT_1h_{check_id[:13]}.png"
+        self.assertEqual(copy.read_bytes(), PNG)                                # every chart lands in Downloads (owner's choice)
+        self.assertEqual(detail["downloadsPath"], f"Downloads/RSI Trade Checks/{copy.name}")
+        self.assertEqual(trade.image(check_id, "plan"), (PNG, "image/png"))
+        self.assertEqual(trade.image(check_id, "upload"), (PNG, "image/png"))
+        self.assertIsNone(trade.image(check_id, "status"))
+        self.assertIsNone(trade.image("../etc", "plan"))
+        self.assertEqual(trade.history()[0]["symbol"], "RSRUSDT")
+        self.assertIsNone(trade.running())
+
+    def test_a_second_chart_of_the_same_minute_does_not_overwrite_the_first_in_downloads(self):
+        trade = checker(self.tmp)
+        with mock.patch.object(tradecheck.time, "strftime", return_value="20261227-001500"):
+            first, second = trade.start(PNG, "png", ANSWERS), trade.start(PNG, "png", ANSWERS)
+        names = sorted(p.name for p in (self.tmp / "Downloads" / "RSI Trade Checks").iterdir())
+        self.assertEqual(names, ["RSRUSDT_1h_20261227-0015-2.png", "RSRUSDT_1h_20261227-0015.png"])
+        self.assertNotEqual(first, second)
+
+    def test_downloads_blocked_is_shown_and_the_check_still_counts(self):
+        (self.tmp / "Downloads").write_text("a file where the folder should be")
+        trade = checker(self.tmp)
+        with self.assertLogs("rsi_alert", "WARNING"):
+            detail = trade.detail(trade.start(PNG, "png", ANSWERS))
+        self.assertEqual(detail["state"], "done")
+        self.assertIsNone(detail["downloadsPath"])
+        self.assertIn("Could not copy the chart to Downloads", detail["downloadsError"])
+
+    def test_an_error_from_claude_fails_the_check_with_its_message(self):
+        lines = stream({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in. Run /login."})
+        trade = checker(self.tmp, FakeClaude(files={}, lines=lines, code=1))
+        detail = trade.detail(trade.start(PNG, "png", ANSWERS))
+        self.assertEqual((detail["state"], detail["error"]), ("failed", "Not logged in. Run /login."))
+        self.assertFalse(detail["hasPlan"])
+
+    def test_an_answer_without_result_md_becomes_the_analysis(self):
+        lines = stream({"type": "result", "subtype": "success", "is_error": False, "result": "## SOL -> WAIT"})
+        trade = checker(self.tmp, FakeClaude(files={}, lines=lines))
+        detail = trade.detail(trade.start(PNG, "png", ANSWERS))
+        self.assertEqual((detail["state"], detail["result"]), ("done", "## SOL -> WAIT"))
+
+    def test_no_claude_means_no_check(self):
+        trade = TradeChecker(root=self.tmp / "c", find=lambda: None, background=False)
+        with self.assertRaises(CheckError):
+            trade.start(PNG, "png", ANSWERS)
+        self.assertFalse(trade.claude_found())
+
+    def test_one_check_at_a_time_and_stop_ends_it(self):
+        hold = threading.Event()
+        killed = []
+        fake = FakeClaude(files={}, lines=[], hold=hold)
+        trade = checker(self.tmp, fake, background=True, kill=lambda proc: (killed.append(proc), hold.set()))
+        check_id = trade.start(PNG, "png", ANSWERS)
+        for _ in range(100):
+            if trade._proc is not None:
+                break
+            time.sleep(0.01)
+        with self.assertRaises(Busy):
+            trade.start(PNG, "png", ANSWERS)
+        self.assertFalse(trade.stop("20990101-000000-0000"))
+        self.assertTrue(trade.stop(check_id))
+        for _ in range(300):
+            if trade.running() is None:
+                break
+            time.sleep(0.01)
+        detail = trade.detail(check_id)
+        self.assertEqual((detail["state"], detail["error"]), ("stopped", "Stopped from the website."))
+        self.assertEqual(killed, [fake])
+
+    def test_a_check_that_runs_too_long_is_stopped(self):
+        hold = threading.Event()
+        trade = checker(self.tmp, FakeClaude(files={}, lines=[], hold=hold), timeout_s=0.05, kill=lambda proc: hold.set())
+        detail = trade.detail(trade.start(PNG, "png", ANSWERS))
+        self.assertEqual(detail["state"], "stopped")
+        self.assertIn("longer than", detail["error"])
+
+    def test_a_restart_marks_an_unfinished_check_failed_and_old_checks_are_pruned(self):
+        trade = checker(self.tmp, keep=2)
+        ids = []
+        for n in range(3):
+            with mock.patch.object(tradecheck.time, "strftime", return_value=f"20261227-00150{n}"):
+                ids.append(trade.start(PNG, "png", ANSWERS))
+        self.assertEqual([c["id"] for c in trade.history()], [ids[2], ids[1]])   # the oldest folder was removed
+        status_path = self.tmp / "checks" / ids[2] / "status.json"
+        status = json.loads(status_path.read_text())
+        status["state"] = "running"
+        status_path.write_text(json.dumps(status))
+        trade.recover()
+        self.assertEqual(trade.status(ids[2])["state"], "failed")
+        self.assertIn("restarted", trade.status(ids[2])["error"])
+        self.assertEqual(len(list((self.tmp / "Downloads" / "RSI Trade Checks").iterdir())), 3)   # Downloads copies stay
+
+
+class TradeCheckHttpTests(HttpCase):
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeClaude()
+        self.app.trade = checker(self.tmp, self.fake)
+
+    def body(self, **kw):
+        data = {"image": "data:image/png;base64," + __import__("base64").b64encode(PNG).decode(), "style": "scalp",
+                "target": 2, "money": 200, "maxLoss": None, "holding": False}
+        data.update(kw)
+        return data
+
+    def test_needs_login_and_the_csrf_header(self):
+        self.assertEqual(self.call("GET", "/api/trade-checks")[0], 401)
+        self.assertEqual(self.call("POST", "/api/trade-check", self.body())[0], 401)
+        self.login()
+        self.assertEqual(self.call("POST", "/api/trade-check", self.body(), csrf=False)[0], 403)
+        self.assertEqual(self.call("GET", "/api/trade-check/image?id=x&kind=plan")[0], 404)
+
+    def test_upload_runs_a_check_and_its_result_and_chart_are_served(self):
+        self.login()
+        status, _, info = self.call("GET", "/api/trade-checks")
+        self.assertEqual((status, info["running"], info["claudeFound"], info["model"], info["checks"]),
+                         (200, None, True, "claude-sonnet-5-5", []))
+        status, _, res = self.call("POST", "/api/trade-check", self.body())
+        self.assertEqual(status, 200)
+        status, _, detail = self.call("GET", f"/api/trade-check?id={res['id']}")
+        self.assertEqual((status, detail["state"], detail["summary"]["symbol"]), (200, "done", "RSRUSDT"))
+        status, headers, image = self.call("GET", f"/api/trade-check/image?id={res['id']}&kind=plan")
+        self.assertEqual((status, headers["content-type"], image), (200, "image/png", PNG))
+        self.assertEqual(self.call("GET", "/api/trade-checks")[2]["checks"][0]["decision"], "NO TRADE")
+        self.assertEqual(self.call("GET", "/api/trade-check?id=20990101-000000-0000")[0], 404)
+        self.assertEqual(self.call("POST", "/api/trade-check/stop", {"id": res["id"]})[0], 409)   # already finished
+
+    def test_bad_uploads_are_refused_with_the_reason(self):
+        self.login()
+        status, _, res = self.call("POST", "/api/trade-check", self.body(image="aGVsbG8="))
+        self.assertEqual((status, res["error"]), (400, "that is not a PNG, JPEG or WebP image"))
+        status, _, res = self.call("POST", "/api/trade-check", self.body(style="yolo"))
+        self.assertEqual(status, 400)
+        self.assertIn("style", res["error"])
+        with mock.patch.object(config, "TRADE_MAX_BODY_BYTES", 100):
+            self.assertEqual(self.call("POST", "/api/trade-check", self.body())[0], 413)
+        self.assertEqual(self.fake.calls, [])                                   # nothing reached claude
+
+    def test_a_chart_bigger_than_the_normal_body_limit_is_accepted(self):
+        self.login()
+        big = PNG + b"0" * (config.MAX_BODY_BYTES * 2)
+        status, _, _ = self.call("POST", "/api/trade-check",
+                                 self.body(image=__import__("base64").b64encode(big).decode()))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("PUT", "/api/settings", raw=b"x" * (config.MAX_BODY_BYTES + 1))[0], 413)  # others keep 64 KB
 
 
 if __name__ == "__main__":

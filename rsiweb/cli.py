@@ -22,6 +22,7 @@ from .icons import IconStore
 from .server import make_server
 from .settings import load_for_web
 from .state import StateReader
+from .tradecheck import TradeChecker
 from .tunnel import Tunnel, announce_url, push_url
 
 log = ra.log
@@ -125,8 +126,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_once_and_report(store, stop, wake, dry=args.dry)
     load_cache(store)
     icon_store = IconStore(config.ICON_DIR, lambda: [row["symbol"] for row in store.view()["rows"]])
+    trade = TradeChecker()
+    trade.recover()   # a check cut short by a restart is marked failed
     app = App(auth=Auth(password_hash, sessions_path=config.SESSIONS_PATH), store=store, state=state, wake=wake,
-              icons=icon_store)
+              icons=icon_store, trade=trade)
     try:
         server = make_server(app, build_router(), settings.web_port)
     except OSError as exc:

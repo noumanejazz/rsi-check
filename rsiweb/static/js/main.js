@@ -7,10 +7,11 @@ import { coinsView } from './views/coins.js';
 import { strategiesView } from './views/strategies.js';
 import { settingsView } from './views/settings.js';
 import { serverView } from './views/server.js';
+import { tradeView } from './views/trade.js';
 
 // To add a page: write js/views/<name>.js exporting { id, label, mount(root, ctx) } and list it here.
 // mount() returns { update?(dashboard), destroy?() }; update() is called with every dashboard poll.
-const VIEWS = [coinsView, strategiesView, settingsView, serverView];
+const VIEWS = [coinsView, strategiesView, tradeView, settingsView, serverView];
 const POLL_MS = 15000;
 
 const root = document.getElementById('app');
@@ -20,7 +21,7 @@ let latest = null;      // last dashboard payload
 let timer = null;
 let lastError = '';
 
-const viewId = () => (VIEWS.find((v) => `#${v.id}` === location.hash.split('/')[0]) || VIEWS[0]).id;   // "#strategies/smc": the page reads the rest
+const viewId = () => (VIEWS.find((v) => `#${v.id}` === location.hash.split('/')[0]) || VIEWS[0]).id;   // "#strategies/smc", "#trade/<id>": the page reads the rest
 
 function toast(text) {
   shell.toast.textContent = text;

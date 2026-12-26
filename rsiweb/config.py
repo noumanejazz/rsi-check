@@ -85,3 +85,15 @@ TUNNEL_BACKOFF_MAX_S = 60
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
 TUNNEL_NOT_A_SITE = frozenset({"https://api.trycloudflare.com"})  # cloudflared logs its own API address too
 EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")   # a LaunchAgent's PATH does not include Homebrew
+
+# trade check: a chart screenshot analysed by the spot-day-trader skill through the local Claude Code CLI (tradecheck.py)
+TRADE_DIR = BASE_DIR / "trade-checks"                          # one folder per check (gitignored; safe to delete)
+TRADE_DOWNLOADS_DIR = Path.home() / "Downloads" / "RSI Trade Checks"   # every drawn chart is copied here (owner's choice)
+TRADE_SKILL_DIR = Path.home() / ".claude" / "skills" / "spot-day-trader"
+TRADE_MODEL = "claude-sonnet-5-5"   # owner's choice: Sonnet 5.5, high effort, auto permission mode
+TRADE_EFFORT = "high"
+TRADE_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+TRADE_MAX_BODY_BYTES = 12 * 1024 * 1024   # the image travels as base64 in JSON (4/3 of its size) plus the form answers
+TRADE_TIMEOUT_S = 20 * 60          # a check that runs longer is stopped (one takes about 3 to 8 minutes)
+TRADE_KEEP = 30                    # check folders kept in TRADE_DIR; older ones are removed (never the Downloads copies)
+TRADE_MAX_STEPS = 80               # progress lines kept per check

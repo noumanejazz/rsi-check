@@ -11,6 +11,7 @@ Layout (one concern per module; the alert tool itself stays in ../rsi_alert.py a
     server.py     HTTP glue: Request / Response / Router, static files, CSRF, auth check
     api.py        the /api/* endpoints and the route table
     tunnel.py     cloudflared supervisor and the "new address" push
+    tradecheck.py the Trade Check page's runner: a chart analysed by the spot-day-trader skill via the local `claude -p`
     cli.py        command line (serve, --set-password)
     static/       the browser app (index.html, style.css, js/ ES modules)
 

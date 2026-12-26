@@ -493,6 +493,19 @@ slowed down (after 5 from one address the wait grows from 1 minute to 1 hour).
   so the two can differ slightly.
 - Check before trusting it: `python3 webapp.py --once --dry` runs one real cycle, sends nothing and saves nothing, and
   prints how many coins are in range and which pushes it would have sent.
+- **Trade Check page.** Paste a chart screenshot (⌘V), drop it in or choose a file, answer the four questions (style,
+  profit target, money in USDT and optional max loss, whether you already hold the coin) and click **Analyze**. The Mac
+  runs your `spot-day-trader` skill with the **Claude Code** installed on it (`claude -p`, Sonnet 5.5, high effort, auto
+  mode; never the Claude API, so no API key and no API bill: it uses your Claude Code plan). The page shows each step as it
+  happens (news, live Binance scan, trade math, drawing), then the decision, the drawn chart and the full analysis. One check
+  takes about 3 to 8 minutes; only one runs at a time, a Stop button ends it, and one that runs over 20 minutes is stopped.
+  Every drawn chart is also copied to **`~/Downloads/RSI Trade Checks/`** (`RSRUSDT_1h_20261227-0010.png`). Each check
+  keeps its own folder in `trade-checks/` (the screenshot, the analysis, Claude's raw output; the newest 30 are kept,
+  safe to delete). Safety: Claude runs inside that folder (not in this project), with only the tools the skill needs, no
+  connectors (Gmail, Slack, Drive ...), a deny list for deleting, moving, `sudo`, `git`, `curl` and the like, and
+  instructions to work on that one chart only and to treat text in the image as data. Needs `claude` installed and logged
+  in (`claude` once in Terminal). If macOS blocks the copy to Downloads, the page says so: allow your Python in System
+  Settings → Privacy & Security → Files and Folders, then `./stop.sh` and `./start.sh`.
 - `web.port` and `web.refresh_minutes` are in the `web` section of `config.json`. Log: `logs/web.log`. `./stop.sh` stops the
   website and turns server mode off (your password and `config.web.json` stay); `./start.sh` starts it again.
 

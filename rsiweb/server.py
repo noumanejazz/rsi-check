@@ -42,15 +42,15 @@ class Request:
     consumed: bool = False              # the body was read (json() was called)
     query: Mapping[str, str] = field(default_factory=dict)   # ?name=value pairs of the URL
 
-    def json(self) -> Dict[str, Any]:
-        """The JSON object in the body; HttpError for anything else."""
+    def json(self, limit: int = config.MAX_BODY_BYTES) -> Dict[str, Any]:
+        """The JSON object in the body; HttpError for anything else. `limit` is raised only by the chart upload."""
         if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
             raise HttpError(415, "send JSON")
         try:
             length = int(self.headers.get("Content-Length") or "")
         except ValueError:
             raise HttpError(411, "Content-Length required")
-        if not 0 <= length <= config.MAX_BODY_BYTES:
+        if not 0 <= length <= limit:
             raise HttpError(413, "request too large")
         self.consumed = True
         try:

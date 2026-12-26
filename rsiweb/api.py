@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import rsi_alert as ra
 
-from . import config, icons
+from . import config, icons, tradecheck
 from .app import App
 from .auth import LoginBlocked, hash_password, session_cookie, write_env_value
 from .dashboard import dashboard_payload
@@ -171,6 +171,62 @@ def post_server_mode(app: App, req: Request) -> Response:
     return ok(app.server_mode.status())
 
 
+# ----- trade check (a chart analysed by the spot-day-trader skill through the local Claude Code CLI)
+
+
+def _trade(app: App):
+    if app.trade is None:
+        raise HttpError(503, "trade checks are not available")
+    return app.trade
+
+
+def trade_checks(app: App, req: Request) -> Response:
+    trade = _trade(app)
+    return ok({"running": trade.running(), "claudeFound": trade.claude_found(), "checks": trade.history(),
+               "model": config.TRADE_MODEL, "effort": config.TRADE_EFFORT,
+               "downloadsFolder": f"Downloads/{config.TRADE_DOWNLOADS_DIR.name}",
+               "maxImageMB": config.TRADE_MAX_IMAGE_BYTES // (1024 * 1024)})
+
+
+def trade_check(app: App, req: Request) -> Response:
+    found = _trade(app).detail(req.query.get("id") or "")
+    if found is None:
+        raise HttpError(404, "no such check")
+    return ok(found)
+
+
+def start_trade_check(app: App, req: Request) -> Response:
+    trade = _trade(app)
+    body = req.json(limit=config.TRADE_MAX_BODY_BYTES)
+    try:
+        image, kind = tradecheck.decode_image(body.get("image"))
+        answers = tradecheck.parse_answers(body)
+        check_id = trade.start(image, kind, answers)
+    except tradecheck.Busy as exc:
+        raise HttpError(409, str(exc))
+    except tradecheck.CheckError as exc:
+        raise HttpError(400, str(exc))
+    except OSError as exc:
+        log.error("trade check: could not save the upload: %s", exc)
+        raise HttpError(500, "could not save the chart (see web.log)")
+    return ok({"id": check_id})
+
+
+def stop_trade_check(app: App, req: Request) -> Response:
+    check_id = req.json().get("id")
+    if not isinstance(check_id, str) or not _trade(app).stop(check_id):
+        raise HttpError(409, "that check is not running")
+    return ok()
+
+
+def trade_check_image(app: App, req: Request) -> Response:
+    found = _trade(app).image(req.query.get("id") or "", req.query.get("kind") or "")
+    if found is None:
+        raise HttpError(404, "no image")
+    body, content_type = found
+    return Response(200, body=body, content_type=content_type, headers={"Cache-Control": "private, max-age=3600"})
+
+
 def build_router() -> Router:
     router = Router()
     router.add("GET", "/api/session", session, auth=False)
@@ -185,4 +241,9 @@ def build_router() -> Router:
     router.add("POST", "/api/pause", pause)
     router.add("GET", "/api/server-mode", get_server_mode)
     router.add("POST", "/api/server-mode", post_server_mode)
+    router.add("GET", "/api/trade-checks", trade_checks)
+    router.add("GET", "/api/trade-check", trade_check)
+    router.add("POST", "/api/trade-check", start_trade_check)
+    router.add("POST", "/api/trade-check/stop", stop_trade_check)
+    router.add("GET", "/api/trade-check/image", trade_check_image)
     return router

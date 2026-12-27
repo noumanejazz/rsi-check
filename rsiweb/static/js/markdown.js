@@ -40,7 +40,7 @@ function list(lines, i, pattern, tag) {
     const [, indent, body] = lines[i].match(pattern);
     items.push(h('li', { class: indent.length >= 2 ? 'md-sub' : null }, inline(body)));
     i += 1;
-    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) {   // a wrapped item continues on the next line
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i]) && !labelOf(lines[i].trim())) {   // a wrapped item continues on the next line (a "Label:" line starts new rows)
       items[items.length - 1].append(' ', ...inline(lines[i].trim()));
       i += 1;
     }
@@ -78,7 +78,7 @@ export function renderMarkdown(text) {
       while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(cells(lines[i++]));
       out.push(h('div', { class: 'md-table' }, h('table', null,
         h('thead', null, h('tr', null, head.map((c) => h('th', null, inline(c))))),
-        h('tbody', null, rows.map((r) => h('tr', null, head.map((_, k) => h('td', null, inline(r[k] || '')))))))));
+        h('tbody', null, rows.map((r) => h('tr', null, head.map((name, k) => h('td', { 'data-label': name.replace(/\*\*/g, '') }, inline(r[k] || '')))))))));
       continue;
     }
     if (/^\s*>/.test(line)) {
@@ -87,16 +87,74 @@ export function renderMarkdown(text) {
       out.push(h('blockquote', null, renderMarkdown(quote.join('\n'))));
       continue;
     }
-    if (BULLET.test(line)) { const [el, next] = list(lines, i, BULLET, 'ul'); out.push(el); i = next; continue; }
-    if (NUMBERED.test(line)) { const [el, next] = list(lines, i, NUMBERED, 'ol'); out.push(el); i = next; continue; }
-    const para = [];
-    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) {
-      if (para.length) para.push(h('br'));
-      para.push(...inline(lines[i].trim()));
-      i += 1;
+    if (BULLET.test(line) || NUMBERED.test(line)) {
+      const [el, next] = BULLET.test(line) ? list(lines, i, BULLET, 'ul') : list(lines, i, NUMBERED, 'ol');
+      const dd = emptyValue(out[out.length - 1]);   // "**Risks:**" then a list: the list is that row's value
+      if (dd) dd.append(el); else out.push(el);
+      i = next;
+      continue;
     }
-    if (!para.length) { para.push(...inline(line.trim())); i += 1; }   // a line no block rule claimed
-    out.push(h('p', null, para));
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) para.push(lines[i++].trim());
+    if (!para.length) { para.push(line.trim()); i += 1; }   // a line no block rule claimed
+    out.push(...paragraph(para));
+  }
+  return out;
+}
+
+// "**Label:** text" lines (the skill's reply is mostly these) become label / value rows, so the analysis reads as a list of
+// facts instead of one wall of text. Short plain labels ("Size: ...", "Orders on Binance: ...") count too. Other lines stay a
+// paragraph, line breaks kept.
+const BOLD_LABEL = /^\*\*([^*]{1,48}?[:?])\*\*\s*(.*)$|^\*\*([^*]{1,48}?)\*\*\s*:\s*(.*)$/;
+const PLAIN_LABEL = /^([A-Z][A-Za-z&'/-]*(?: [A-Za-z&'/-]+){0,2}(?: \([^()]{1,40}\))?):\s+(.+)$/;
+
+export function labelOf(line) {
+  const m = line.match(BOLD_LABEL);
+  if (m) return m[1] !== undefined ? [m[1].replace(/:$/, ''), m[2]] : [m[3], m[4]];
+  const p = line.match(PLAIN_LABEL);
+  return p && !/^https?$/i.test(p[1]) ? [p[1], p[2]] : null;
+}
+
+const MARK = /^(✅|❌|⚠️|⚠|🟢|🔴|🟡)/u;
+
+// A value made of " · " parts becomes a list when it is a checklist (✅ / ❌ marks) or has three parts or more.
+function value(text) {
+  const parts = text.split(' · ').map((s) => s.trim()).filter(Boolean);
+  const marked = parts.filter((s) => MARK.test(s)).length;
+  if (parts.length >= 2 && (marked >= 2 || parts.length >= 3)) {
+    return h('ul', { class: marked >= 2 ? 'md-checks' : 'md-parts' }, parts.map((s) => {
+      const m = s.match(MARK);
+      const cls = !m ? null : m[1] === '✅' || m[1] === '🟢' ? 'ok' : m[1] === '❌' || m[1] === '🔴' ? 'no' : 'meh';
+      return h('li', { class: cls }, inline(s));
+    }));
+  }
+  return inline(text);
+}
+
+function emptyValue(node) {
+  if (!node || node.tagName !== 'DL' || !node.lastChild) return null;
+  const dd = node.lastChild.lastChild;
+  return dd && !dd.childNodes.length ? dd : null;
+}
+
+function paragraph(lines) {
+  const out = [];
+  let rows = null;
+  let plain = null;
+  for (const line of lines) {
+    const kv = labelOf(line);
+    if (kv) {
+      plain = null;
+      if (!rows) { rows = h('dl', { class: 'md-kv' }); out.push(rows); }
+      rows.append(h('div', { class: 'md-row' }, h('dt', null, inline(kv[0])), h('dd', null, value(kv[1]))));
+    } else {
+      rows = null;
+      if (!plain) { plain = h('p'); out.push(plain); } else plain.append(h('br'));
+      plain.append(...inline(line));
+    }
+  }
+  for (const p of out) {   // a paragraph that is all *italic* is a side note
+    if (p.tagName === 'P' && p.childNodes.length === 1 && p.firstChild.tagName === 'EM') p.className = 'md-note';
   }
   return out;
 }

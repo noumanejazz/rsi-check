@@ -208,6 +208,18 @@ function historyCard(checks) {
 
 // ----- one check
 
+// The analysis without its "## SYMBOL · TF · PRICE → DECISION" title when the verdict card above already shows those, and with
+// the closing "not financial advice" line as a small note.
+function analysis(text, hasVerdict) {
+  let md = String(text);
+  if (hasVerdict) md = md.replace(/^\s*#{1,6} [^\n]*→[^\n]*\n/, '');
+  const nodes = renderMarkdown(md);
+  for (const el of nodes) {
+    if (el.tagName === 'P' && /^Analysis, not financial advice/.test(el.textContent)) el.className = 'md-note';
+  }
+  return nodes;
+}
+
 function mountDetail(box, id, ctx) {
   const head = h('div', { class: 'detail-head' }, h('a', { href: '#trade', class: 'link back' }, '← New check'));
   const body = h('div');
@@ -260,15 +272,20 @@ function mountDetail(box, id, ctx) {
       s.headline ? h('p', { class: 'headline' }, s.headline) : null,
       c.error ? h('p', { class: 'msg err' }, c.error) : null);
     body.append(top);
-    if (c.hasPlan) {
-      body.append(h('section', { class: 'card chart-card' },
-        h('a', { href: imageUrl(id, 'plan'), target: '_blank', rel: 'noopener' }, h('img', { class: 'plan-img', src: imageUrl(id, 'plan'), alt: 'The plan drawn on your chart' })),
+    // Two columns on a wide screen: the analysis on the left, the chart (normal size, click for the full one) and the steps
+    // on the right, staying in view while the analysis scrolls. One column on a phone, the chart first.
+    const kind = c.hasPlan ? 'plan' : 'upload';
+    const side = h('aside', { class: 'trade-side' },
+      h('section', { class: 'card chart-card' },
+        h('a', { href: imageUrl(id, kind), target: '_blank', rel: 'noopener', title: 'Open the full-size chart' },
+          h('img', { class: 'plan-img', src: imageUrl(id, kind), alt: c.hasPlan ? 'The plan drawn on your chart' : 'Your chart' })),
+        h('p', { class: 'muted small chart-cap' }, c.hasPlan ? 'The plan on your chart · click for full size' : 'Your chart (no plan was drawn)'),
         c.downloadsPath ? h('p', { class: 'muted small' }, `Saved to ${c.downloadsPath}`) : null,
-        c.downloadsError ? h('p', { class: 'warn' }, c.downloadsError) : null));
-    }
-    if (c.result) body.append(h('section', { class: 'card md' }, renderMarkdown(c.result)));
-    else if (!c.hasPlan) body.append(h('img', { class: 'upload-thumb', src: imageUrl(id, 'upload'), alt: 'Your chart' }));
-    body.append(stepsList(c.steps || [], false));
+        c.downloadsError ? h('p', { class: 'warn' }, c.downloadsError) : null),
+      stepsList(c.steps || [], false));
+    const main = h('div', { class: 'trade-main' });
+    if (c.result) main.append(h('section', { class: 'card md' }, analysis(c.result, Boolean(s.symbol))));
+    body.append(h('div', { class: c.result ? 'trade-detail' : 'trade-detail solo' }, c.result ? main : null, side));
   }
 
   async function load() {

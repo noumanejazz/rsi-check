@@ -188,9 +188,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 @media (max-width: 860px) {
   .brand { order: 1; margin-right: auto; }
   .icon-btn { order: 2; }
-  .tabs { order: 3; flex: 1 1 100%; margin-left: 0; }
-  .tab { flex: 1; text-align: center; }
+  .tabs { order: 3; flex: 1 1 100%; margin-left: 0; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: 1 0 auto; text-align: center; white-space: nowrap; }
   .fgm { order: 4; flex: 1 1 100%; min-width: 0; }
+  .fgm-top { white-space: normal; flex-wrap: wrap; gap: 2px 10px; }
+}
+/* phone: the tab strip scrolls sideways when the five tabs do not fit; a fade on an edge says there is more that way
+   (main.js sets .more-left / .more-right) and the open tab is scrolled into view */
+@media (max-width: 600px) {
+  .top { gap: 8px 10px; padding-top: 10px; }
+  .tab { padding: 8px 11px; font-size: 14px; }
+  .tabs.more-right { -webkit-mask-image: linear-gradient(to right, #000 82%, transparent); mask-image: linear-gradient(to right, #000 82%, transparent); }
+  .tabs.more-left { -webkit-mask-image: linear-gradient(to left, #000 82%, transparent); mask-image: linear-gradient(to left, #000 82%, transparent); }
+  .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 18%, #000 82%, transparent); mask-image: linear-gradient(to right, transparent, #000 18%, #000 82%, transparent); }
 }
 .intro { margin: 4px 0 12px; font-size: 13px; }
 a.tab { text-decoration: none; display: inline-block; }

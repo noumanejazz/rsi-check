@@ -88,9 +88,21 @@
 .verdict-name { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .verdict-name h2 { margin: 0; font-size: 20px; }
 .headline { font-size: 16px; font-weight: 600; margin: 10px 0 0; }
+/* one check: the analysis left, the chart + steps right (sticky); one column on narrow screens, the chart first */
+.trade-detail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 460px); gap: 12px; align-items: start; }
+.trade-detail.solo { grid-template-columns: minmax(0, 560px); }
+.trade-detail .card { margin-bottom: 0; }
+.trade-side { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 4px; }
+.trade-side .steps { margin: 6px 4px; }
+@media (max-width: 980px) {
+  .trade-detail { grid-template-columns: minmax(0, 1fr); }
+  .trade-side { position: static; order: -1; }
+}
 .chart-card { padding: 10px; }
-.plan-img { display: block; width: 100%; height: auto; border-radius: 8px; }
+.chart-card a { display: block; }
+.plan-img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; border-radius: 8px; background: var(--bg); }
 .chart-card p { margin: 8px 4px 2px; }
+.chart-cap { text-align: center; }
 
 /* the analysis (markdown.js) */
 .md { line-height: 1.55; overflow-wrap: anywhere; }
@@ -109,6 +121,33 @@
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .md a { color: var(--accent); }
 .md-table { overflow-x: auto; margin: 0 0 12px; }
-.md table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+.md table { border-collapse: collapse; width: 100%; font-size: 13.5px; overflow-wrap: normal; }
 .md th, .md td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .md th { color: var(--muted); font-weight: 700; white-space: nowrap; }
+.md td:first-child { font-weight: 600; white-space: nowrap; }
+/* phone: each table row is a small card of "column: value" lines (the column name comes from data-label) */
+@media (max-width: 600px) {
+  .md table, .md tbody, .md tr, .md td { display: block; width: auto; }
+  .md thead { display: none; }
+  .md tr { border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; margin: 0 0 8px; background: var(--bg); }
+  .md td { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 10px; padding: 3px 0; border: 0; white-space: normal; }
+  .md td::before { content: attr(data-label); color: var(--muted); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .md td:first-child { display: block; font-size: 14.5px; padding-bottom: 4px; }
+  .md td:first-child::before { display: none; }
+}
+.md-note { color: var(--muted); font-size: 12.5px; }
+
+/* "**Label:** text" lines as label / value rows (markdown.js) */
+.md-kv { margin: 0 0 14px; display: flex; flex-direction: column; }
+.md-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 2px 14px; padding: 8px 0; border-top: 1px solid var(--line); }
+.md-row:first-child { border-top: 0; padding-top: 2px; }
+.md-row dt { font-weight: 700; color: var(--muted); font-size: 13px; padding-top: 1px; }
+.md-row dd { margin: 0; min-width: 0; }
+.md-row dd > ul, .md-row dd > ol { margin: 0; }
+.md > .md-kv:first-of-type > .md-row:first-child dt { color: var(--text); }
+.md > .md-kv:first-of-type > .md-row:first-child dd { font-weight: 600; }
+@media (max-width: 600px) { .md-row { grid-template-columns: minmax(0, 1fr); } }
+.md .md-checks, .md .md-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.md .md-parts li { padding-left: 12px; position: relative; margin: 0; }
+.md .md-parts li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--muted); }
+.md .md-checks li { margin: 0; padding: 3px 8px; border-radius: 6px; background: var(--surface-2); }

@@ -74,8 +74,27 @@ function openView() {
   }
   const def = VIEWS.find((v) => v.id === id);
   current = { def, instance: def.mount(shell.viewBox, ctx) };
-  for (const tab of shell.tabs.children) tab.setAttribute('aria-current', tab.dataset.id === id ? 'page' : 'false');
+  for (const tab of shell.tabs.children) {
+    tab.setAttribute('aria-current', tab.dataset.id === id ? 'page' : 'false');
+    if (tab.dataset.id === id) showTab(shell.tabs, tab);
+  }
   if (latest && current.instance.update) current.instance.update(latest);
+}
+
+// On a phone the tab strip scrolls sideways: keep the open tab in view and fade the edge that has more tabs behind it.
+function tabEdges(tabs) {
+  const max = tabs.scrollWidth - tabs.clientWidth;
+  tabs.classList.toggle('more-left', max > 1 && tabs.scrollLeft > 1);
+  tabs.classList.toggle('more-right', max > 1 && tabs.scrollLeft < max - 1);
+}
+function showTab(tabs, tab) {
+  if (tabs.scrollWidth > tabs.clientWidth) {
+    const left = tab.offsetLeft - tabs.offsetLeft;
+    if (left < tabs.scrollLeft || left + tab.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
+      tabs.scrollLeft = left - (tabs.clientWidth - tab.offsetWidth) / 2;
+    }
+  }
+  tabEdges(tabs);
 }
 
 async function logout() {
@@ -97,6 +116,8 @@ function showApp() {
       fear.el, tabs, pause,
       h('button', { class: 'icon-btn logout', type: 'button', title: 'Log out', 'aria-label': 'Log out', onclick: logout }, icon(LOG_OUT))),
     viewBox), toastBox);
+  tabs.addEventListener('scroll', () => tabEdges(tabs), { passive: true });
+  window.addEventListener('resize', () => tabEdges(tabs));
   shell = { viewBox, tabs, fear, pause, toast: toastBox };
   current = null;
   latest = null;
